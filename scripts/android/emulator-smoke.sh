@@ -302,6 +302,34 @@ wait_for_log() {
 # paints the whole time). The screencap gate inspects the LIBRARY, so wait
 # for the shell's own ready marker before capturing — otherwise the gate
 # inspects a near-black placeholder and mis-fails the launch (observed in CI).
+# A capture taken mid-animation can show a transient dominant colour: run
+# 45123195591 failed "compact theme is the dominant surface" on a frame caught
+# between two draws, while the very next commit on the same UI passed. Two
+# consecutive identical frames are what "settled" means here, so wait for that
+# before handing the image to the inspector.
+stable_screencap() {
+  local out="$1" timeout="${2:-15}"
+  local deadline=$((SECONDS + timeout)) previous="" digest=""
+  local current="$out.tmp"
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    if ! "$ADB" exec-out screencap -p >"$current" 2>/dev/null; then
+      sleep 1
+      continue
+    fi
+    digest="$(sha256sum "$current" | cut -d' ' -f1)"
+    if [ "$digest" = "$previous" ]; then
+      mv "$current" "$out"
+      echo "   screencap: settled (${digest:0:12})"
+      return 0
+    fi
+    previous="$digest"
+    sleep 1
+  done
+  mv "$current" "$out" 2>/dev/null || true
+  echo "   screencap: no settled frame within ${timeout}s — inspecting the last one" >&2
+  return 1
+}
+
 wait_for_library_ready() {
   local deadline=$((SECONDS + LIBRARY_TIMEOUT))
   while [ "$SECONDS" -lt "$deadline" ]; do
@@ -548,7 +576,8 @@ wait_for_library_ready || fail "the compact Library never drew (no 'compact libr
 
 sleep 3
 
-"$ADB" exec-out screencap -p >"$OUT/library.png"
+# Settled frame, not "whatever the compositor had at that instant".
+stable_screencap "$OUT/library.png" || true
 timeout 45 "$ADB" shell uiautomator dump /sdcard/window-library.xml >/dev/null 2>&1 || true
 "$ADB" pull /sdcard/window-library.xml "$OUT/window-library.xml" >/dev/null 2>&1 || true
 "$ADB" shell dumpsys window >"$OUT/dumpsys-window.txt" 2>&1 || true
