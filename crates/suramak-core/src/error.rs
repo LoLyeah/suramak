@@ -159,4 +159,8 @@ pub enum SuramakError {
 
     #[error("No app data directory available")]
     NoDataDir,
+
+    /// M21 #8: desktop shared-queue CLI IPC error.
+    #[error("IPC error: {0}")]
+    Ipc(String),
 }

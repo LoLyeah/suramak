@@ -57,9 +57,12 @@ const UPDATES_COMPILED: bool = crate::updates::compiled();
 /// build type-checks it) and simply never runs elsewhere.
 const REVEAL_IN_FOLDER: bool = cfg!(windows);
 
-/// M16B: the Compact HUD is supported on macOS (Carbon hotkey + Accessibility paste)
-/// and on Windows (RegisterHotKey + Win32 clipboard + SendInput paste).
-const HUD_SUPPORTED: bool = cfg!(any(target_os = "macos", target_os = "windows"));
+/// M16B / M16.3: the Compact HUD global hotkey is supported on macOS (Carbon),
+/// Windows (`RegisterHotKey`), and Linux X11 (`x11rb` `GrabKey`, Copy-first HUD);
+/// native Wayland sessions honestly report `false`.
+fn hud_supported() -> bool {
+    suramak_taps::hotkey::hotkey_runtime_supported()
+}
 
 const ROW_H: f32 = 26.0;
 const LABEL_W: f32 = 150.0;
@@ -1496,10 +1499,11 @@ fn compact_hud_section(
 ) {
     section(ui, tokens, "Compact HUD");
 
+    let hud_ok = hud_supported();
     row(ui, tokens, "Dictation HUD", |ui| {
         let mut enabled = state.hud_settings.enabled;
         let response = ui.add_enabled(
-            HUD_SUPPORTED,
+            hud_ok,
             egui::Checkbox::new(&mut enabled, "Floating card + global hotkey"),
         );
         if response.changed() {
@@ -1518,9 +1522,12 @@ fn compact_hud_section(
              permission and fires before the focused app sees the keys. The card appears over \
              the app you are in with no activation (SWP_NOACTIVATE). Insert uses SendInput \
              Ctrl+V; UIPI blocks injection into elevated windows — Copy works everywhere."
+        } else if hud_ok {
+            "Opt-in. The chord is an X11 global hotkey (GrabKey across CapsLock/NumLock). On \
+             Linux the card stays Copy-first with no synthetic key injection."
         } else {
-            "macOS and Windows only in this build. The setting is stored and takes effect in \
-             those builds; this platform has no global hotkey backend."
+            "Unavailable in this Linux session (Wayland or headless DISPLAY). Global X11 \
+             hotkeys work on X11 sessions; your setting is preserved."
         },
         false,
     );
@@ -1530,7 +1537,7 @@ fn compact_hud_section(
     let default_chord = crate::hud::HudSettings::default_chord();
     let default_label = default_chord.label_for(platform);
     row(ui, tokens, "Hotkey", |ui| {
-        ui.add_enabled_ui(HUD_SUPPORTED, |ui| {
+        ui.add_enabled_ui(hud_ok, |ui| {
             let edit = ui.add(
                 egui::TextEdit::singleline(&mut state.hud_chord_input)
                     .desired_width(150.0)
@@ -1670,7 +1677,7 @@ fn compact_hud_section(
         false,
     );
 
-    if state.hud_accessibility && HUD_SUPPORTED {
+    if state.hud_accessibility && hud_ok {
         row_caption(
             ui,
             tokens,
@@ -1681,15 +1688,17 @@ fn compact_hud_section(
             },
             false,
         );
-    } else if HUD_SUPPORTED && state.hud_settings.enabled {
+    } else if hud_ok && state.hud_settings.enabled {
         row_caption(
             ui,
             tokens,
             if cfg!(target_os = "macos") {
                 "Accessibility is not granted — Insert stays disabled and Copy is primary. The card \
                  links straight to System Settings › Privacy & Security › Accessibility."
-            } else {
+            } else if cfg!(target_os = "windows") {
                 "Insert is available without additional permissions on Windows."
+            } else {
+                "Linux X11 uses Copy-first delivery — Insert is unavailable and nothing is typed."
             },
             false,
         );

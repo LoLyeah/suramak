@@ -42,6 +42,7 @@ use suramak_asr::queue::driver::{
     QueueEvent, ThreadedPrefetch,
 };
 use suramak_asr::worker::{Job, JobStage, Worker, WorkerEvent};
+use suramak_core::ipc::{IpcCommand, IpcJobState, IpcServer};
 use suramak_core::local_slm::{
     check_ram_fit, discover_runtime_binary, LocalPolishBackend, LocalSlmRuntime,
 };
@@ -164,6 +165,24 @@ pub struct Runtime {
     /// M17.3: fidelity warnings from the latest local polish run, mirrored into
     /// `AppState::polish_warnings` on the next tick.
     pending_polish_warnings: Option<Vec<String>>,
+    /// M21 #8: loopback IPC server sharing the GUI's single-slot queue with
+    /// `suramak-cli transcribe`.
+    ipc: Option<IpcServer>,
+    /// M21 #8: CLI-submitted jobs waiting in `AppState::queue` for the single slot.
+    ipc_pending: VecDeque<IpcPendingJob>,
+    /// M21 #8: the IPC `job_id` of the job currently executing on `self.bridge`,
+    /// if the active job originated from the CLI.
+    ipc_active: Option<String>,
+}
+
+/// Metadata for one CLI-submitted job queued in the desktop runtime (M21 #8).
+struct IpcPendingJob {
+    job_id: String,
+    input: PathBuf,
+    lang: Option<String>,
+    model: Option<String>,
+    initial_prompt: Option<String>,
+    save_to_db: bool,
 }
 
 /// A translation run on a detached thread (`suramak-translate`); the UI polls
@@ -325,6 +344,7 @@ impl Runtime {
                 }
                 _ => (Bridge::spawn(ctx.clone()), Vec::new(), false),
             };
+        let ipc = start_ipc_server(&ctx);
         Self {
             store,
             settings,
@@ -357,6 +377,9 @@ impl Runtime {
             slm_load_state: Arc::new(Mutex::new(app::LocalSlmLoadState::Unloaded)),
             slm_download: None,
             pending_polish_warnings: None,
+            ipc,
+            ipc_pending: VecDeque::new(),
+            ipc_active: None,
         }
         .with_watch()
     }
@@ -864,6 +887,54 @@ impl Runtime {
     /// never be set against the next job.
     pub fn drain_worker(&mut self) -> Vec<WorkerEvent> {
         let events = self.bridge.drain();
+        for event in &events {
+            if let Some(ipc_id) = self.ipc_active.clone() {
+                match event {
+                    WorkerEvent::Progress { pct, .. } => {
+                        if let Some(ipc) = &self.ipc {
+                            ipc.mutate_status(&ipc_id, |s| {
+                                s.state = IpcJobState::Running;
+                                s.pct = *pct;
+                            });
+                        }
+                    }
+                    WorkerEvent::Finished {
+                        transcript,
+                        engine_used,
+                        ..
+                    } => {
+                        if let Some(ipc) = &self.ipc {
+                            ipc.mutate_status(&ipc_id, |s| {
+                                s.state = IpcJobState::Done;
+                                s.pct = 100;
+                                s.transcript_id = Some(transcript.id);
+                                s.transcript = Some((**transcript).clone());
+                                s.engine = Some(engine_used.as_str().to_string());
+                            });
+                        }
+                        self.ipc_active = None;
+                    }
+                    WorkerEvent::Error { message, .. } => {
+                        if let Some(ipc) = &self.ipc {
+                            ipc.mutate_status(&ipc_id, |s| {
+                                s.state = IpcJobState::Failed;
+                                s.error = Some(message.clone());
+                            });
+                        }
+                        self.ipc_active = None;
+                    }
+                    WorkerEvent::Cancelled { .. } => {
+                        if let Some(ipc) = &self.ipc {
+                            ipc.mutate_status(&ipc_id, |s| {
+                                s.state = IpcJobState::Cancelled;
+                            });
+                        }
+                        self.ipc_active = None;
+                    }
+                    _ => {}
+                }
+            }
+        }
         if events.iter().any(|event| {
             matches!(
                 event,
@@ -2761,8 +2832,78 @@ impl Runtime {
         changed
     }
 
+    /// M21 #8: drains incoming CLI IPC commands into the GUI's single-slot queue.
+    fn poll_ipc_commands(&mut self, state: &mut AppState) -> bool {
+        let mut commands = Vec::new();
+        if let Some(ipc) = &self.ipc {
+            while let Some(cmd) = ipc.try_recv_command() {
+                commands.push(cmd);
+            }
+        }
+        if commands.is_empty() {
+            return false;
+        }
+
+        let mut effects = Vec::new();
+        for cmd in commands {
+            match cmd {
+                IpcCommand::Submit { jobs, request } => {
+                    if !matches!(state.record, RecordState::Idle) {
+                        if let Some(ipc) = &self.ipc {
+                            for job in jobs {
+                                ipc.mutate_status(&job.job_id, |s| {
+                                    s.state = IpcJobState::Failed;
+                                    s.error = Some(
+                                        "desktop GUI is currently recording — retry after \
+                                         stopping or pass --standalone"
+                                            .to_string(),
+                                    );
+                                });
+                            }
+                        }
+                        continue;
+                    }
+                    let mut paths_to_queue = Vec::with_capacity(jobs.len());
+                    for job in jobs {
+                        paths_to_queue.push(job.input.clone());
+                        self.ipc_pending.push_back(IpcPendingJob {
+                            job_id: job.job_id,
+                            input: job.input,
+                            lang: request.lang.clone(),
+                            model: request.model.clone(),
+                            initial_prompt: request.initial_prompt.clone(),
+                            save_to_db: request.save_to_db,
+                        });
+                    }
+                    effects.extend(state.begin_imports(paths_to_queue));
+                }
+                IpcCommand::Cancel { job_id } => {
+                    if self.ipc_active.as_deref() == Some(job_id.as_str()) {
+                        self.cancel_job();
+                    } else if let Some(pos) = self
+                        .ipc_pending
+                        .iter()
+                        .position(|entry| entry.job_id == job_id)
+                    {
+                        self.ipc_pending.remove(pos);
+                        if let Some(ipc) = &self.ipc {
+                            ipc.mutate_status(&job_id, |s| {
+                                s.state = IpcJobState::Cancelled;
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        if !effects.is_empty() {
+            self.apply(effects, state);
+        }
+        true
+    }
+
     pub fn live_tick(&mut self, state: &mut AppState) -> bool {
         let mut changed = self.poll_slm_updates(state);
+        changed |= self.poll_ipc_commands(state);
         let stopping = matches!(&state.record, RecordState::Recording(rec) if rec.stopping);
         if stopping || self.session.is_none() {
             self.live = None;
@@ -3196,12 +3337,43 @@ impl Runtime {
     /// M16.1: returns the effects a failed submit produced — the queue may
     /// advance to the next item (each failure is named, never a dead end).
     fn submit_job(&mut self, input: PathBuf, state: &mut AppState) -> Vec<Effect> {
-        let model_path =
-            match app::resolve_model_path(&self.settings.asr.model_id, &self.models_dir) {
-                Ok(path) => path,
-                Err(err) => return state.job_failed(err),
-            };
-        let lang = self.settings.asr.language.clone();
+        let ipc_job = self
+            .ipc_pending
+            .iter()
+            .position(|entry| entry.input == input)
+            .and_then(|pos| self.ipc_pending.remove(pos));
+        let fail_ipc = |ipc: &Option<IpcServer>, job: &Option<IpcPendingJob>, err: &str| {
+            if let (Some(server), Some(meta)) = (ipc, job) {
+                server.mutate_status(&meta.job_id, |s| {
+                    s.state = IpcJobState::Failed;
+                    s.error = Some(err.to_string());
+                });
+            }
+        };
+
+        let model_spec = ipc_job
+            .as_ref()
+            .and_then(|meta| meta.model.as_deref())
+            .unwrap_or(&self.settings.asr.model_id);
+        let model_path = {
+            let direct = Path::new(model_spec);
+            if direct.is_file() {
+                direct.to_path_buf()
+            } else {
+                match app::resolve_model_path(model_spec, &self.models_dir) {
+                    Ok(path) => path,
+                    Err(err) => {
+                        fail_ipc(&self.ipc, &ipc_job, &err);
+                        return state.job_failed(err);
+                    }
+                }
+            }
+        };
+        let lang = match ipc_job.as_ref().and_then(|meta| meta.lang.as_deref()) {
+            Some("auto") => LangMode::Auto,
+            Some(code) if !code.trim().is_empty() => LangMode::Fixed(code.trim().to_string()),
+            _ => self.settings.asr.language.clone(),
+        };
         let language = match &lang {
             LangMode::Auto => None,
             LangMode::Fixed(code) => Some(code.as_str()),
@@ -3225,6 +3397,12 @@ impl Runtime {
         let duration_ms = suramak_core::decode::probe_duration_ms(&input);
         state.job_started(Instant::now(), duration_ms, language);
 
+        let initial_prompt = ipc_job
+            .as_ref()
+            .and_then(|meta| meta.initial_prompt.clone())
+            .or_else(|| self.initial_prompt());
+        let _ipc_save_to_db = ipc_job.as_ref().is_some_and(|meta| meta.save_to_db);
+
         self.next_job_id += 1;
         // M9e (P2-2): one fresh cancel token per job; the runtime keeps the
         // handle the Cancel control sets, the worker observes its clone.
@@ -3234,7 +3412,7 @@ impl Runtime {
             input,
             model_path,
             lang,
-            initial_prompt: self.initial_prompt(),
+            initial_prompt,
             engine: self.settings.asr.engine,
             fast_engine: self.settings.asr.fast_engine,
             cancel: cancel.clone(),
@@ -3247,7 +3425,14 @@ impl Runtime {
             durable: None,
         };
         if let Err(err) = self.bridge.submit(job) {
+            fail_ipc(&self.ipc, &ipc_job, &err);
             return state.job_failed(err);
+        }
+        self.ipc_active = ipc_job.as_ref().map(|meta| meta.job_id.clone());
+        if let (Some(server), Some(meta)) = (&self.ipc, &ipc_job) {
+            server.mutate_status(&meta.job_id, |s| {
+                s.state = IpcJobState::Running;
+            });
         }
         self.job_cancel = Some(cancel);
         if duration_ms.is_none() {
@@ -3411,8 +3596,12 @@ impl Runtime {
     pub fn shutdown(&mut self, grace: Duration) -> bool {
         let deadline = Instant::now() + grace;
 
-        // 0. M17.2: cancel in-flight local SLM / polish / notes / translation
-        //    jobs and unload the bounded SLM slot so child processes exit cleanly.
+        // 0. M21 #8 & M17.2: tear down the desktop IPC listener, cancel
+        //    in-flight local SLM / polish / notes / translation jobs, and
+        //    unload the bounded SLM slot so child processes exit cleanly.
+        if let Some(mut ipc) = self.ipc.take() {
+            ipc.shutdown();
+        }
         if let Some(job) = self.polish.take() {
             job.cancel.cancel();
         }
@@ -3459,6 +3648,39 @@ impl Runtime {
         }
 
         stopped
+    }
+}
+
+/// M21 #8: starts the loopback CLI IPC server unless disabled or running in a
+/// smoke harness.
+fn start_ipc_server(ctx: &egui::Context) -> Option<IpcServer> {
+    if std::env::var_os("SURAMAK_DISABLE_IPC").is_some()
+        || std::env::var_os("SURAMAK_SMOKE_SECS").is_some()
+        || std::env::var_os("SURAMAK_SMOKE_JOB").is_some()
+    {
+        return None;
+    }
+    let path = match paths::ipc_path() {
+        Ok(path) => path,
+        Err(err) => {
+            tracing::warn!("ipc: could not resolve ipc.json path: {err}");
+            return None;
+        }
+    };
+    let wake_ctx = ctx.clone();
+    match IpcServer::bind_with_wake(path.clone(), Arc::new(move || wake_ctx.request_repaint())) {
+        Ok(server) => {
+            tracing::info!(
+                port = server.endpoint().port,
+                path = %path.display(),
+                "ipc: desktop shared-queue listener ready"
+            );
+            Some(server)
+        }
+        Err(err) => {
+            tracing::warn!("ipc: could not bind desktop listener: {err}");
+            None
+        }
     }
 }
 

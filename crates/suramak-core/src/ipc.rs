@@ -1,0 +1,782 @@
+//! M21 #8: Desktop shared-queue CLI ↔ GUI local IPC (zero new dependencies).
+//!
+//! When the desktop GUI is running it binds a loopback-only `127.0.0.1:0`
+//! `TcpListener`, generates a per-launch random bearer token, and atomically
+//! writes `{ port, pid, token, version }` to `<data_dir>/ipc.json` (`0o600` on
+//! Unix). `suramak-cli transcribe` probes `ipc.json` via [`IpcClient::connect_live`];
+//! if the GUI answers `Ping`, the CLI hands jobs into the GUI's single-slot
+//! transcription queue with zero duplicate Whisper model RAM. When no GUI is
+//! running (or `ipc.json` is stale), `connect_live` cleans up the stale file
+//! and returns `None` so the CLI falls back transparently to standalone mode.
+
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::transcript::Transcript;
+use crate::SuramakError;
+
+/// Current NDJSON wire protocol version.
+pub const IPC_PROTOCOL_VERSION: u32 = 1;
+
+/// Connection timeout for loopback probes and requests.
+const CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Socket read/write timeout for one NDJSON request/response exchange.
+const IO_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Maximum accepted NDJSON line size (16 MiB — covers large returned transcripts).
+const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
+
+/// On-disk endpoint descriptor written to `<data_dir>/ipc.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IpcEndpoint {
+    pub port: u16,
+    pub pid: u32,
+    pub token: String,
+    pub version: u32,
+}
+
+/// Job submission payload sent from CLI to a running desktop GUI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IpcJobSubmit {
+    pub inputs: Vec<PathBuf>,
+    pub lang: Option<String>,
+    pub model: Option<String>,
+    pub initial_prompt: Option<String>,
+    pub save_to_db: bool,
+}
+
+/// Lifecycle state of one IPC-submitted job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IpcJobState {
+    Queued,
+    Running,
+    Done,
+    Failed,
+    Cancelled,
+}
+
+impl IpcJobState {
+    /// Whether no further state transitions will occur for this job.
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Done | Self::Failed | Self::Cancelled)
+    }
+}
+
+/// Snapshot of one IPC-submitted job's status and (when `Done`) its transcript.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IpcJobStatus {
+    pub job_id: String,
+    pub input: PathBuf,
+    pub state: IpcJobState,
+    pub pct: u8,
+    pub transcript_id: Option<Uuid>,
+    pub transcript: Option<Transcript>,
+    pub engine: Option<String>,
+    pub error: Option<String>,
+}
+
+/// Commands pushed by [`IpcServer`] for the GUI runtime to execute on its queue.
+#[derive(Debug, Clone)]
+pub enum IpcCommand {
+    Submit {
+        jobs: Vec<IpcJobStatus>,
+        request: IpcJobSubmit,
+    },
+    Cancel {
+        job_id: String,
+    },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+enum IpcRequest {
+    Ping {
+        token: String,
+    },
+    Submit {
+        token: String,
+        request: IpcJobSubmit,
+    },
+    Status {
+        token: String,
+        job_ids: Vec<String>,
+    },
+    Cancel {
+        token: String,
+        job_id: String,
+    },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum IpcResponse {
+    Pong { pid: u32, version: u32 },
+    Queued { jobs: Vec<IpcJobStatus> },
+    Status { jobs: Vec<IpcJobStatus> },
+    Cancelled { job_id: String },
+    Error { message: String },
+}
+
+/// Constant-time byte comparison for bearer token verification.
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn read_line_bounded(stream: &TcpStream) -> Result<String, SuramakError> {
+    let mut reader = BufReader::new(stream);
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            break;
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            if buf.len() + pos > MAX_LINE_BYTES {
+                return Err(SuramakError::Ipc("IPC message exceeds size limit".into()));
+            }
+            buf.extend_from_slice(&available[..pos]);
+            reader.consume(pos + 1);
+            break;
+        }
+        let take = available.len().min(chunk.len());
+        if buf.len() + take > MAX_LINE_BYTES {
+            return Err(SuramakError::Ipc("IPC message exceeds size limit".into()));
+        }
+        chunk[..take].copy_from_slice(&available[..take]);
+        buf.extend_from_slice(&chunk[..take]);
+        reader.consume(take);
+    }
+    String::from_utf8(buf).map_err(|err| SuramakError::Ipc(format!("invalid UTF-8: {err}")))
+}
+
+fn write_json_line<T: Serialize>(stream: &mut TcpStream, msg: &T) -> Result<(), SuramakError> {
+    let mut line = serde_json::to_string(msg)?;
+    line.push('\n');
+    stream.write_all(line.as_bytes())?;
+    stream.flush()?;
+    Ok(())
+}
+
+/// Writes `endpoint` atomically to `path` with `0o600` permissions on Unix.
+fn write_endpoint_file(path: &Path, endpoint: &IpcEndpoint) -> Result<(), SuramakError> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let text = serde_json::to_string_pretty(endpoint)?;
+    let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
+    tmp_name.push(format!(".{}.tmp", std::process::id()));
+    let tmp_path = path.with_file_name(tmp_name);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp_path)?;
+        file.write_all(text.as_bytes())?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(&tmp_path, text.as_bytes())?;
+    }
+
+    if let Err(err) = crate::fs_util::rename_with_retry(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+    Ok(())
+}
+
+fn read_endpoint_file(path: &Path) -> Option<IpcEndpoint> {
+    let text = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// Removes `path` only if its current contents still match `expected` (PID + token).
+fn remove_endpoint_if_matching(path: &Path, expected: &IpcEndpoint) {
+    if read_endpoint_file(path).is_some_and(|current| {
+        current.pid == expected.pid && ct_eq(current.token.as_bytes(), expected.token.as_bytes())
+    }) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Loopback IPC server hosted by the desktop GUI runtime.
+pub struct IpcServer {
+    ipc_path: PathBuf,
+    endpoint: IpcEndpoint,
+    commands: Receiver<IpcCommand>,
+    statuses: Arc<Mutex<HashMap<String, IpcJobStatus>>>,
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl IpcServer {
+    /// Binds `127.0.0.1:0`, writes `ipc_path` atomically, and spawns the accept thread.
+    pub fn bind(ipc_path: PathBuf) -> Result<Self, SuramakError> {
+        Self::bind_inner(ipc_path, None)
+    }
+
+    /// Like [`IpcServer::bind`], invoking `wake` whenever a `Submit` or `Cancel`
+    /// command is queued so an idle GUI event loop wakes immediately.
+    pub fn bind_with_wake(
+        ipc_path: PathBuf,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<Self, SuramakError> {
+        Self::bind_inner(ipc_path, Some(wake))
+    }
+
+    fn bind_inner(
+        ipc_path: PathBuf,
+        wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Result<Self, SuramakError> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        let endpoint = IpcEndpoint {
+            port,
+            pid: std::process::id(),
+            token: Uuid::new_v4().simple().to_string(),
+            version: IPC_PROTOCOL_VERSION,
+        };
+        write_endpoint_file(&ipc_path, &endpoint)?;
+
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let statuses: Arc<Mutex<HashMap<String, IpcJobStatus>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let thread_statuses = Arc::clone(&statuses);
+        let thread_stop = Arc::clone(&stop);
+        let thread_token = endpoint.token.clone();
+        let thread_pid = endpoint.pid;
+
+        let handle = thread::Builder::new()
+            .name("suramak-ipc".to_string())
+            .spawn(move || {
+                serve_loop(
+                    listener,
+                    &thread_token,
+                    thread_pid,
+                    &cmd_tx,
+                    &thread_statuses,
+                    &thread_stop,
+                    wake.as_deref(),
+                );
+            })?;
+
+        Ok(Self {
+            ipc_path,
+            endpoint,
+            commands: cmd_rx,
+            statuses,
+            stop,
+            handle: Some(handle),
+        })
+    }
+
+    /// Returns the live endpoint metadata (`port`, `pid`, `token`, `version`).
+    pub fn endpoint(&self) -> &IpcEndpoint {
+        &self.endpoint
+    }
+
+    /// Non-blocking receive of the next incoming CLI command, if any.
+    pub fn try_recv_command(&self) -> Option<IpcCommand> {
+        self.commands.try_recv().ok()
+    }
+
+    /// Replaces the stored status snapshot for `status.job_id`.
+    pub fn update_status(&self, status: IpcJobStatus) {
+        if let Ok(mut guard) = self.statuses.lock() {
+            guard.insert(status.job_id.clone(), status);
+        }
+    }
+
+    /// Updates an existing job status in place (no-op if `job_id` is unknown).
+    pub fn mutate_status(&self, job_id: &str, f: impl FnOnce(&mut IpcJobStatus)) {
+        if let Ok(mut guard) = self.statuses.lock() {
+            if let Some(entry) = guard.get_mut(job_id) {
+                f(entry);
+            }
+        }
+    }
+
+    /// Stops the accept thread and removes `ipc.json` if it still belongs to us.
+    pub fn shutdown(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        // Wake blocking `accept()` immediately.
+        let addr = SocketAddr::from(([127, 0, 0, 1], self.endpoint.port));
+        let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(100));
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+        remove_endpoint_if_matching(&self.ipc_path, &self.endpoint);
+    }
+}
+
+impl Drop for IpcServer {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn serve_loop(
+    listener: TcpListener,
+    expected_token: &str,
+    pid: u32,
+    cmd_tx: &Sender<IpcCommand>,
+    statuses: &Arc<Mutex<HashMap<String, IpcJobStatus>>>,
+    stop: &Arc<AtomicBool>,
+    wake: Option<&(dyn Fn() + Send + Sync)>,
+) {
+    for incoming in listener.incoming() {
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
+        let Ok(mut stream) = incoming else {
+            continue;
+        };
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
+        let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+        let response = handle_connection(&stream, expected_token, pid, cmd_tx, statuses, wake);
+        let _ = write_json_line(&mut stream, &response);
+    }
+}
+
+fn handle_connection(
+    stream: &TcpStream,
+    expected_token: &str,
+    pid: u32,
+    cmd_tx: &Sender<IpcCommand>,
+    statuses: &Arc<Mutex<HashMap<String, IpcJobStatus>>>,
+    wake: Option<&(dyn Fn() + Send + Sync)>,
+) -> IpcResponse {
+    let line = match read_line_bounded(stream) {
+        Ok(line) if !line.trim().is_empty() => line,
+        Ok(_) => {
+            return IpcResponse::Error {
+                message: "empty IPC request".to_string(),
+            }
+        }
+        Err(err) => {
+            return IpcResponse::Error {
+                message: err.to_string(),
+            }
+        }
+    };
+    let req: IpcRequest = match serde_json::from_str(&line) {
+        Ok(req) => req,
+        Err(err) => {
+            return IpcResponse::Error {
+                message: format!("malformed IPC request: {err}"),
+            }
+        }
+    };
+
+    let req_token = match &req {
+        IpcRequest::Ping { token }
+        | IpcRequest::Submit { token, .. }
+        | IpcRequest::Status { token, .. }
+        | IpcRequest::Cancel { token, .. } => token.as_str(),
+    };
+    if !ct_eq(req_token.as_bytes(), expected_token.as_bytes()) {
+        return IpcResponse::Error {
+            message: "unauthorized IPC token".to_string(),
+        };
+    }
+
+    match req {
+        IpcRequest::Ping { .. } => IpcResponse::Pong {
+            pid,
+            version: IPC_PROTOCOL_VERSION,
+        },
+        IpcRequest::Submit { request, .. } => {
+            if request.inputs.is_empty() {
+                return IpcResponse::Error {
+                    message: "no input files supplied".to_string(),
+                };
+            }
+            let jobs: Vec<IpcJobStatus> = request
+                .inputs
+                .iter()
+                .map(|input| IpcJobStatus {
+                    job_id: Uuid::new_v4().to_string(),
+                    input: input.clone(),
+                    state: IpcJobState::Queued,
+                    pct: 0,
+                    transcript_id: None,
+                    transcript: None,
+                    engine: None,
+                    error: None,
+                })
+                .collect();
+            if let Ok(mut guard) = statuses.lock() {
+                for job in &jobs {
+                    guard.insert(job.job_id.clone(), job.clone());
+                }
+            }
+            if cmd_tx
+                .send(IpcCommand::Submit {
+                    jobs: jobs.clone(),
+                    request,
+                })
+                .is_err()
+            {
+                return IpcResponse::Error {
+                    message: "desktop runtime is shutting down".to_string(),
+                };
+            }
+            if let Some(wake) = wake {
+                wake();
+            }
+            IpcResponse::Queued { jobs }
+        }
+        IpcRequest::Status { job_ids, .. } => {
+            let Ok(guard) = statuses.lock() else {
+                return IpcResponse::Error {
+                    message: "status table unavailable".to_string(),
+                };
+            };
+            let jobs = if job_ids.is_empty() {
+                guard.values().cloned().collect()
+            } else {
+                job_ids
+                    .iter()
+                    .filter_map(|id| guard.get(id).cloned())
+                    .collect()
+            };
+            IpcResponse::Status { jobs }
+        }
+        IpcRequest::Cancel { job_id, .. } => {
+            if let Ok(mut guard) = statuses.lock() {
+                if let Some(entry) = guard
+                    .get_mut(&job_id)
+                    .filter(|e| e.state == IpcJobState::Queued)
+                {
+                    entry.state = IpcJobState::Cancelled;
+                }
+            }
+            let _ = cmd_tx.send(IpcCommand::Cancel {
+                job_id: job_id.clone(),
+            });
+            if let Some(wake) = wake {
+                wake();
+            }
+            IpcResponse::Cancelled { job_id }
+        }
+    }
+}
+
+/// Loopback IPC client used by `suramak-cli` to hand jobs to a running GUI.
+#[derive(Debug, Clone)]
+pub struct IpcClient {
+    endpoint: IpcEndpoint,
+}
+
+impl IpcClient {
+    /// Probes `ipc_path` for a live Suramak GUI.
+    ///
+    /// Returns `Some(client)` only after a verified `Ping`/`Pong` handshake.
+    /// If `ipc_path` exists but the port refuses connections (stale file after
+    /// a crash), removes the stale descriptor and returns `None`.
+    pub fn connect_live(ipc_path: &Path) -> Option<Self> {
+        let endpoint = read_endpoint_file(ipc_path)?;
+        if endpoint.version != IPC_PROTOCOL_VERSION || endpoint.port == 0 {
+            return None;
+        }
+        let client = Self {
+            endpoint: endpoint.clone(),
+        };
+        match client.roundtrip(&IpcRequest::Ping {
+            token: endpoint.token.clone(),
+        }) {
+            Ok(IpcResponse::Pong { version, .. }) if version == IPC_PROTOCOL_VERSION => {
+                Some(client)
+            }
+            Err(SuramakError::Io(err))
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::ConnectionRefused
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::AddrNotAvailable
+                ) =>
+            {
+                remove_endpoint_if_matching(ipc_path, &endpoint);
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns the connected GUI endpoint descriptor.
+    pub fn endpoint(&self) -> &IpcEndpoint {
+        &self.endpoint
+    }
+
+    /// Enqueues a batch of input files into the running GUI's shared queue.
+    pub fn submit(&self, req: &IpcJobSubmit) -> Result<Vec<IpcJobStatus>, SuramakError> {
+        let reply = self.roundtrip(&IpcRequest::Submit {
+            token: self.endpoint.token.clone(),
+            request: req.clone(),
+        })?;
+        match reply {
+            IpcResponse::Queued { jobs } => Ok(jobs),
+            IpcResponse::Error { message } => Err(SuramakError::Ipc(message)),
+            other => Err(SuramakError::Ipc(format!(
+                "unexpected IPC reply: {other:?}"
+            ))),
+        }
+    }
+
+    /// Polls current status snapshots for the requested job IDs.
+    pub fn status(&self, job_ids: &[String]) -> Result<Vec<IpcJobStatus>, SuramakError> {
+        let reply = self.roundtrip(&IpcRequest::Status {
+            token: self.endpoint.token.clone(),
+            job_ids: job_ids.to_vec(),
+        })?;
+        match reply {
+            IpcResponse::Status { jobs } => Ok(jobs),
+            IpcResponse::Error { message } => Err(SuramakError::Ipc(message)),
+            other => Err(SuramakError::Ipc(format!(
+                "unexpected IPC reply: {other:?}"
+            ))),
+        }
+    }
+
+    /// Requests cancellation of one IPC-submitted job.
+    pub fn cancel(&self, job_id: &str) -> Result<(), SuramakError> {
+        let reply = self.roundtrip(&IpcRequest::Cancel {
+            token: self.endpoint.token.clone(),
+            job_id: job_id.to_string(),
+        })?;
+        match reply {
+            IpcResponse::Cancelled { .. } => Ok(()),
+            IpcResponse::Error { message } => Err(SuramakError::Ipc(message)),
+            other => Err(SuramakError::Ipc(format!(
+                "unexpected IPC reply: {other:?}"
+            ))),
+        }
+    }
+
+    fn roundtrip(&self, req: &IpcRequest) -> Result<IpcResponse, SuramakError> {
+        let addr = SocketAddr::from(([127, 0, 0, 1], self.endpoint.port));
+        let mut stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)?;
+        stream.set_read_timeout(Some(IO_TIMEOUT))?;
+        stream.set_write_timeout(Some(IO_TIMEOUT))?;
+        write_json_line(&mut stream, req)?;
+        let line = read_line_bounded(&stream)?;
+        serde_json::from_str(&line)
+            .map_err(|err| SuramakError::Ipc(format!("malformed IPC response: {err}")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transcript::{Segment, Source};
+
+    fn temp_ipc_path(tag: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "suramak-ipc-{tag}-{}-{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ipc = dir.join("ipc.json");
+        (dir, ipc)
+    }
+
+    #[test]
+    fn server_client_ping_submit_status_done_failed_cancelled_and_shutdown() {
+        let (dir, ipc_path) = temp_ipc_path("roundtrip");
+        let mut server = IpcServer::bind(ipc_path.clone()).expect("bind ipc");
+        assert!(ipc_path.is_file(), "ipc.json must be written on bind");
+
+        let client = IpcClient::connect_live(&ipc_path).expect("client connects");
+        assert_eq!(client.endpoint().port, server.endpoint().port);
+
+        let queued = client
+            .submit(&IpcJobSubmit {
+                inputs: vec![
+                    PathBuf::from("a.wav"),
+                    PathBuf::from("b.wav"),
+                    PathBuf::from("c.wav"),
+                ],
+                lang: Some("en".to_string()),
+                model: None,
+                initial_prompt: None,
+                save_to_db: false,
+            })
+            .expect("submit succeeds");
+        assert_eq!(queued.len(), 3);
+        assert!(queued.iter().all(|j| j.state == IpcJobState::Queued));
+
+        // Server received the Submit command.
+        let cmd = server.try_recv_command().expect("submit command queued");
+        assert!(matches!(cmd, IpcCommand::Submit { ref jobs, .. } if jobs.len() == 3));
+
+        // Transition job 0 -> Running -> Done with a Transcript.
+        let transcript = Transcript::new(
+            "a.wav".to_string(),
+            Source::File {
+                name: "a.wav".to_string(),
+            },
+            "tiny".to_string(),
+            Some("en".to_string()),
+            None,
+            vec![Segment {
+                idx: 0,
+                start_ms: 0,
+                end_ms: 1_000,
+                text: "Hello IPC.".to_string(),
+            }],
+        );
+        let id0 = queued[0].job_id.clone();
+        let id1 = queued[1].job_id.clone();
+        let id2 = queued[2].job_id.clone();
+
+        server.mutate_status(&id0, |s| {
+            s.state = IpcJobState::Running;
+            s.pct = 50;
+        });
+        let mid = client.status(std::slice::from_ref(&id0)).unwrap();
+        assert_eq!(mid[0].state, IpcJobState::Running);
+        assert_eq!(mid[0].pct, 50);
+
+        server.mutate_status(&id0, |s| {
+            s.state = IpcJobState::Done;
+            s.pct = 100;
+            s.transcript_id = Some(transcript.id);
+            s.transcript = Some(transcript.clone());
+            s.engine = Some("cpu".to_string());
+        });
+        server.mutate_status(&id1, |s| {
+            s.state = IpcJobState::Failed;
+            s.error = Some("decode error".to_string());
+        });
+        client.cancel(&id2).expect("cancel queued job");
+
+        let final_status = client.status(&[id0, id1, id2]).unwrap();
+        assert_eq!(final_status[0].state, IpcJobState::Done);
+        assert_eq!(
+            final_status[0].transcript.as_ref().unwrap().segments[0].text,
+            "Hello IPC."
+        );
+        assert_eq!(final_status[1].state, IpcJobState::Failed);
+        assert_eq!(final_status[1].error.as_deref(), Some("decode error"));
+        assert_eq!(final_status[2].state, IpcJobState::Cancelled);
+
+        server.shutdown();
+        assert!(!ipc_path.exists(), "shutdown removes ipc.json");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invalid_token_is_rejected() {
+        let (dir, ipc_path) = temp_ipc_path("auth");
+        let mut server = IpcServer::bind(ipc_path.clone()).expect("bind ipc");
+        let bad_client = IpcClient {
+            endpoint: IpcEndpoint {
+                port: server.endpoint().port,
+                pid: server.endpoint().pid,
+                token: "wrong-token".to_string(),
+                version: IPC_PROTOCOL_VERSION,
+            },
+        };
+        let err = bad_client.status(&[]).unwrap_err().to_string();
+        assert!(err.contains("unauthorized"), "{err}");
+        server.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_ipc_file_is_cleaned_up_when_port_is_dead() {
+        let (dir, ipc_path) = temp_ipc_path("stale");
+        // Grab and immediately drop a port so connecting to it refuses.
+        let dead_port = {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let stale = IpcEndpoint {
+            port: dead_port,
+            pid: 999_999,
+            token: "stale-token".to_string(),
+            version: IPC_PROTOCOL_VERSION,
+        };
+        write_endpoint_file(&ipc_path, &stale).unwrap();
+        assert!(ipc_path.is_file());
+
+        assert!(IpcClient::connect_live(&ipc_path).is_none());
+        assert!(
+            !ipc_path.exists(),
+            "stale ipc.json must be removed after refused connection"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_clients_submit_cleanly_without_dropping_jobs() {
+        let (dir, ipc_path) = temp_ipc_path("concurrent");
+        let mut server = IpcServer::bind(ipc_path.clone()).expect("bind ipc");
+
+        let mut handles = Vec::new();
+        for i in 0..4 {
+            let path = ipc_path.clone();
+            handles.push(thread::spawn(move || {
+                let client = IpcClient::connect_live(&path).expect("connect");
+                let jobs = client
+                    .submit(&IpcJobSubmit {
+                        inputs: vec![PathBuf::from(format!("clip-{i}.wav"))],
+                        lang: None,
+                        model: None,
+                        initial_prompt: None,
+                        save_to_db: false,
+                    })
+                    .expect("submit");
+                assert_eq!(jobs.len(), 1);
+                jobs[0].job_id.clone()
+            }));
+        }
+
+        let job_ids: Vec<String> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let mut received = 0usize;
+        while let Some(cmd) = server.try_recv_command() {
+            if let IpcCommand::Submit { jobs, .. } = cmd {
+                received += jobs.len();
+            }
+        }
+        assert_eq!(received, 4);
+
+        let client = IpcClient::connect_live(&ipc_path).unwrap();
+        let statuses = client.status(&job_ids).unwrap();
+        assert_eq!(statuses.len(), 4);
+
+        server.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

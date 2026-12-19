@@ -163,6 +163,82 @@ pub const fn default_hotkey() -> HotkeyChord {
     default_hotkey_for(HotkeyPlatform::current())
 }
 
+/// Pure X11 session probe: `true` iff a non-empty X11 `DISPLAY` is set and
+/// `WAYLAND_DISPLAY` is absent or empty. Wayland/XWayland cannot reliably grab
+/// global hotkeys across native Wayland clients, so it honestly reports false.
+pub fn detect_x11_session(display: Option<&str>, wayland_display: Option<&str>) -> bool {
+    let has_display = display.is_some_and(|v| !v.trim().is_empty());
+    let has_wayland = wayland_display.is_some_and(|v| !v.trim().is_empty());
+    has_display && !has_wayland
+}
+
+/// Whether global hotkeys are supported in the current runtime session.
+///
+/// - macOS: `true` (Carbon `RegisterEventHotKey`)
+/// - Windows: `true` (Win32 `RegisterHotKey`)
+/// - Linux: `true` on X11 (`DISPLAY` set and `WAYLAND_DISPLAY` unset); `false`
+///   on native Wayland/headless so callers stay honest and Copy-first.
+pub fn hotkey_runtime_supported() -> bool {
+    match HotkeyPlatform::current() {
+        HotkeyPlatform::MacOs | HotkeyPlatform::Windows => true,
+        HotkeyPlatform::Linux => {
+            let display = std::env::var("DISPLAY").ok();
+            let wayland = std::env::var("WAYLAND_DISPLAY").ok();
+            detect_x11_session(display.as_deref(), wayland.as_deref())
+        }
+    }
+}
+
+/// X11 modifier bitmask constants (standard X11 wire protocol `ModMask` bits).
+pub const X11_MOD_SHIFT: u16 = 0x0001;
+pub const X11_MOD_LOCK: u16 = 0x0002;
+pub const X11_MOD_CONTROL: u16 = 0x0004;
+pub const X11_MOD_ALT: u16 = 0x0008;
+pub const X11_MOD_NUM_LOCK: u16 = 0x0010;
+pub const X11_MOD_SUPER: u16 = 0x0040;
+/// Relevant non-lock modifier bits checked on X11 `KeyPress` events.
+pub const X11_MOD_MASK_RELEVANT: u16 =
+    X11_MOD_SHIFT | X11_MOD_CONTROL | X11_MOD_ALT | X11_MOD_SUPER;
+
+/// Maps a [`HotkeyKey`] to its standard X11 keysym (`XK_space` or lowercase ASCII).
+pub const fn x11_keysym(key: HotkeyKey) -> u32 {
+    match key {
+        HotkeyKey::Space => 0x0020,
+        HotkeyKey::Letter(ch) => ch.to_ascii_lowercase() as u32,
+    }
+}
+
+/// Maps a [`HotkeyChord`]'s modifiers to X11 `ModMask` bits (`CONTROL`, `SHIFT`,
+/// `Mod1` = Alt, `Mod4` = Super).
+pub const fn x11_mod_bits(chord: HotkeyChord) -> u16 {
+    let mut bits = 0u16;
+    if chord.shift {
+        bits |= X11_MOD_SHIFT;
+    }
+    if chord.control {
+        bits |= X11_MOD_CONTROL;
+    }
+    if chord.option {
+        bits |= X11_MOD_ALT;
+    }
+    if chord.command {
+        bits |= X11_MOD_SUPER;
+    }
+    bits
+}
+
+/// Expands a base X11 modifier mask into the 4 lock-mask permutations so
+/// `GrabKey` still fires when CapsLock (`LockMask`) and/or NumLock (`Mod2Mask`)
+/// are toggled.
+pub const fn x11_lock_variants(base: u16) -> [u16; 4] {
+    [
+        base,
+        base | X11_MOD_LOCK,
+        base | X11_MOD_NUM_LOCK,
+        base | X11_MOD_LOCK | X11_MOD_NUM_LOCK,
+    ]
+}
+
 impl Default for HotkeyChord {
     fn default() -> Self {
         DEFAULT_HOTKEY
@@ -550,10 +626,10 @@ pub fn advisory_collision(chord: &HotkeyChord) -> Option<&'static str> {
 /// Errors from chord validation and hotkey registration.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum HotkeyError {
-    /// Global hotkeys require macOS Carbon or Windows `RegisterHotKey`; this
-    /// build cannot register one.
+    /// Global hotkeys require macOS Carbon, Windows `RegisterHotKey`, or a
+    /// Linux X11 session; this build/session cannot register one.
     #[error(
-        "global hotkeys are not supported on this platform (requires Carbon or RegisterHotKey)"
+        "global hotkeys are not supported in this session (requires Carbon, RegisterHotKey, or Linux X11)"
     )]
     Unsupported,
     /// Carbon must be called on the OS main thread with a running event loop.
@@ -584,6 +660,9 @@ pub enum HotkeyError {
     /// A Win32 hotkey call failed with an unexpected error code.
     #[error("Win32 call {call} failed (code 0x{code:08x})")]
     Win32 { call: &'static str, code: u32 },
+    /// An X11 protocol call failed while grabbing or listening for a hotkey.
+    #[error("X11 call {call} failed ({detail})")]
+    X11 { call: &'static str, detail: String },
 }
 
 /// The closure a hotkey fires. It must only post to the event loop (the M12
@@ -1219,7 +1298,290 @@ mod platform {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(target_os = "linux")]
+mod platform {
+    //! Linux X11 global hotkey backend built on pure-Rust `x11rb` (`GrabKey` /
+    //! `UngrabKey` across CapsLock + NumLock modifier variants).
+    //!
+    //! Native Wayland (and XWayland where `WAYLAND_DISPLAY` is set) returns
+    //! [`HotkeyError::Unsupported`] upfront rather than silently grabbing keys
+    //! only for XWayland windows.
+
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::sync::Arc;
+    use std::thread::{self, JoinHandle};
+
+    use x11rb::connection::Connection;
+    use x11rb::errors::ReplyError;
+    use x11rb::protocol::xproto::{
+        ClientMessageEvent, ConnectionExt, CreateWindowAux, EventMask, GrabMode, ModMask,
+        WindowClass,
+    };
+    use x11rb::protocol::{ErrorKind, Event};
+    use x11rb::rust_connection::RustConnection;
+
+    use super::{
+        hotkey_runtime_supported, x11_keysym, x11_lock_variants, x11_mod_bits, HotkeyChord,
+        HotkeyError, HotkeyHandler, X11_MOD_MASK_RELEVANT,
+    };
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct Handle(u64);
+
+    struct ActiveGrab {
+        id: u64,
+        conn: Arc<RustConnection>,
+        root: u32,
+        keycode: u8,
+        base_mods: u16,
+        wake_win: u32,
+        wake_atom: u32,
+        join: Option<JoinHandle<()>>,
+    }
+
+    impl ActiveGrab {
+        fn teardown(&mut self) {
+            for mods in x11_lock_variants(self.base_mods) {
+                let _ = self
+                    .conn
+                    .ungrab_key(self.keycode, self.root, ModMask::from(mods));
+            }
+            let wake_msg = ClientMessageEvent::new(32, self.wake_win, self.wake_atom, [0u32; 5]);
+            let _ = self
+                .conn
+                .send_event(false, self.wake_win, EventMask::NO_EVENT, wake_msg);
+            let _ = self.conn.flush();
+            if let Some(join) = self.join.take() {
+                let _ = join.join();
+            }
+            let _ = self.conn.destroy_window(self.wake_win);
+            let _ = self.conn.flush();
+        }
+    }
+
+    pub struct Platform {
+        next_id: u64,
+        active: Option<ActiveGrab>,
+    }
+
+    impl Platform {
+        pub fn new() -> Self {
+            Self {
+                next_id: 1,
+                active: None,
+            }
+        }
+    }
+
+    impl Default for Platform {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl Drop for Platform {
+        fn drop(&mut self) {
+            if let Some(mut grab) = self.active.take() {
+                grab.teardown();
+            }
+        }
+    }
+
+    fn resolve_keycode(conn: &RustConnection, keysym: u32) -> Result<u8, HotkeyError> {
+        let setup = conn.setup();
+        let min_kc = setup.min_keycode;
+        let max_kc = setup.max_keycode;
+        let count = max_kc.saturating_sub(min_kc).saturating_add(1);
+        let reply = conn
+            .get_keyboard_mapping(min_kc, count)
+            .map_err(|err| HotkeyError::X11 {
+                call: "GetKeyboardMapping",
+                detail: err.to_string(),
+            })?
+            .reply()
+            .map_err(|err| HotkeyError::X11 {
+                call: "GetKeyboardMapping",
+                detail: err.to_string(),
+            })?;
+        let per = usize::from(reply.keysyms_per_keycode);
+        if per == 0 {
+            return Err(HotkeyError::X11 {
+                call: "GetKeyboardMapping",
+                detail: "keysyms_per_keycode is 0".to_string(),
+            });
+        }
+        let upper = if (b'a' as u32..=b'z' as u32).contains(&keysym) {
+            keysym - 32
+        } else {
+            keysym
+        };
+        for idx in 0..usize::from(count) {
+            let start = idx * per;
+            let end = (start + per).min(reply.keysyms.len());
+            if reply.keysyms[start..end]
+                .iter()
+                .any(|sym| *sym == keysym || *sym == upper)
+            {
+                return Ok(min_kc + idx as u8);
+            }
+        }
+        Err(HotkeyError::X11 {
+            call: "GetKeyboardMapping",
+            detail: format!("no X11 keycode mapped for keysym 0x{keysym:x}"),
+        })
+    }
+
+    impl super::HotkeyBackend for Platform {
+        type Handle = Handle;
+
+        fn register(
+            &mut self,
+            chord: HotkeyChord,
+            handler: HotkeyHandler,
+        ) -> Result<Self::Handle, HotkeyError> {
+            if !hotkey_runtime_supported() {
+                return Err(HotkeyError::Unsupported);
+            }
+            let (conn, screen_num) =
+                RustConnection::connect(None).map_err(|err| HotkeyError::X11 {
+                    call: "connect",
+                    detail: err.to_string(),
+                })?;
+            let conn = Arc::new(conn);
+            let root = conn.setup().roots[screen_num].root;
+            let keycode = resolve_keycode(&conn, x11_keysym(chord.key))?;
+            let base_mods = x11_mod_bits(chord);
+
+            let mut grabbed = Vec::with_capacity(4);
+            for mods in x11_lock_variants(base_mods) {
+                let cookie = conn
+                    .grab_key(
+                        false,
+                        root,
+                        ModMask::from(mods),
+                        keycode,
+                        GrabMode::ASYNC,
+                        GrabMode::ASYNC,
+                    )
+                    .map_err(|err| HotkeyError::X11 {
+                        call: "GrabKey",
+                        detail: err.to_string(),
+                    })?;
+                match cookie.check() {
+                    Ok(()) => grabbed.push(mods),
+                    Err(ReplyError::X11Error(err)) if err.error_kind == ErrorKind::Access => {
+                        for prev in grabbed {
+                            let _ = conn.ungrab_key(keycode, root, ModMask::from(prev));
+                        }
+                        let _ = conn.flush();
+                        return Err(HotkeyError::Conflict { chord });
+                    }
+                    Err(err) => {
+                        for prev in grabbed {
+                            let _ = conn.ungrab_key(keycode, root, ModMask::from(prev));
+                        }
+                        let _ = conn.flush();
+                        return Err(HotkeyError::X11 {
+                            call: "GrabKey",
+                            detail: err.to_string(),
+                        });
+                    }
+                }
+            }
+
+            let wake_win = conn.generate_id().map_err(|err| HotkeyError::X11 {
+                call: "generate_id",
+                detail: err.to_string(),
+            })?;
+            conn.create_window(
+                0,
+                wake_win,
+                root,
+                0,
+                0,
+                1,
+                1,
+                0,
+                WindowClass::INPUT_ONLY,
+                0,
+                &CreateWindowAux::new(),
+            )
+            .map_err(|err| HotkeyError::X11 {
+                call: "CreateWindow",
+                detail: err.to_string(),
+            })?;
+            let wake_atom = conn
+                .intern_atom(false, b"SURAMAK_HOTKEY_WAKE")
+                .map_err(|err| HotkeyError::X11 {
+                    call: "InternAtom",
+                    detail: err.to_string(),
+                })?
+                .reply()
+                .map_err(|err| HotkeyError::X11 {
+                    call: "InternAtom",
+                    detail: err.to_string(),
+                })?
+                .atom;
+            conn.flush().map_err(|err| HotkeyError::X11 {
+                call: "flush",
+                detail: err.to_string(),
+            })?;
+
+            let thread_conn = Arc::clone(&conn);
+            let join = thread::Builder::new()
+                .name("suramak-hotkey-x11".to_string())
+                .spawn(move || {
+                    while let Ok(event) = thread_conn.wait_for_event() {
+                        match event {
+                            Event::ClientMessage(msg)
+                                if msg.window == wake_win && msg.type_ == wake_atom =>
+                            {
+                                break;
+                            }
+                            Event::KeyPress(ev)
+                                if ev.detail == keycode
+                                    && (u16::from(ev.state) & X11_MOD_MASK_RELEVANT)
+                                        == base_mods =>
+                            {
+                                let _ = catch_unwind(AssertUnwindSafe(|| handler()));
+                            }
+                            _ => {}
+                        }
+                    }
+                })
+                .map_err(|err| HotkeyError::X11 {
+                    call: "thread::spawn",
+                    detail: err.to_string(),
+                })?;
+
+            let id = self.next_id;
+            self.next_id = self.next_id.wrapping_add(1).max(1);
+            self.active = Some(ActiveGrab {
+                id,
+                conn,
+                root,
+                keycode,
+                base_mods,
+                wake_win,
+                wake_atom,
+                join: Some(join),
+            });
+            Ok(Handle(id))
+        }
+
+        fn unregister(&mut self, handle: Self::Handle) {
+            if let Some(mut grab) = self.active.take() {
+                if grab.id == handle.0 {
+                    grab.teardown();
+                } else {
+                    self.active = Some(grab);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 mod platform {
     //! Honest stub: this target has no global hotkey backend wired yet. The
     //! manager's state machine is still compiled and tested, and real
@@ -1564,7 +1926,7 @@ mod tests {
         assert_eq!(registration.chord(), Some(chord("cmd+shift+space")));
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     #[test]
     fn registration_reports_unsupported_off_macos_and_windows() {
         match register_hotkey(chord("ctrl+shift+space"), Arc::new(|| {})) {
@@ -1675,5 +2037,37 @@ mod tests {
             register_hotkey(target, Arc::new(|| {})).expect("unregistered chord should be free");
         assert_eq!(re_registered.chord(), Some(target));
         re_registered.unregister();
+    }
+
+    #[test]
+    fn x11_session_detection_and_modifier_mapping_are_accurate() {
+        // Pure X11 session supported; Wayland, XWayland, and headless report false.
+        assert!(detect_x11_session(Some(":0"), None));
+        assert!(detect_x11_session(Some(":99"), Some("")));
+        assert!(!detect_x11_session(None, None));
+        assert!(!detect_x11_session(Some(""), None));
+        assert!(!detect_x11_session(None, Some("wayland-0")));
+        assert!(!detect_x11_session(Some(":0"), Some("wayland-0")));
+
+        // Keysym & modifier bits for Ctrl+Shift+Space and Super+Alt+K.
+        assert_eq!(x11_keysym(HotkeyKey::Space), 0x0020);
+        assert_eq!(x11_keysym(HotkeyKey::Letter('K')), b'k' as u32);
+        let default_bits = x11_mod_bits(DEFAULT_HOTKEY_DESKTOP);
+        assert_eq!(default_bits, X11_MOD_CONTROL | X11_MOD_SHIFT);
+        let variants = x11_lock_variants(default_bits);
+        assert_eq!(
+            variants,
+            [
+                X11_MOD_CONTROL | X11_MOD_SHIFT,
+                X11_MOD_CONTROL | X11_MOD_SHIFT | X11_MOD_LOCK,
+                X11_MOD_CONTROL | X11_MOD_SHIFT | X11_MOD_NUM_LOCK,
+                X11_MOD_CONTROL | X11_MOD_SHIFT | X11_MOD_LOCK | X11_MOD_NUM_LOCK,
+            ]
+        );
+        let super_alt = x11_mod_bits(chord("cmd+option+k"));
+        assert_eq!(super_alt, X11_MOD_SUPER | X11_MOD_ALT);
+
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        assert!(hotkey_runtime_supported());
     }
 }

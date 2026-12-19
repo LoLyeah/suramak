@@ -66,9 +66,10 @@ pub mod hotkey;
 
 pub use hotkey::{
     advisory_collision, advisory_collision_for, default_hotkey, default_hotkey_for,
-    register_hotkey, reserved_by_app, reserved_by_app_for, reserved_by_system,
-    reserved_by_system_for, ChordError, HotkeyBackend, HotkeyChord, HotkeyError, HotkeyHandler,
-    HotkeyKey, HotkeyPlatform, HotkeyRegistration, DEFAULT_HOTKEY, DEFAULT_HOTKEY_DESKTOP,
+    hotkey_runtime_supported, register_hotkey, reserved_by_app, reserved_by_app_for,
+    reserved_by_system, reserved_by_system_for, ChordError, HotkeyBackend, HotkeyChord,
+    HotkeyError, HotkeyHandler, HotkeyKey, HotkeyPlatform, HotkeyRegistration, DEFAULT_HOTKEY,
+    DEFAULT_HOTKEY_DESKTOP,
 };
 
 #[cfg(target_os = "macos")]

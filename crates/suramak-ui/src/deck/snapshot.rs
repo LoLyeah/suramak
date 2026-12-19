@@ -43,6 +43,24 @@ impl Shot {
             .count();
         painted as f32 / self.pixels.len() as f32
     }
+
+    /// Maximum absolute per-channel difference across R/G/B/A (`None` when
+    /// dimensions differ). Used by golden PNG tests (`WORKORDER-M18B` allows
+    /// ±1 per channel across rasterizer backends).
+    pub fn max_channel_diff(&self, other: &Shot) -> Option<u8> {
+        if self.width != other.width || self.height != other.height {
+            return None;
+        }
+        let mut max_diff = 0u8;
+        for (a, b) in self.pixels.iter().zip(other.pixels.iter()) {
+            max_diff = max_diff
+                .max(a.r().abs_diff(b.r()))
+                .max(a.g().abs_diff(b.g()))
+                .max(a.b().abs_diff(b.b()))
+                .max(a.a().abs_diff(b.a()));
+        }
+        Some(max_diff)
+    }
 }
 
 #[derive(Clone)]
@@ -367,6 +385,134 @@ pub fn write_png(path: &Path, shot: &Shot) -> std::io::Result<()> {
     std::fs::write(path, png)
 }
 
+/// Reads a PNG written by [`write_png`] (8-bit RGBA, stored-block zlib,
+/// filter 0) back into a [`Shot`] without adding external crates.
+pub fn read_png(path: &Path) -> std::io::Result<Shot> {
+    use std::io::{Error, ErrorKind};
+
+    let bad = |msg: &str| Error::new(ErrorKind::InvalidData, msg.to_string());
+    let bytes = std::fs::read(path)?;
+    const SIG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+    if bytes.len() < 8 || bytes[..8] != SIG {
+        return Err(bad("not a PNG signature"));
+    }
+
+    let mut pos = 8;
+    let mut dims: Option<(usize, usize)> = None;
+    let mut zlib = Vec::new();
+    while pos + 12 <= bytes.len() {
+        let len = u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        let kind = &bytes[pos + 4..pos + 8];
+        let data_start = pos + 8;
+        let data_end = data_start
+            .checked_add(len)
+            .ok_or_else(|| bad("chunk length overflow"))?;
+        let crc_end = data_end
+            .checked_add(4)
+            .ok_or_else(|| bad("chunk crc overflow"))?;
+        if crc_end > bytes.len() {
+            return Err(bad("truncated PNG chunk"));
+        }
+        let data = &bytes[data_start..data_end];
+        let expected_crc = u32::from_be_bytes(bytes[data_end..crc_end].try_into().unwrap());
+        let mut crc_input = Vec::with_capacity(4 + data.len());
+        crc_input.extend_from_slice(kind);
+        crc_input.extend_from_slice(data);
+        if crc32(&crc_input) != expected_crc {
+            return Err(bad("PNG chunk CRC mismatch"));
+        }
+        match kind {
+            b"IHDR" => {
+                if data.len() != 13 {
+                    return Err(bad("invalid IHDR length"));
+                }
+                let width = u32::from_be_bytes(data[0..4].try_into().unwrap()) as usize;
+                let height = u32::from_be_bytes(data[4..8].try_into().unwrap()) as usize;
+                if data[8..13] != [8, 6, 0, 0, 0] {
+                    return Err(bad("unsupported PNG pixel format (expected 8-bit RGBA)"));
+                }
+                dims = Some((width, height));
+            }
+            b"IDAT" => zlib.extend_from_slice(data),
+            b"IEND" => break,
+            _ => {}
+        }
+        pos = crc_end;
+    }
+
+    let (width, height) = dims.ok_or_else(|| bad("missing IHDR chunk"))?;
+    if zlib.len() < 6 {
+        return Err(bad("truncated zlib stream"));
+    }
+    let header_u16 = (u16::from(zlib[0]) << 8) | u16::from(zlib[1]);
+    if (zlib[0] & 0x0f) != 8 || header_u16 % 31 != 0 {
+        return Err(bad("invalid zlib header"));
+    }
+
+    let mut zpos = 2;
+    let mut raw = Vec::with_capacity(height * (1 + width * 4));
+    loop {
+        if zpos >= zlib.len() {
+            return Err(bad("truncated deflate block header"));
+        }
+        let bheader = zlib[zpos];
+        zpos += 1;
+        let bfinal = (bheader & 1) != 0;
+        let btype = (bheader >> 1) & 0x03;
+        if btype != 0 {
+            return Err(bad(
+                "unsupported compressed deflate block (expected stored-block PNG from write_png)",
+            ));
+        }
+        if zpos + 4 > zlib.len() {
+            return Err(bad("truncated stored deflate block length"));
+        }
+        let len = u16::from_le_bytes([zlib[zpos], zlib[zpos + 1]]);
+        let nlen = u16::from_le_bytes([zlib[zpos + 2], zlib[zpos + 3]]);
+        zpos += 4;
+        if len != !nlen {
+            return Err(bad("corrupt stored deflate block length complement"));
+        }
+        let len = usize::from(len);
+        if zpos + len > zlib.len() {
+            return Err(bad("truncated stored deflate block payload"));
+        }
+        raw.extend_from_slice(&zlib[zpos..zpos + len]);
+        zpos += len;
+        if bfinal {
+            break;
+        }
+    }
+    if zpos + 4 > zlib.len() {
+        return Err(bad("missing zlib adler32 checksum"));
+    }
+    let expected_adler = u32::from_be_bytes(zlib[zpos..zpos + 4].try_into().unwrap());
+    if adler32(&raw) != expected_adler {
+        return Err(bad("zlib adler32 checksum mismatch"));
+    }
+
+    let stride = 1 + width * 4;
+    if raw.len() != height * stride {
+        return Err(bad(
+            "decoded scanline length does not match IHDR dimensions",
+        ));
+    }
+    let mut pixels = Vec::with_capacity(width * height);
+    for row in raw.chunks_exact(stride) {
+        if row[0] != 0 {
+            return Err(bad("unsupported PNG scanline filter (expected 0)"));
+        }
+        for px in row[1..].chunks_exact(4) {
+            pixels.push(Color32::from_rgba_premultiplied(px[0], px[1], px[2], px[3]));
+        }
+    }
+    Ok(Shot {
+        width,
+        height,
+        pixels,
+    })
+}
+
 fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
     out.extend_from_slice(&(data.len() as u32).to_be_bytes());
     out.extend_from_slice(kind);
@@ -421,6 +567,25 @@ mod tests {
         assert_eq!(&bytes[12..16], b"IHDR");
         assert!(bytes.windows(4).any(|window| window == b"IDAT"));
         assert!(bytes.windows(4).any(|window| window == b"IEND"));
+        let decoded = read_png(&path).expect("read_png roundtrip");
+        assert_eq!(decoded.width, shot.width);
+        assert_eq!(decoded.height, shot.height);
+        assert_eq!(shot.max_channel_diff(&decoded), Some(0));
+
+        let mut nudged = decoded.clone();
+        nudged.pixels[0] = Color32::from_rgb(
+            nudged.pixels[0].r().saturating_sub(1),
+            nudged.pixels[0].g(),
+            nudged.pixels[0].b(),
+        );
+        assert_eq!(shot.max_channel_diff(&nudged), Some(1));
+
+        let smaller = Shot {
+            width: 1,
+            height: 2,
+            pixels: vec![Color32::RED; 2],
+        };
+        assert_eq!(shot.max_channel_diff(&smaller), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

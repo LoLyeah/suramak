@@ -259,13 +259,112 @@ mod tests {
         assert!(light.painted_fraction(Color32::BLACK) > 0.9);
         assert!(dark.painted_fraction(Color32::BLACK) > 0.9);
         assert_ne!(light.pixels, dark.pixels);
+    }
 
-        if std::env::var("SURAMAK_UPDATE_SHOTS").as_deref() == Ok("1") {
-            let shots_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../../tests/ui-desktop/shots");
+    #[test]
+    fn desktop_quote_card_goldens_match_within_perceptual_bound() {
+        let long_excerpt = "Selamat pagi semuanya. Pada rapat evaluasi kuartal ini kita \
+            menyepakati bahwa seluruh proses transkripsi, pencarian, dan pembuatan ringkasan \
+            tetap berjalan lokal di perangkat pengguna tanpa unggahan tersembunyi.\n\n\
+            Langkah berikutnya adalah memverifikasi kualitas transkrip Bahasa Indonesia yang \
+            mencampur istilah teknis serta memastikan ekspor kartu kutipan rapi di tema terang \
+            maupun gelap.";
+        let fixtures: [(&str, QuoteCard<'_>); 6] = [
+            (
+                "quote-plain.png",
+                QuoteCard {
+                    title: "Catatan Pagi",
+                    attribution: None,
+                    body: "Target minggu ini adalah menyelesaikan audit modul audio.",
+                    theme: AppTheme::Dark,
+                },
+            ),
+            (
+                "quote-speaker.png",
+                QuoteCard {
+                    title: "Catatan Pagi",
+                    attribution: Some("Pembicara 1 — Sari"),
+                    body: "Target minggu ini adalah menyelesaikan audit modul audio.",
+                    theme: AppTheme::Dark,
+                },
+            ),
+            (
+                "quote-long.png",
+                QuoteCard {
+                    title: "Ringkasan Rapat Panjang",
+                    attribution: Some("Pembicara 2 — Budi"),
+                    body: long_excerpt,
+                    theme: AppTheme::Light,
+                },
+            ),
+            (
+                "quote-id.png",
+                QuoteCard {
+                    title: "Catatan Bahasa Indonesia",
+                    attribution: Some("Rina"),
+                    body: "“Kata” — café, naïve, dan istilah panjang seperti \
+                           mempertanggungjawabkan serta catatan rapat kuartal keempat.",
+                    theme: AppTheme::Light,
+                },
+            ),
+            (
+                "quote-light.png",
+                QuoteCard {
+                    title: "Voice note",
+                    attribution: Some("Rina"),
+                    body: "Keputusan rapat hari ini: fokus ke kualitas transkrip Bahasa Indonesia.",
+                    theme: AppTheme::Light,
+                },
+            ),
+            (
+                "quote-dark.png",
+                QuoteCard {
+                    title: "Voice note",
+                    attribution: Some("Rina"),
+                    body: "Keputusan rapat hari ini: fokus ke kualitas transkrip Bahasa Indonesia.",
+                    theme: AppTheme::Dark,
+                },
+            ),
+        ];
+
+        let shots_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/ui-desktop/shots");
+        let update = std::env::var("SURAMAK_UPDATE_SHOTS").as_deref() == Ok("1");
+        if update {
             std::fs::create_dir_all(&shots_dir).expect("create shots dir");
-            write_png(&shots_dir.join("quote-light.png"), &light).expect("write light quote");
-            write_png(&shots_dir.join("quote-dark.png"), &dark).expect("write dark quote");
+        }
+
+        for (file, fixture) in fixtures {
+            let rendered = render_desktop(&fixture);
+            assert_eq!(rendered.width, 1200, "{file} width");
+            assert!(
+                rendered.painted_fraction(Color32::BLACK) > 0.9,
+                "{file} painted fraction"
+            );
+            let path = shots_dir.join(file);
+            if update {
+                write_png(&path, &rendered).unwrap_or_else(|err| panic!("write {file}: {err}"));
+            } else {
+                let golden = snapshot::read_png(&path).unwrap_or_else(|err| {
+                    panic!(
+                        "missing/unreadable golden {} ({err}) — run \
+                         SURAMAK_UPDATE_SHOTS=1 cargo test -p suramak-ui --lib quote_card",
+                        path.display()
+                    )
+                });
+                assert_eq!(
+                    (rendered.width, rendered.height),
+                    (golden.width, golden.height),
+                    "{file} dimensions drifted"
+                );
+                let diff = rendered
+                    .max_channel_diff(&golden)
+                    .expect("matching dimensions");
+                assert!(
+                    diff <= 1,
+                    "{file} max per-channel diff {diff} exceeded ±1 bound"
+                );
+            }
         }
     }
 

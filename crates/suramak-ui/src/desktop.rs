@@ -835,7 +835,7 @@ impl App {
             ),
             None => return,
         };
-        let supported = cfg!(any(target_os = "macos", target_os = "windows"));
+        let supported = suramak_taps::hotkey::hotkey_runtime_supported();
         let want_window = visible || (supported && enabled);
         if want_window && self.hud_window.is_none() {
             match hud::window::HudWindow::new(

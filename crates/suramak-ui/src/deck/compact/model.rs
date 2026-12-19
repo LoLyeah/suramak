@@ -1634,6 +1634,11 @@ pub struct CompactApp {
     pub recording: bool,
     /// The transport's last tick (the preview clock; `None` when stopped).
     playback_last: Option<f64>,
+    /// True while the platform host owns a live audio engine (`suramak-playback`):
+    /// `tick_playback` skips synthetic wall-clock advancement so only the real
+    /// audio engine drives `playhead_ms` via [`CompactApp::on_playhead`], while
+    /// `needs_frame()` stays true while playing so the host keeps polling.
+    pub host_owns_audio: bool,
     /// A back gesture dismissed the intro; the host persists the flag after
     /// `back()` returns (the gesture has no action vector to return one).
     onboarding_seen_pending: bool,
@@ -1761,6 +1766,7 @@ impl CompactApp {
             diagnostics: DiagnosticsView::default(),
             recording: false,
             playback_last: None,
+            host_owns_audio: false,
             onboarding_seen_pending: false,
             export_session: None,
             export_bilingual: false,
@@ -2123,6 +2129,27 @@ impl CompactApp {
             editor.playhead_ms = position_ms.clamp(0, editor.duration_ms());
             self.frame_request = true;
         }
+    }
+
+    /// The host's audio engine reached the end of the recording.
+    pub fn on_playback_finished(&mut self) {
+        if let Some(editor) = self.editor.as_mut() {
+            editor.playing = false;
+            editor.playhead_ms = editor.duration_ms();
+        }
+        self.playback_last = None;
+        self.frame_request = true;
+    }
+
+    /// The host's audio engine reported an error (missing file, audio device
+    /// failure); stops playback and surfaces the reason in the status bar.
+    pub fn on_playback_error(&mut self, msg: String) {
+        if let Some(editor) = self.editor.as_mut() {
+            editor.playing = false;
+        }
+        self.playback_last = None;
+        self.status = Some((msg, true));
+        self.frame_request = true;
     }
 
     /// Replaces the library list (a fresh `Store::list_transcripts`).
@@ -2581,6 +2608,13 @@ impl CompactApp {
         if !editor.playing {
             self.playback_last = None;
             return false;
+        }
+        if self.host_owns_audio {
+            // Host owns the audio clock via `on_playhead`; keep requesting frames
+            // while playing so the shell polls the engine each frame without
+            // fighting it with synthetic wall-clock ticks.
+            self.playback_last = None;
+            return true;
         }
         let duration = editor.duration_ms();
         if duration <= 0 {
@@ -4355,6 +4389,40 @@ mod tests {
         assert_eq!(
             app.editor.as_ref().expect("editor").playhead_ms,
             app.editor.as_ref().expect("editor").duration_ms()
+        );
+    }
+
+    #[test]
+    fn host_owned_audio_skips_synthetic_clock_and_handles_finish_and_error() {
+        let mut app = app();
+        let first = app.transcripts[0].clone();
+        app.open_editor(first, 0.0);
+        app.host_owns_audio = true;
+        app.start_playback();
+
+        // Synthetic ticks must not advance playhead when the host owns audio,
+        // while still keeping the frame loop alive for engine polling.
+        assert!(app.advance(0.0));
+        assert!(app.advance(0.5));
+        assert_eq!(app.editor.as_ref().unwrap().playhead_ms, 0);
+        assert!(app.needs_frame());
+
+        app.on_playhead(1_250);
+        assert_eq!(app.editor.as_ref().unwrap().playhead_ms, 1_250);
+
+        app.on_playback_finished();
+        assert!(!app.editor.as_ref().unwrap().playing);
+        assert_eq!(
+            app.editor.as_ref().unwrap().playhead_ms,
+            app.editor.as_ref().unwrap().duration_ms()
+        );
+
+        app.start_playback();
+        app.on_playback_error("audio device unavailable".to_string());
+        assert!(!app.editor.as_ref().unwrap().playing);
+        assert_eq!(
+            app.status,
+            Some(("audio device unavailable".to_string(), true))
         );
     }
 

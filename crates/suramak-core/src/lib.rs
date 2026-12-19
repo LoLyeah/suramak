@@ -10,6 +10,8 @@ pub mod download;
 pub mod error;
 pub mod export;
 pub mod fs_util;
+// M21 #8: desktop shared-queue CLI <-> GUI local loopback IPC.
+pub mod ipc;
 pub mod keychain;
 // M26A: device-derived duration caps and the model-fit gate.
 pub mod limits;

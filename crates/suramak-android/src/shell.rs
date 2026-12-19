@@ -21,10 +21,10 @@
 //! `singleTask`, so `onNewIntent` is the one handler). No Rust code calls an
 //! Activity method — the v2.3 lesson stands.
 //!
-//! **The transport.** The compact editor's playhead is a clock in `CompactApp`
-//! (`advance`): the word chips follow it today and an audio host can drive the
-//! same `on_playhead` later. There is no audio engine in this build; the report
-//! names that boundary rather than pretending the speaker is playing.
+//! **The transport.** The compact editor's playhead is driven by the live
+//! [`crate::playback_bridge::CompactPlaybackBridge`] (`suramak-playback` over
+//! cpal/Oboe) whenever the transcript's recording file is on disk, falling back
+//! gracefully to `CompactApp`'s preview clock when audio is unavailable.
 
 use std::time::{Duration, Instant};
 
@@ -113,6 +113,8 @@ pub struct CompactShell {
     /// the moment the header's type scale changes (it did — run 43223493395
     /// tapped 40 px above it). Logged in DEVICE pixels, ready for `input tap`.
     logged_settings_point: bool,
+    /// Compact editor audio playback bridge (`suramak-playback` over cpal/Oboe).
+    playback: crate::playback_bridge::CompactPlaybackBridge,
 }
 
 impl Default for CompactShell {
@@ -145,6 +147,7 @@ impl CompactShell {
             last_route_was_library: false,
             logged_voice_note_sheet: false,
             logged_settings_point: false,
+            playback: crate::playback_bridge::CompactPlaybackBridge::new(),
         }
     }
 
@@ -233,6 +236,7 @@ impl CompactShell {
         if state.resumes != self.last_resumes {
             self.last_resumes = state.resumes;
             self.touch_pointer.reset();
+            self.playback.on_lifecycle_pause(None);
         }
         let Some(host) = crate::compact_host() else {
             // One line per generation: the host is registered by MainActivity's
@@ -317,6 +321,7 @@ impl CompactShell {
             if let Some(status) = self.shell_status.take() {
                 app.status = Some((status, true));
             }
+            self.playback.poll(app);
             actions = compact::ui(ctx, app);
             // The gear's true position, once per Library visit (device pixels).
             // The Library records it while drawing; a tap in the smoke then
@@ -880,10 +885,10 @@ impl CompactShell {
             CompactAction::Quit => send_intent(ACTION_QUIT, &[]),
             CompactAction::Finish => send_intent(ACTION_FINISH, &[]),
             CompactAction::Playback { playing } => {
-                log::info!("transport: playing={playing} (word chips follow the preview clock)");
+                host.with_app(|app| self.playback.handle_playback(app, playing));
             }
             CompactAction::Seek { position_ms } => {
-                log::info!("transport: seek {position_ms} ms (word chip / segment)");
+                host.with_app(|app| self.playback.handle_seek(app, position_ms));
             }
             other => log::info!("compact action not wired on this build: {other:?}"),
         }

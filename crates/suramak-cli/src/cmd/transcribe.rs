@@ -1,5 +1,16 @@
 //! `transcribe <input>... [--model id|path] [--lang auto|en|id] [--engine auto|coreml|metal|cpu]
-//! [--initial-prompt S] [--formats md,txt,json,srt,vtt] [--out-dir D] [--db] [--cancel N[,N]]`
+//! [--initial-prompt S] [--formats md,txt,json,srt,vtt] [--out-dir D] [--db] [--cancel N[,N]]
+//! [--standalone] [--no-wait]`
+//!
+//! ## Desktop shared-queue IPC (M21 #8)
+//!
+//! By default (unless `--standalone` or `--cancel` is passed), `transcribe`
+//! probes `<data_dir>/ipc.json` via [`suramak_core::ipc::IpcClient::connect_live`].
+//! When the desktop GUI is running, jobs are submitted into the GUI's single-slot
+//! queue (avoiding duplicate Whisper model RAM), progress is streamed to stderr,
+//! and exported files are written on completion (or immediately with `--no-wait`).
+//! When no GUI is running, `transcribe` falls back transparently to the standalone
+//! in-process queue.
 //!
 //! ## Multi-file batches (M16.1)
 //!
@@ -40,6 +51,7 @@ use suramak_asr::queue::driver::{
     FileDecoder, JobOptions, QueueDriver, QueueEvent, ResumeOutcome, ThreadedPrefetch,
 };
 use suramak_asr::worker::Worker;
+use suramak_core::ipc::{IpcClient, IpcJobState, IpcJobSubmit};
 use suramak_core::paths;
 use suramak_core::settings::{EngineSetting, LangMode, Settings};
 use suramak_core::store::Store;
@@ -130,6 +142,14 @@ pub struct TranscribeArgs {
     /// its next stage boundary. Meaningful with two or more paths.
     #[arg(long, value_delimiter = ',', num_args = 1..)]
     pub cancel: Vec<usize>,
+
+    /// Force standalone in-process transcription, bypassing any running Suramak GUI.
+    #[arg(long)]
+    pub standalone: bool,
+
+    /// Enqueue into the running Suramak GUI and exit immediately with the job IDs.
+    #[arg(long)]
+    pub no_wait: bool,
 }
 
 /// Validates `--cancel` positions: 1-based, within the batch, duplicates are
@@ -245,11 +265,185 @@ fn finish_file(
     Ok(())
 }
 
+fn canonical_input_path(path: &Path) -> Result<PathBuf> {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return Ok(canon);
+    }
+    if path.is_absolute() {
+        return Ok(path.to_path_buf());
+    }
+    Ok(std::env::current_dir()?.join(path))
+}
+
+fn run_via_ipc(
+    client: &IpcClient,
+    args: &TranscribeArgs,
+    formats: &[crate::cmd::ExportFormat],
+) -> Result<()> {
+    let inputs = args
+        .input
+        .iter()
+        .map(|input| canonical_input_path(input))
+        .collect::<Result<Vec<_>>>()?;
+    let lang = match args.lang {
+        LangArg::Auto => None,
+        LangArg::En => Some("en".to_string()),
+        LangArg::Id => Some("id".to_string()),
+    };
+    let model = if suramak_core::models::find_model(&args.model).is_some() {
+        Some(args.model.clone())
+    } else {
+        let model_path = Path::new(&args.model);
+        if model_path.exists() {
+            Some(canonical_input_path(model_path)?.display().to_string())
+        } else {
+            Some(args.model.clone())
+        }
+    };
+
+    let queued = client.submit(&IpcJobSubmit {
+        inputs: inputs.clone(),
+        lang,
+        model,
+        initial_prompt: args.initial_prompt.clone(),
+        save_to_db: args.db,
+    })?;
+
+    if args.no_wait {
+        for job in &queued {
+            println!("queued {}: {}", job.job_id, file_label(&job.input));
+        }
+        return Ok(());
+    }
+
+    std::fs::create_dir_all(&args.out_dir)
+        .with_context(|| format!("cannot create output dir {}", args.out_dir.display()))?;
+    let total = queued.len();
+    let job_ids: Vec<String> = queued.iter().map(|job| job.job_id.clone()).collect();
+    let queued_inputs: Vec<PathBuf> = queued.iter().map(|job| job.input.clone()).collect();
+    let stems = output_stems(&queued_inputs);
+
+    let mut last_progress: Vec<Option<(IpcJobState, u8)>> = vec![None; total];
+    let mut handled: Vec<bool> = vec![false; total];
+    let mut done = 0usize;
+    let mut failed = 0usize;
+    let mut cancelled = 0usize;
+
+    eprintln!(
+        "ipc: submitted {total} file(s) to running Suramak GUI (pid {})",
+        client.endpoint().pid
+    );
+
+    loop {
+        let statuses = client.status(&job_ids)?;
+        for job in statuses {
+            let Some(pos) = job_ids.iter().position(|id| id == &job.job_id) else {
+                continue;
+            };
+            if handled[pos] {
+                continue;
+            }
+            let seq = pos + 1;
+            let state_tuple = (job.state, job.pct);
+            if last_progress[pos] != Some(state_tuple) {
+                last_progress[pos] = Some(state_tuple);
+                if job.state == IpcJobState::Running {
+                    eprint!(
+                        "\r[{seq}/{total}] {}: transcribing… {:>3}%   ",
+                        file_label(&job.input),
+                        job.pct
+                    );
+                }
+            }
+            match job.state {
+                IpcJobState::Queued | IpcJobState::Running => {}
+                IpcJobState::Done => {
+                    handled[pos] = true;
+                    let engine_label = job.engine.as_deref().unwrap_or("unknown");
+                    let seg_count = job
+                        .transcript
+                        .as_ref()
+                        .map(|t| t.segments.len())
+                        .unwrap_or(0);
+                    eprintln!(
+                        "\r[{seq}/{total}] done: {} — {seg_count} segments, engine {engine_label}{}",
+                        file_label(&job.input),
+                        " ".repeat(20)
+                    );
+                    let stem = stems
+                        .get(pos)
+                        .cloned()
+                        .unwrap_or_else(|| "transcript".to_string());
+                    match &job.transcript {
+                        Some(transcript) => {
+                            if let Err(err) =
+                                finish_file(transcript, &[], &stem, formats, &args.out_dir, false)
+                            {
+                                eprintln!("\r[{seq}/{total}] failed to write output: {err}");
+                                failed += 1;
+                                continue;
+                            }
+                            if args.db {
+                                if let Some(id) = job.transcript_id {
+                                    println!("saved to library: id {id}");
+                                }
+                            }
+                            done += 1;
+                        }
+                        None => {
+                            eprintln!(
+                                "\r[{seq}/{total}] failed: {} — GUI returned Done without transcript",
+                                file_label(&job.input)
+                            );
+                            failed += 1;
+                        }
+                    }
+                }
+                IpcJobState::Failed => {
+                    handled[pos] = true;
+                    let reason = job.error.as_deref().unwrap_or("unknown error");
+                    eprintln!(
+                        "\r[{seq}/{total}] failed: {} — {reason}{}",
+                        file_label(&job.input),
+                        " ".repeat(20)
+                    );
+                    failed += 1;
+                }
+                IpcJobState::Cancelled => {
+                    handled[pos] = true;
+                    eprintln!(
+                        "\r[{seq}/{total}] cancelled: {}{}",
+                        file_label(&job.input),
+                        " ".repeat(20)
+                    );
+                    cancelled += 1;
+                }
+            }
+        }
+        if handled.iter().all(|&item| item) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+
+    eprintln!("queue: {done} done, {failed} failed, {cancelled} cancelled of {total}");
+    if failed > 0 || cancelled > 0 {
+        bail!("{failed} failed, {cancelled} cancelled of {total} IPC job(s)");
+    }
+    Ok(())
+}
+
 pub fn run(args: TranscribeArgs) -> Result<()> {
     // Validate the whole batch up front: a typo in path 3 must not start a
     // three-file run whose first two files already wrote output.
     if args.input.is_empty() {
         bail!("no input files");
+    }
+    if args.standalone && args.no_wait {
+        bail!("--no-wait requires a running Suramak GUI and cannot be combined with --standalone");
+    }
+    if !args.cancel.is_empty() && args.no_wait {
+        bail!("--no-wait cannot be combined with --cancel");
     }
     for input in &args.input {
         if !input.is_file() {
@@ -263,8 +457,18 @@ pub fn run(args: TranscribeArgs) -> Result<()> {
             "note: --cancel with a single input has nothing to continue with; the file is still cancelled"
         );
     }
-    let model_path = resolve_model(&args.model)?;
     let formats = parse_formats(&args.formats)?;
+
+    if !args.standalone && cancel.is_empty() {
+        if let Some(client) = IpcClient::connect_live(&paths::ipc_path()?) {
+            return run_via_ipc(&client, &args, &formats);
+        }
+    }
+    if args.no_wait {
+        bail!("--no-wait requires a running Suramak GUI (no live IPC endpoint found)");
+    }
+
+    let model_path = resolve_model(&args.model)?;
     let lang = match args.lang {
         LangArg::Auto => LangMode::Auto,
         LangArg::En => LangMode::Fixed("en".to_string()),
@@ -577,6 +781,8 @@ mod tests {
             out_dir: out,
             db: false,
             cancel: Vec::new(),
+            standalone: true,
+            no_wait: false,
         };
         let err = run(args).expect_err("both inputs are undecodable");
         let message = err.to_string();
@@ -603,12 +809,219 @@ mod tests {
             out_dir: out,
             db: false,
             cancel: vec![2],
+            standalone: true,
+            no_wait: false,
         };
         let err = run(args).expect_err("the kept input is undecodable");
         let message = err.to_string();
         assert!(
             message.contains("1 of 2 files failed"),
             "unexpected: {message}"
+        );
+    }
+
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct RestoreDataDir {
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl Drop for RestoreDataDir {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(value) => std::env::set_var("SURAMAK_DATA_DIR", value),
+                None => std::env::remove_var("SURAMAK_DATA_DIR"),
+            }
+        }
+    }
+
+    #[test]
+    fn ipc_handoff_no_wait_submits_jobs_without_local_model() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let root = tempfile::tempdir().expect("temp data dir");
+        let _restore = RestoreDataDir {
+            previous: std::env::var_os("SURAMAK_DATA_DIR"),
+        };
+        std::env::set_var("SURAMAK_DATA_DIR", root.path());
+
+        let mut server =
+            suramak_core::ipc::IpcServer::bind(paths::ipc_path().expect("ipc path")).expect("bind");
+        let audio = root.path().join("clip.wav");
+        std::fs::write(&audio, b"fake wav").expect("write clip");
+
+        run(TranscribeArgs {
+            input: vec![audio.clone()],
+            model: "nonexistent-standalone-model".to_string(),
+            lang: LangArg::En,
+            engine: None,
+            fast: false,
+            initial_prompt: Some("Suramak".to_string()),
+            formats: "txt".to_string(),
+            out_dir: root.path().to_path_buf(),
+            db: true,
+            cancel: Vec::new(),
+            standalone: false,
+            no_wait: true,
+        })
+        .expect("--no-wait must enqueue via IPC without resolving local model");
+
+        let cmd = server
+            .try_recv_command()
+            .expect("IPC server must receive Submit");
+        match cmd {
+            suramak_core::ipc::IpcCommand::Submit { jobs, request } => {
+                assert_eq!(jobs.len(), 1);
+                assert_eq!(request.lang.as_deref(), Some("en"));
+                assert_eq!(
+                    request.model.as_deref(),
+                    Some("nonexistent-standalone-model")
+                );
+                assert_eq!(request.initial_prompt.as_deref(), Some("Suramak"));
+                assert!(request.save_to_db);
+                assert_eq!(
+                    jobs[0].input,
+                    canonical_input_path(&audio).expect("canonical path")
+                );
+            }
+            other => panic!("expected Submit, got {other:?}"),
+        }
+        server.shutdown();
+    }
+
+    #[test]
+    fn ipc_handoff_waits_for_completion_and_writes_exports() {
+        use suramak_core::transcript::{Segment, Source};
+
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let root = tempfile::tempdir().expect("temp data dir");
+        let out_dir = tempfile::tempdir().expect("temp out dir");
+        let _restore = RestoreDataDir {
+            previous: std::env::var_os("SURAMAK_DATA_DIR"),
+        };
+        std::env::set_var("SURAMAK_DATA_DIR", root.path());
+
+        let server = std::sync::Arc::new(std::sync::Mutex::new(
+            suramak_core::ipc::IpcServer::bind(paths::ipc_path().expect("ipc path")).expect("bind"),
+        ));
+        let audio = root.path().join("meeting.wav");
+        std::fs::write(&audio, b"fake wav").expect("write clip");
+
+        let server_pump = std::sync::Arc::clone(&server);
+        let pump = std::thread::spawn(move || {
+            for _ in 0..100 {
+                let cmd = {
+                    let guard = server_pump.lock().unwrap();
+                    guard.try_recv_command()
+                };
+                if let Some(suramak_core::ipc::IpcCommand::Submit { mut jobs, .. }) = cmd {
+                    let mut job = jobs.remove(0);
+                    job.state = IpcJobState::Running;
+                    job.pct = 50;
+                    server_pump.lock().unwrap().update_status(job.clone());
+                    std::thread::sleep(Duration::from_millis(20));
+
+                    let transcript = Transcript::new(
+                        "meeting.wav".to_string(),
+                        Source::File {
+                            name: "meeting.wav".to_string(),
+                        },
+                        "tiny".to_string(),
+                        Some("en".to_string()),
+                        None,
+                        vec![Segment {
+                            idx: 0,
+                            start_ms: 0,
+                            end_ms: 1500,
+                            text: "Hello via IPC.".to_string(),
+                        }],
+                    );
+                    job.state = IpcJobState::Done;
+                    job.pct = 100;
+                    job.transcript_id = Some(transcript.id);
+                    job.transcript = Some(transcript);
+                    job.engine = Some("cpu".to_string());
+                    server_pump.lock().unwrap().update_status(job);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+
+        run(TranscribeArgs {
+            input: vec![audio],
+            model: "tiny".to_string(),
+            lang: LangArg::En,
+            engine: None,
+            fast: false,
+            initial_prompt: None,
+            formats: "txt,json".to_string(),
+            out_dir: out_dir.path().to_path_buf(),
+            db: false,
+            cancel: Vec::new(),
+            standalone: false,
+            no_wait: false,
+        })
+        .expect("IPC run must succeed and export files");
+
+        pump.join().expect("pump thread");
+        let txt = std::fs::read_to_string(out_dir.path().join("meeting.txt")).expect("txt export");
+        assert!(txt.contains("Hello via IPC."), "unexpected txt: {txt}");
+        let json =
+            std::fs::read_to_string(out_dir.path().join("meeting.json")).expect("json export");
+        assert!(json.contains("Hello via IPC."), "unexpected json: {json}");
+        server.lock().unwrap().shutdown();
+    }
+
+    #[test]
+    fn no_live_ipc_falls_back_to_standalone_and_refuses_no_wait() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let root = tempfile::tempdir().expect("temp data dir");
+        let _restore = RestoreDataDir {
+            previous: std::env::var_os("SURAMAK_DATA_DIR"),
+        };
+        std::env::set_var("SURAMAK_DATA_DIR", root.path());
+
+        let audio = root.path().join("clip.wav");
+        std::fs::write(&audio, b"not audio at all").expect("write clip");
+
+        let no_wait_err = run(TranscribeArgs {
+            input: vec![audio.clone()],
+            model: fake_model().display().to_string(),
+            lang: LangArg::En,
+            engine: Some(EngineArg::Cpu),
+            fast: false,
+            initial_prompt: None,
+            formats: "txt".to_string(),
+            out_dir: root.path().to_path_buf(),
+            db: false,
+            cancel: Vec::new(),
+            standalone: false,
+            no_wait: true,
+        })
+        .expect_err("--no-wait without live GUI must error");
+        assert!(
+            no_wait_err.to_string().contains("running Suramak GUI"),
+            "unexpected error: {no_wait_err}"
+        );
+
+        let fallback_err = run(TranscribeArgs {
+            input: vec![audio],
+            model: fake_model().display().to_string(),
+            lang: LangArg::En,
+            engine: Some(EngineArg::Cpu),
+            fast: false,
+            initial_prompt: None,
+            formats: "txt".to_string(),
+            out_dir: root.path().to_path_buf(),
+            db: false,
+            cancel: Vec::new(),
+            standalone: false,
+            no_wait: false,
+        })
+        .expect_err("no live IPC must fall back to standalone QueueDriver");
+        assert!(
+            fallback_err.to_string().contains("1 of 1 file failed"),
+            "unexpected fallback error: {fallback_err}"
         );
     }
 }

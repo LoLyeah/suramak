@@ -4287,6 +4287,7 @@ dependencies = [
  "suramak-android-spike",
  "suramak-asr",
  "suramak-core",
+ "suramak-playback",
  "suramak-ui",
  "uuid",
 ]
@@ -4402,6 +4403,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "thiserror 2.0.21",
  "windows 0.62.2",
+ "x11rb",
 ]
 
 [[package]]

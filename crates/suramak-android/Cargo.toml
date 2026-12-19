@@ -18,6 +18,8 @@ suramak-asr = { path = "../suramak-asr" }
 # winit/glass edges, so it compiles for Android unchanged — the point of the
 # split.
 suramak-ui = { path = "../suramak-ui" }
+# Compact editor audio playback (cpal / Oboe on Android, already in Cargo.lock).
+suramak-playback = { path = "../suramak-playback" }
 # M13d: the JSON command protocol between Kotlin and the model host. Already a
 # workspace dependency of `suramak-core` — no new package.
 serde_json = { workspace = true }

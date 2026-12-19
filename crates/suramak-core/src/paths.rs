@@ -111,6 +111,11 @@ pub fn settings_path() -> Result<PathBuf, SuramakError> {
     Ok(data_dir()?.join("settings.toml"))
 }
 
+/// Returns the path to the desktop shared-queue IPC descriptor (`data_dir/ipc.json`, M21 #8).
+pub fn ipc_path() -> Result<PathBuf, SuramakError> {
+    Ok(data_dir()?.join("ipc.json"))
+}
+
 /// Creates all required directories, returning the data dir path.
 pub fn ensure_dirs() -> Result<PathBuf, SuramakError> {
     let dir = data_dir()?;
@@ -252,6 +257,7 @@ mod tests {
         assert_eq!(recordings_dir().unwrap(), data.join("recordings"));
         assert_eq!(db_path().unwrap(), data.join("suramak.db"));
         assert_eq!(settings_path().unwrap(), data.join("settings.toml"));
+        assert_eq!(ipc_path().unwrap(), data.join("ipc.json"));
         let text = data.to_string_lossy();
         assert!(
             !text.contains("Roaming") && !text.contains(r"\suramak\Suramak"),

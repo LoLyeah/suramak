@@ -28,6 +28,8 @@ pub mod export_job;
 pub mod jobs;
 pub mod mic;
 pub mod model_host;
+// Compact editor audio playback controller (host-testable seam over suramak-playback).
+pub mod playback_bridge;
 #[cfg(target_os = "android")]
 pub mod shell;
 // M22B: the voice-note offer and the paged transcript notification (pure).

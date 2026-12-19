@@ -274,7 +274,7 @@ jobs:
   # release notes. The decision is recorded in
   # docs/reports/M14x-windows-release.md.
   windows-app:
-    name: Windows app (zip, x86_64)
+    name: Windows app (zip + installer, x86_64)
     runs-on: windows-2022
     timeout-minutes: 60
     env:
@@ -381,12 +381,45 @@ jobs:
           if ($cliHeaders -notmatch '\(Windows CUI\)') { throw "packaged suramak-cli.exe is not a console binary — wrong binary in the zip?" }
           Write-Host "PE-OK: suramak.exe (Windows GUI), suramak-cli.exe (Windows CUI), no VCRUNTIME/MSVCP imports"
 
+      - name: Build Windows per-user installer (Inno Setup) + .sha256
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = $env:GITHUB_REF_NAME
+          $ver = $tag.TrimStart('v')
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            $cmd = Get-Command iscc.exe -ErrorAction SilentlyContinue
+            if (-not $cmd) { throw "ISCC.exe (Inno Setup 6) not found on runner" }
+            $iscc = $cmd.Source
+          }
+
+          & $iscc "/DMyAppVersion=$ver" "packaging/windows/suramak.iss"
+          if ($LASTEXITCODE -ne 0) { throw "ISCC.exe failed with exit code $LASTEXITCODE" }
+
+          $built = "build/windows-installer/Suramak-v$ver-windows-x86_64-setup.exe"
+          if (-not (Test-Path $built)) { throw "Inno Setup did not produce $built" }
+
+          $setup = "Suramak-$tag-windows-x86_64-setup.exe"
+          Copy-Item -Path $built -Destination $setup -Force
+          if ((Get-Item $setup).Length -le 0) { throw "$setup is empty" }
+
+          $hash = (Get-FileHash -Path $setup -Algorithm SHA256).Hash.ToLowerInvariant()
+          $sha = "$setup.sha256"
+          [System.IO.File]::WriteAllText((Join-Path (Get-Location) $sha), "$hash  $setup`n")
+          $recorded = ((Get-Content $sha -Raw) -split '\s+')[0]
+          if ($recorded -ne $hash) { throw "sha256 file does not match $setup" }
+          Write-Host "packaged $setup ($((Get-Item $setup).Length) bytes)"
+          Write-Host "sha256 $hash"
+
       - uses: actions/upload-artifact@v7
         with:
           name: windows-app
           path: |
             suramak-*-windows-x86_64.zip
             suramak-*-windows-x86_64.zip.sha256
+            Suramak-*-windows-x86_64-setup.exe
+            Suramak-*-windows-x86_64-setup.exe.sha256
           if-no-files-found: error
 
   release:
@@ -421,7 +454,7 @@ jobs:
             echo "Ad-hoc signed build: on first launch macOS may ask you to right-click → Open (Gatekeeper)."
             echo "Models are not bundled — they download on first use (sha256-pinned)."
             echo "Linux: extract the tarball and run ./suramak — needs a Vulkan or OpenGL capable desktop; suramak.desktop + icon are included for your app menu."
-            echo "Windows: extract the zip and run suramak.exe (suramak-cli.exe is the console CLI) — no installer; verify the download against the .sha256 file."
+            echo "Windows: run the per-user installer (Suramak-$GITHUB_REF_NAME-windows-x86_64-setup.exe) or extract the portable zip and run suramak.exe (suramak-cli.exe is the console CLI); verify downloads against their .sha256 files."
             echo "Windows may show a SmartScreen note on first launch — More info → Run anyway; the binary is bit-for-bit the CI build with a published sha256."
             echo "Android: install the arm64-v8a APK (Android 10+; the model downloads on first use)."
             echo "Owner checklist for this machine: docs/USER_SMOKE.md"
@@ -443,6 +476,8 @@ jobs:
             suramak-*-linux-x86_64.tar.gz
             suramak-*-windows-x86_64.zip
             suramak-*-windows-x86_64.zip.sha256
+            Suramak-*-windows-x86_64-setup.exe
+            Suramak-*-windows-x86_64-setup.exe.sha256
             suramak-*-android-arm64-v8a.apk
             suramak-*-android-arm64-v8a.apk.sha256
             appcast.xml
