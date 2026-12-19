@@ -22,13 +22,13 @@ Native Rust (`egui` + `wgpu`), no webview and no `ffmpeg`. Free and open source 
 
 - **On-device speech-to-text** with `whisper.cpp` — English and Indonesian are first-class, and any Whisper language code works. Optional faster English engines (Parakeet, and Apple `SpeechTranscriber` on macOS 26+).
 - **Files, video and voice notes** — audio, `mp4`/`mov`/`m4v`/`mkv`/`webm`, and Opus voice notes, decoded natively (`libopus` built in). No media converter to install.
-- **Recording that handles real rooms** — mix several inputs (two mics, or mic + system audio) into one drift-corrected recording; on macOS, capture a single app's audio. A provisional transcript grows live and is replaced by the full-file pass on stop.
+- **Recording that handles real rooms** — mix several inputs (two mics, or mic + system audio via macOS CoreAudio taps, Windows WASAPI loopback, or Linux PipeWire/PulseAudio monitor) into one drift-corrected recording; on macOS, capture a single app's audio. Includes a global hotkey and floating capture HUD on macOS and Windows. A provisional transcript grows live and is replaced by the full-file pass on stop.
 - **A queue that survives the OS** — an interrupted transcription resumes at the last committed segment, producing output byte-equal to an uninterrupted run.
-- **A real editor** — undoable split/merge, word-level highlighting during playback, find-with-seek, glossaries, and line-length advisories.
-- **Speakers** — on-device diarization on desktop (session-local clusters, never identity), plus manual tagging everywhere: rename, colour, merge, split, assign per turn.
+- **A real editor** — cached multiresolution waveform with draggable segment boundaries, undoable split/merge, word-level highlighting during playback, find-with-seek, glossaries, and line-length advisories.
+- **Speakers** — on-device diarization on desktop (session-local clusters, never identity), manual tagging everywhere (rename, colour, merge, split, assign per turn), and a strictly manual speaker directory (`People`) with zero voice embeddings.
 - **Search everything you've said** — full-text search across the whole library (SQLite FTS5, ~16 ms p95 over 8,000 segments), with mini-waveforms and speaker pips.
-- **Exports** — SRT, VTT, ASS, Markdown, TXT and JSON, optionally with speaker labels, plus quote-card PNGs.
-- **Optional polish** through your own OpenAI-compatible endpoint, text-only or audio-aware, reviewed side by side. The app is fully usable without it.
+- **Exports** — SRT, VTT, ASS, Markdown, TXT and JSON, optionally with speaker labels, plus 1200 px desktop and 1080 px Android quote-card PNGs.
+- **Optional polish & structured meeting notes** — choose your own OpenAI-compatible endpoint (text-only or audio-aware) or optional offline local GGUF models (`models/slm/` via an isolated local inference binary, zero automatic fallback), with side-by-side diff review and citation-verified structured meeting notes (`Summary`, `Decisions`, `Action items` with clickable timestamps). The app is fully usable without it.
 - **Android that stays out of the way** — share a voice note from any chat app and the transcript comes back in a paged notification; foreground recording with notification controls and a Quick Settings tile. No `NotificationListener`, no media scraping.
 
 ## Download
@@ -38,7 +38,7 @@ Builds for every platform live on the [releases page](https://github.com/LoLyeah
 | Platform | Asset | Notes |
 | :--- | :--- | :--- |
 | **macOS 13+** (Apple Silicon) | `Suramak-v<version>-macos-arm64.dmg` / `.zip` | Ad-hoc signed — right-click → Open on first launch. In-app updates. |
-| **Windows 11** (x86_64) | `suramak-v<version>-windows-x86_64.zip` | Portable app + CLI, no installer. Unsigned: SmartScreen → *More info* → *Run anyway*. |
+| **Windows 11** (x86_64) | `suramak-v<version>-windows-x86_64.zip` | Portable app + CLI (plus per-user Inno Setup script `packaging/windows/suramak.iss`; see [`docs/windows.md`](docs/windows.md)). Unsigned: SmartScreen → *More info* → *Run anyway*. |
 | **Linux** (x86_64) | `suramak-v<version>-linux-x86_64.tar.gz` | Run `./suramak`; a `.desktop` entry is included. |
 | **Android 10+** (arm64-v8a) | `suramak-<version>-android-arm64-v8a.apk` | Signed APK. |
 
@@ -87,7 +87,7 @@ Tests: `cargo test --workspace`. The Android shells need the NDK plus `cargo ndk
 | `suramak-core` | Domain types, SQLite store, exports, checksummed resumable downloads |
 | `suramak-asr` | Whisper pipeline, worker, durable queue, drift-corrected mixer |
 | `suramak-playback` | Decoding and synchronized playback |
-| `suramak-taps` | macOS system-audio and per-app capture |
+| `suramak-taps` | macOS system-audio/per-app taps and macOS/Windows global hotkeys |
 | `suramak-glass` | AppKit materials, Windows DWM backdrop, Linux no-op |
 | `suramak-ui` | The cross-platform application |
 | `suramak-android` | Android NDK `cdylib` and JNI host |
@@ -103,7 +103,7 @@ Tests: `cargo test --workspace`. The Android shells need the NDK plus `cargo ndk
 
 - [`docs/PLAN.md`](docs/PLAN.md) — the engineering plan · [`docs/PLAN-NOTES.md`](docs/PLAN-NOTES.md) — verified notes and measurements
 - [`docs/reports/`](docs/reports/) — per-slice reports, including what was rejected and why
-- [`docs/UPDATES.md`](docs/UPDATES.md) — the macOS updater's build and release wiring
+- [`docs/UPDATES.md`](docs/UPDATES.md) — the macOS updater's build and release wiring · [`docs/windows.md`](docs/windows.md) — Windows install, build and local Polish guide
 - [`docs/USER_SMOKE.md`](docs/USER_SMOKE.md) — the release checklist · [`CHANGELOG.md`](CHANGELOG.md) — what shipped when
 
 ## License

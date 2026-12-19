@@ -8,10 +8,10 @@
 ;   cargo build --release -p suramak-ui -p suramak-cli
 ;   iscc packaging\windows\suramak.iss
 ; Override version if needed:
-;   iscc /DMyAppVersion=0.8.4 packaging\windows\suramak.iss
+;   iscc /DMyAppVersion=0.9.0 packaging\windows\suramak.iss
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.8.4"
+  #define MyAppVersion "0.9.0"
 #endif
 
 #define MyAppName "Suramak"

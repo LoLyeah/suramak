@@ -16,8 +16,8 @@ User and developer guide for the Windows (`x86_64-pc-windows-msvc`) build of Sur
 2. Verify the download digest in PowerShell before extracting:
 
    ```powershell
-   Get-FileHash .\suramak-v0.8.4-windows-x86_64.zip -Algorithm SHA256
-   Get-Content .\suramak-v0.8.4-windows-x86_64.zip.sha256
+   Get-FileHash .\suramak-v0.9.0-windows-x86_64.zip -Algorithm SHA256
+   Get-Content .\suramak-v0.9.0-windows-x86_64.zip.sha256
    ```
 
 3. Extract the zip anywhere (for example `%LOCALAPPDATA%\Programs\Suramak\`) and launch `suramak.exe` (`suramak-cli.exe` sits beside it).
@@ -75,7 +75,7 @@ You can inspect enumerated WASAPI capture devices with:
 ## Platform scope on Windows
 
 - **Speech engine:** `whisper.cpp` on CPU (AVX2 portable baseline) + built-in native Opus decoding (`libopus`). Apple Core ML, Metal, `SpeechTranscriber`, and macOS Process Taps do not apply on Windows; Parakeet (`sherpa-onnx`) is not bundled in Windows releases.
-- **System-audio capture:** Not included in the Windows release yet (microphone capture via WASAPI works).
+- **System-audio capture:** Whole-endpoint desktop audio loopback via WASAPI (`M16.5`) alongside WASAPI microphone capture; per-app capture remains macOS-only.
 - **Polish API key:** Stored in **Windows Credential Manager** (`Suramak` / `polish`), or read from `SURAMAK_OPENAI_API_KEY`.
 - **In-app updates:** Not included on Windows; download new releases from GitHub Releases.
 

@@ -1,7 +1,7 @@
 # M18.2 Report — Quote Card (Selected Segment → Local PNG)
 
 **Plan / Workorder:** `docs/PLAN-M15-M18.md` §M18.2 · `docs/WORKORDER-M18B.md`  
-**Status:** Desktop renderer, export sheet wiring, and unit tests implemented (pending workspace verification run by `@tester`).
+**Status:** Verified — desktop renderer, export sheet wiring, and unit tests implemented and verified green on Windows (`cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and 1,593 passing workspace tests).
 
 ---
 

@@ -2,8 +2,10 @@
 """Bump the Suramak version everywhere it is mirrored.
 
 Updates: Cargo.toml ([workspace.package] version), packaging/Info.plist
-(CFBundleShortVersionString + CFBundleVersion), and rotates CHANGELOG.md
-([Unreleased] -> [X.Y.Z] - date).
+(CFBundleShortVersionString + CFBundleVersion), Windows resource/manifest/
+installer files (packaging/windows/suramak.{rc,manifest,iss},
+suramak-cli.{rc,manifest}), android/app/build.gradle.kts (versionCode +
+versionName), and rotates CHANGELOG.md ([Unreleased] -> [X.Y.Z] - date).
 
 Usage: python3 scripts/bump_version.py X.Y.Z[-pre]
 """
@@ -18,7 +20,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 def bump_cargo(version: str) -> None:
     path = ROOT / "Cargo.toml"
-    lines = path.read_text().splitlines(keepends=True)
+    lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
     in_section = False
     done = False
     for i, line in enumerate(lines):
@@ -30,7 +32,7 @@ def bump_cargo(version: str) -> None:
             done = True
     if not done:
         sys.exit("Cargo.toml: no version line found in [workspace.package]")
-    path.write_text("".join(lines))
+    path.write_text("".join(lines), encoding="utf-8")
 
 
 def bump_plist(version: str) -> None:
@@ -43,20 +45,53 @@ def bump_plist(version: str) -> None:
         plistlib.dump(data, fh, sort_keys=False)
 
 
-def bump_windows_rc(version: str) -> None:
-    """The Windows resource's version literals.
+def _sub_required(pattern: str, repl: str, text: str, label: str) -> str:
+    updated, count = re.subn(pattern, repl, text)
+    if count == 0:
+        sys.exit(f"{label}: pattern not found ({pattern})")
+    return updated
 
-    `crates/suramak-ui/build.rs` fails the build when these drift from
-    CARGO_PKG_VERSION, so a bump that skips this file breaks the windows job.
+
+def bump_windows_rc(version: str) -> None:
+    """Sync all Windows resource, manifest, and installer version literals.
+
+    `crates/suramak-ui/build.rs` and `crates/suramak-cli/build.rs` fail the
+    build when `.rc` or `.manifest` literals drift from CARGO_PKG_VERSION, and
+    `packaging/windows/suramak.iss` stamps the Inno Setup installer version.
     """
-    path = ROOT / "packaging" / "windows" / "suramak.rc"
-    text = path.read_text()
-    numeric = version.split("-")[0].replace(".", ",") + ",0"
-    text = re.sub(r"(?m)^FILEVERSION .*$", f"FILEVERSION {numeric}", text)
-    text = re.sub(r"(?m)^PRODUCTVERSION .*$", f"PRODUCTVERSION {numeric}", text)
-    text = re.sub(r'VALUE "FileVersion", "[^"]*"', f'VALUE "FileVersion", "{version}"', text)
-    text = re.sub(r'VALUE "ProductVersion", "[^"]*"', f'VALUE "ProductVersion", "{version}"', text)
-    path.write_text(text)
+    base = version.split("-")[0]
+    numeric_comma = base.replace(".", ",") + ",0"
+    numeric_dot = base + ".0"
+
+    for name in ("suramak.rc", "suramak-cli.rc"):
+        path = ROOT / "packaging" / "windows" / name
+        text = path.read_text(encoding="utf-8")
+        text = _sub_required(r"(?m)^FILEVERSION .*$", f"FILEVERSION {numeric_comma}", text, name)
+        text = _sub_required(r"(?m)^PRODUCTVERSION .*$", f"PRODUCTVERSION {numeric_comma}", text, name)
+        text = _sub_required(r'VALUE "FileVersion", "[^"]*"', f'VALUE "FileVersion", "{version}"', text, name)
+        text = _sub_required(r'VALUE "ProductVersion", "[^"]*"', f'VALUE "ProductVersion", "{version}"', text, name)
+        path.write_text(text, encoding="utf-8")
+
+    for name, identity in (("suramak.manifest", "dev.suramak.app"), ("suramak-cli.manifest", "dev.suramak.cli")):
+        path = ROOT / "packaging" / "windows" / name
+        text = path.read_text(encoding="utf-8")
+        text = _sub_required(
+            rf'(name="{re.escape(identity)}"\s+version=")[^"]+(")',
+            rf"\g<1>{numeric_dot}\g<2>",
+            text,
+            name,
+        )
+        path.write_text(text, encoding="utf-8")
+
+    iss_path = ROOT / "packaging" / "windows" / "suramak.iss"
+    iss_text = iss_path.read_text(encoding="utf-8")
+    iss_text = _sub_required(
+        r'(?m)^(\s*#define\s+MyAppVersion\s+)"[^"]+"',
+        rf'\g<1>"{version}"',
+        iss_text,
+        "suramak.iss",
+    )
+    iss_path.write_text(iss_text, encoding="utf-8")
 
 
 def bump_gradle(version: str) -> None:
@@ -65,21 +100,21 @@ def bump_gradle(version: str) -> None:
     major, minor, patch = (int(x) for x in version.split("-")[0].split("."))
     code = major * 100000 + minor * 100 + patch
     path = ROOT / "android" / "app" / "build.gradle.kts"
-    text = path.read_text()
-    text = re.sub(r"versionCode = \d+", f"versionCode = {code}", text)
-    text = re.sub(r'versionName = "[^"]+"', f'versionName = "{version}"', text)
-    path.write_text(text)
+    text = path.read_text(encoding="utf-8")
+    text = _sub_required(r"versionCode = \d+", f"versionCode = {code}", text, "build.gradle.kts")
+    text = _sub_required(r'versionName = "[^"]+"', f'versionName = "{version}"', text, "build.gradle.kts")
+    path.write_text(text, encoding="utf-8")
 
 
 def rotate_changelog(version: str) -> None:
     path = ROOT / "CHANGELOG.md"
-    text = path.read_text()
+    text = path.read_text(encoding="utf-8")
     today = datetime.date.today().isoformat()
     if "## [Unreleased]" not in text:
         sys.exit("CHANGELOG.md: no [Unreleased] section to rotate")
     text = text.replace("## [Unreleased]",
                         f"## [Unreleased]\n\n## [{version}] - {today}", 1)
-    path.write_text(text)
+    path.write_text(text, encoding="utf-8")
 
 
 def main() -> None:
@@ -91,7 +126,12 @@ def main() -> None:
     bump_windows_rc(version)
     bump_gradle(version)
     rotate_changelog(version)
-    print(f"bumped to {version}: Cargo.toml, packaging/Info.plist, packaging/windows/suramak.rc, android/app/build.gradle.kts, CHANGELOG.md")
+    print(
+        f"bumped to {version}: Cargo.toml, packaging/Info.plist, "
+        "packaging/windows/suramak.{rc,manifest,iss}, "
+        "packaging/windows/suramak-cli.{rc,manifest}, "
+        "android/app/build.gradle.kts, CHANGELOG.md"
+    )
 
 
 if __name__ == "__main__":
