@@ -52,11 +52,42 @@
 //! against the real crate (the throwaway `build/probe-updates` probe — the
 //! M10B probe pattern). The macOS CI and release builds compile the real thing.
 
-/// Whether this build carries the in-app updater: the `updates` cargo feature
-/// **and** a macOS target (the crate links `Sparkle.framework` and the menu
-/// item is AppKit — neither exists anywhere else).
+/// Whether this build carries an in-app updater: the `updates` cargo feature
+/// on macOS (Sparkle 2) or Windows (Ed25519-signed manifest + Inno Setup / zip).
 pub const fn compiled() -> bool {
-    cfg!(all(feature = "updates", target_os = "macos"))
+    cfg!(all(
+        feature = "updates",
+        any(target_os = "macos", target_os = "windows")
+    ))
+}
+
+/// Platform-neutral update status surfaced in Settings → Updates.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum UpdateUiStatus {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate,
+    Available {
+        version: String,
+        notes_md: String,
+        install_kind: String,
+        bytes: u64,
+    },
+    Downloading {
+        version: String,
+        pct: u8,
+    },
+    ReadyToInstall {
+        version: String,
+        install_kind: String,
+        path: String,
+    },
+    RevealedPortable {
+        version: String,
+        path: String,
+    },
+    Error(String),
 }
 
 /// The packaging contract, compiled on every platform: the macOS `imp` module
@@ -161,30 +192,407 @@ impl Updater {
         };
         imp::set_automatic_checks(handle, enabled);
     }
+    /// Triggers an immediate user-initiated check for updates.
+    pub fn check_now(&mut self) {
+        let Some(handle) = self.handle.as_mut() else {
+            return;
+        };
+        if let Err(err) = handle.updater.check_for_updates() {
+            tracing::warn!(error = %err, "updates: the check request was refused");
+        }
+    }
+
+    /// Sparkle manages its own UI and progress window on macOS.
+    pub fn poll(&mut self) -> Option<UpdateUiStatus> {
+        None
+    }
+
+    /// Sparkle manages downloads directly on macOS.
+    pub fn start_download(&mut self) {}
+
+    /// Sparkle manages install & relaunch directly on macOS.
+    pub fn install_and_relaunch(&mut self) -> Result<bool, String> {
+        Ok(false)
+    }
+
+    /// Sparkle manages skipped versions directly on macOS.
+    pub fn skip_version(&mut self, _version: &str) {}
 }
 
-#[cfg(not(all(feature = "updates", target_os = "macos")))]
+#[cfg(all(feature = "updates", target_os = "windows"))]
 pub struct Updater {
-    /// The stub carries no state: without the feature (or off-macOS) there is
-    /// nothing to run, and the module keeps the same API shape so `main.rs`
-    /// needs no cfg.
+    handle: win_imp::Handle,
+}
+
+#[cfg(all(feature = "updates", target_os = "windows"))]
+impl Updater {
+    pub fn start(automatic_checks: bool) -> Self {
+        Self {
+            handle: win_imp::start(automatic_checks),
+        }
+    }
+
+    pub fn set_automatic_checks(&mut self, enabled: bool) {
+        win_imp::set_automatic_checks(&mut self.handle, enabled);
+    }
+
+    pub fn check_now(&mut self) {
+        win_imp::check_now(&mut self.handle);
+    }
+
+    pub fn poll(&mut self) -> Option<UpdateUiStatus> {
+        win_imp::poll(&mut self.handle)
+    }
+
+    pub fn start_download(&mut self) {
+        win_imp::start_download(&mut self.handle);
+    }
+
+    pub fn install_and_relaunch(&mut self) -> Result<bool, String> {
+        win_imp::install_and_relaunch(&mut self.handle)
+    }
+
+    pub fn skip_version(&mut self, version: &str) {
+        win_imp::skip_version(&mut self.handle, version);
+    }
+}
+
+#[cfg(not(all(feature = "updates", any(target_os = "macos", target_os = "windows"))))]
+pub struct Updater {
+    /// The stub carries no state: without the feature (or on Linux/Android)
+    /// there is nothing to run, and the module keeps the same API shape.
     _private: (),
 }
 
-#[cfg(not(all(feature = "updates", target_os = "macos")))]
+#[cfg(not(all(feature = "updates", any(target_os = "macos", target_os = "windows"))))]
 impl Updater {
     /// The stub: logs why the updater is off and does nothing. Same signature
     /// as the real [`Updater::start`] — the only difference is the build.
     pub fn start(_automatic_checks: bool) -> Self {
         tracing::info!(
-            "updates: no updater in this build — the `updates` feature is macOS-only and OFF \
-             by default (default builds are unchanged)"
+            "updates: no updater in this build — the `updates` feature is OFF by default \
+             or unavailable on this platform"
         );
         Self { _private: () }
     }
 
     /// The stub: nothing to apply (no updater exists in this build).
     pub fn set_automatic_checks(&mut self, _enabled: bool) {}
+
+    pub fn check_now(&mut self) {}
+
+    pub fn poll(&mut self) -> Option<UpdateUiStatus> {
+        None
+    }
+
+    pub fn start_download(&mut self) {}
+
+    pub fn install_and_relaunch(&mut self) -> Result<bool, String> {
+        Ok(false)
+    }
+
+    pub fn skip_version(&mut self, _version: &str) {}
+}
+
+// ---------------------------------------------------------------------------
+// The Windows implementation — Ed25519-signed manifest + Inno Setup / zip
+// ---------------------------------------------------------------------------
+
+#[cfg(all(feature = "updates", target_os = "windows"))]
+mod win_imp {
+    use std::path::PathBuf;
+    use std::sync::mpsc::{self, Receiver, Sender};
+
+    use suramak_core::paths;
+    use suramak_core::updates::{
+        self, InstallKind, UpdateState, WindowsUpdateManifest, PLACEHOLDER_PUBLIC_ED_KEY,
+    };
+
+    use super::UpdateUiStatus;
+
+    /// Build-time Ed25519 public key (base64, 32 bytes). Falls back to the
+    /// placeholder sentinel so unconfigured builds stay safely dormant.
+    fn public_ed_key() -> &'static str {
+        option_env!("SURAMAK_WINDOWS_UPDATE_PUBKEY").unwrap_or(PLACEHOLDER_PUBLIC_ED_KEY)
+    }
+
+    enum WorkerMsg {
+        CheckResult {
+            result: Result<Option<WindowsUpdateManifest>, String>,
+            manual: bool,
+            checked_unix: i64,
+        },
+        DownloadProgress {
+            version: String,
+            pct: u8,
+        },
+        DownloadDone {
+            version: String,
+            result: Result<PathBuf, String>,
+        },
+    }
+
+    pub(super) struct Handle {
+        automatic: bool,
+        install_kind: InstallKind,
+        state_path: Option<PathBuf>,
+        downloads_dir: Option<PathBuf>,
+        state: UpdateState,
+        tx: Sender<WorkerMsg>,
+        rx: Receiver<WorkerMsg>,
+        checking: bool,
+        downloading: bool,
+        available: Option<WindowsUpdateManifest>,
+        ready_path: Option<PathBuf>,
+    }
+
+    fn now_unix() -> i64 {
+        chrono::Utc::now().timestamp()
+    }
+
+    pub(super) fn start(automatic_checks: bool) -> Handle {
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(PathBuf::from))
+            .unwrap_or_else(|| PathBuf::from("."));
+        let install_kind = updates::detect_install_kind(&exe_dir);
+        let data_dir = paths::data_dir().ok();
+        let state_path = data_dir.as_ref().map(|d| d.join("update-state.json"));
+        let downloads_dir = data_dir.as_ref().map(|d| d.join("updates"));
+        let state = state_path
+            .as_deref()
+            .map(UpdateState::load)
+            .unwrap_or_default();
+        let (tx, rx) = mpsc::channel();
+        let mut handle = Handle {
+            automatic: automatic_checks,
+            install_kind,
+            state_path,
+            downloads_dir,
+            state,
+            tx,
+            rx,
+            checking: false,
+            downloading: false,
+            available: None,
+            ready_path: None,
+        };
+        if public_ed_key() == PLACEHOLDER_PUBLIC_ED_KEY {
+            tracing::warn!(
+                "updates: Windows updater is dormant — SURAMAK_WINDOWS_UPDATE_PUBKEY is not set"
+            );
+            return handle;
+        }
+        if automatic_checks && updates::should_auto_check(handle.state.last_check_unix, now_unix())
+        {
+            spawn_check(&mut handle, false);
+        }
+        handle
+    }
+
+    pub(super) fn set_automatic_checks(handle: &mut Handle, enabled: bool) {
+        if handle.automatic == enabled {
+            return;
+        }
+        handle.automatic = enabled;
+        if enabled
+            && public_ed_key() != PLACEHOLDER_PUBLIC_ED_KEY
+            && updates::should_auto_check(handle.state.last_check_unix, now_unix())
+        {
+            spawn_check(handle, false);
+        }
+    }
+
+    pub(super) fn check_now(handle: &mut Handle) {
+        if handle.checking || handle.downloading {
+            return;
+        }
+        spawn_check(handle, true);
+    }
+
+    fn spawn_check(handle: &mut Handle, manual: bool) {
+        handle.checking = true;
+        let tx = handle.tx.clone();
+        let current = env!("CARGO_PKG_VERSION").to_string();
+        let pubkey = public_ed_key().to_string();
+        std::thread::Builder::new()
+            .name("suramak-update-check".to_string())
+            .spawn(move || {
+                let checked_unix = now_unix();
+                let result =
+                    updates::check_for_update(&current, &pubkey).map_err(|e| e.to_string());
+                let _ = tx.send(WorkerMsg::CheckResult {
+                    result,
+                    manual,
+                    checked_unix,
+                });
+            })
+            .ok();
+    }
+
+    pub(super) fn start_download(handle: &mut Handle) {
+        if handle.downloading {
+            return;
+        }
+        let Some(manifest) = handle.available.clone() else {
+            return;
+        };
+        let Some(dest_dir) = handle.downloads_dir.clone() else {
+            return;
+        };
+        let asset = match handle.install_kind {
+            InstallKind::Installer => manifest.installer.clone(),
+            InstallKind::Portable => manifest.portable.clone(),
+        };
+        handle.downloading = true;
+        let tx = handle.tx.clone();
+        let version = manifest.version.clone();
+        std::thread::Builder::new()
+            .name("suramak-update-download".to_string())
+            .spawn(move || {
+                let mut last_pct: u8 = u8::MAX;
+                let tx_prog = tx.clone();
+                let ver_prog = version.clone();
+                let result =
+                    updates::download_and_verify_asset(&asset, &dest_dir, |done, total| {
+                        let pct = if total > 0 {
+                            ((done as f64 / total as f64) * 100.0)
+                                .round()
+                                .clamp(0.0, 100.0) as u8
+                        } else {
+                            0
+                        };
+                        if pct != last_pct {
+                            last_pct = pct;
+                            let _ = tx_prog.send(WorkerMsg::DownloadProgress {
+                                version: ver_prog.clone(),
+                                pct,
+                            });
+                        }
+                    })
+                    .map_err(|err| err.to_string());
+                let _ = tx.send(WorkerMsg::DownloadDone { version, result });
+            })
+            .ok();
+    }
+
+    pub(super) fn install_and_relaunch(handle: &mut Handle) -> Result<bool, String> {
+        let Some(path) = handle.ready_path.clone() else {
+            return Err("no verified update package is ready to install".to_string());
+        };
+        match handle.install_kind {
+            InstallKind::Installer => {
+                std::process::Command::new(&path)
+                    .args([
+                        "/SP-",
+                        "/SILENT",
+                        "/CLOSEAPPLICATIONS",
+                        "/RESTARTAPPLICATIONS",
+                        "/NORESTART",
+                    ])
+                    .spawn()
+                    .map_err(|err| {
+                        format!("could not launch installer {}: {err}", path.display())
+                    })?;
+                Ok(true)
+            }
+            InstallKind::Portable => {
+                crate::reveal::reveal_in_folder(&path).map_err(|err| {
+                    format!(
+                        "could not reveal verified archive {}: {err}",
+                        path.display()
+                    )
+                })?;
+                Ok(false)
+            }
+        }
+    }
+
+    pub(super) fn skip_version(handle: &mut Handle, version: &str) {
+        handle.state.skipped_version = Some(version.to_string());
+        handle.available = None;
+        handle.ready_path = None;
+        if let Some(path) = handle.state_path.as_deref() {
+            let _ = handle.state.save(path);
+        }
+    }
+
+    pub(super) fn poll(handle: &mut Handle) -> Option<UpdateUiStatus> {
+        let mut latest = None;
+        while let Ok(msg) = handle.rx.try_recv() {
+            match msg {
+                WorkerMsg::CheckResult {
+                    result,
+                    manual,
+                    checked_unix,
+                } => {
+                    handle.checking = false;
+                    handle.state.last_check_unix = Some(checked_unix);
+                    if let Some(path) = handle.state_path.as_deref() {
+                        let _ = handle.state.save(path);
+                    }
+                    match result {
+                        Ok(Some(manifest)) => {
+                            let skipped = handle
+                                .state
+                                .skipped_version
+                                .as_deref()
+                                .is_some_and(|s| s == manifest.version);
+                            if !manual && skipped {
+                                latest = Some(UpdateUiStatus::UpToDate);
+                            } else {
+                                let bytes = match handle.install_kind {
+                                    InstallKind::Installer => manifest.installer.bytes,
+                                    InstallKind::Portable => manifest.portable.bytes,
+                                };
+                                latest = Some(UpdateUiStatus::Available {
+                                    version: manifest.version.clone(),
+                                    notes_md: manifest.notes_md.clone(),
+                                    install_kind: handle.install_kind.as_str().to_string(),
+                                    bytes,
+                                });
+                                handle.available = Some(manifest);
+                                handle.ready_path = None;
+                            }
+                        }
+                        Ok(None) => {
+                            handle.available = None;
+                            handle.ready_path = None;
+                            latest = Some(UpdateUiStatus::UpToDate);
+                        }
+                        Err(err) => {
+                            tracing::warn!(error = %err, "updates: check failed");
+                            if manual {
+                                latest = Some(UpdateUiStatus::Error(err));
+                            }
+                        }
+                    }
+                }
+                WorkerMsg::DownloadProgress { version, pct } => {
+                    latest = Some(UpdateUiStatus::Downloading { version, pct });
+                }
+                WorkerMsg::DownloadDone { version, result } => {
+                    handle.downloading = false;
+                    match result {
+                        Ok(path) => {
+                            let display = path.display().to_string();
+                            handle.ready_path = Some(path);
+                            latest = Some(UpdateUiStatus::ReadyToInstall {
+                                version,
+                                install_kind: handle.install_kind.as_str().to_string(),
+                                path: display,
+                            });
+                        }
+                        Err(err) => {
+                            tracing::warn!(error = %err, "updates: download failed");
+                            latest = Some(UpdateUiStatus::Error(err));
+                        }
+                    }
+                }
+            }
+        }
+        latest
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1062,13 +1470,18 @@ mod tests {
     fn the_stub_matches_the_platform() {
         assert_eq!(
             compiled(),
-            cfg!(all(feature = "updates", target_os = "macos"))
+            cfg!(all(
+                feature = "updates",
+                any(target_os = "macos", target_os = "windows")
+            ))
         );
         if !compiled() {
-            // Off-macOS / feature-off: start and the policy setter are no-ops.
+            // Feature-off / unsupported platform: start and setters are no-ops.
             let mut updater = Updater::start(true);
             updater.set_automatic_checks(false);
             updater.set_automatic_checks(true);
+            updater.check_now();
+            assert_eq!(updater.poll(), None);
         }
     }
 }

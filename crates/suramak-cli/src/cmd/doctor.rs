@@ -340,6 +340,12 @@ fn print_parakeet(models_dir: &std::path::Path) {
                 .to_string()
         }
     );
+    if compiled {
+        match suramak_asr::parakeet::runtime_available() {
+            Ok(()) => println!("    runtime:    ok (sherpa-onnx runtime loadable)"),
+            Err(reason) => println!("    runtime:    unavailable ({reason})"),
+        }
+    }
     println!(
         "    provider:   {}",
         if cfg!(target_os = "macos") {

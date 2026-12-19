@@ -33,6 +33,74 @@ pub const fn compiled() -> bool {
     cfg!(feature = "parakeet")
 }
 
+/// Whether the `sherpa-onnx` shared runtime can be loaded right now.
+///
+/// On Windows with `parakeet`, `sherpa-onnx-c-api.dll` is delay-loaded so the
+/// executables stay 100% static-CRT (`+crt-static`) and launch cleanly even if
+/// the DLLs or the Microsoft Visual C++ Redistributable (x64) are missing.
+/// This probes the DLL once with `LoadLibraryExW` before any FFI call so
+/// callers degrade with an honest error instead of triggering a delay-load
+/// SEH exception.
+pub fn runtime_available() -> Result<(), String> {
+    if !compiled() {
+        return Err("this build was compiled without the `parakeet` feature".to_string());
+    }
+    #[cfg(all(windows, feature = "parakeet"))]
+    {
+        windows_runtime_probe().clone()
+    }
+    #[cfg(not(all(windows, feature = "parakeet")))]
+    {
+        Ok(())
+    }
+}
+
+#[cfg(all(windows, feature = "parakeet"))]
+fn windows_runtime_probe() -> &'static Result<(), String> {
+    use std::ffi::{c_void, OsStr};
+    use std::os::windows::ffi::OsStrExt;
+    use std::sync::OnceLock;
+
+    const LOAD_LIBRARY_SEARCH_APPLICATION_DIR: u32 = 0x0000_0200;
+    const LOAD_LIBRARY_SEARCH_DEFAULT_DIRS: u32 = 0x0000_1000;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LoadLibraryExW(
+            lp_lib_file_name: *const u16,
+            h_file: *mut c_void,
+            dw_flags: u32,
+        ) -> *mut c_void;
+        fn FreeLibrary(h_lib_module: *mut c_void) -> i32;
+        fn GetLastError() -> u32;
+    }
+
+    static PROBE: OnceLock<Result<(), String>> = OnceLock::new();
+    PROBE.get_or_init(|| {
+        let wide: Vec<u16> = OsStr::new("sherpa-onnx-c-api.dll")
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
+        let flags = LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS;
+        // SAFETY: `wide` is NUL-terminated UTF-16, `h_file` is null per docs.
+        let handle = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), flags) };
+        if !handle.is_null() {
+            // SAFETY: `handle` was just returned by `LoadLibraryExW`.
+            unsafe {
+                let _ = FreeLibrary(handle);
+            }
+            Ok(())
+        } else {
+            let code = unsafe { GetLastError() };
+            Err(format!(
+                "sherpa-onnx-c-api.dll could not be loaded (Win32 error {code}). \
+                 Ensure the sherpa-onnx DLLs sit beside the executable and the \
+                 Microsoft Visual C++ Redistributable (x64) is installed"
+            ))
+        }
+    })
+}
+
 /// sherpa-onnx execution provider for the platform.
 ///
 /// `coreml` on macOS (the prebuilt sherpa-onnx libraries are built with the
@@ -202,6 +270,7 @@ impl ParakeetRecognizer {
     /// hard failure — the engine stays Parakeet either way).
     #[cfg(feature = "parakeet")]
     pub fn load(model_dir: &Path, num_threads: i32, provider: &str) -> Result<Self, AsrError> {
+        runtime_available().map_err(AsrError::Parakeet)?;
         if !dir_ready(model_dir) {
             return Err(AsrError::Parakeet(format!(
                 "the Parakeet model is not installed at {} \

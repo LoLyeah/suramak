@@ -1439,6 +1439,7 @@ impl App {
     fn apply(&mut self, effects: Vec<Effect>) {
         let mut quit = None;
         let mut hud_effects = Vec::new();
+        let mut update_effects = Vec::new();
         {
             let (Some(shell), Some(runtime)) = (self.shell.as_mut(), self.runtime.as_mut()) else {
                 return;
@@ -1452,6 +1453,13 @@ impl App {
                     }
                     Effect::Hud(effect) => {
                         hud_effects.push(effect);
+                        None
+                    }
+                    effect @ (Effect::CheckForUpdates
+                    | Effect::DownloadUpdate
+                    | Effect::InstallUpdate
+                    | Effect::SkipUpdate { .. }) => {
+                        update_effects.push(effect);
                         None
                     }
                     other => Some(other),
@@ -1477,8 +1485,63 @@ impl App {
         for effect in hud_effects {
             self.execute_hud_effect(effect);
         }
+        for effect in update_effects {
+            self.execute_update_effect(effect, &mut quit);
+        }
         if quit.is_some() {
             self.pending_quit = quit;
+        }
+    }
+
+    fn execute_update_effect(&mut self, effect: Effect, quit: &mut Option<QuitOutcome>) {
+        let (Some(shell), Some(updater)) = (self.shell.as_mut(), self.updates.as_mut()) else {
+            return;
+        };
+        match effect {
+            Effect::CheckForUpdates => {
+                if cfg!(target_os = "windows") {
+                    shell.app.update_status = updates::UpdateUiStatus::Checking;
+                }
+                updater.check_now();
+            }
+            Effect::DownloadUpdate => {
+                updater.start_download();
+            }
+            Effect::InstallUpdate => {
+                // Refuse install while a recording or transcription job is live.
+                if matches!(shell.app.record, RecordState::Recording(_))
+                    || matches!(shell.app.job, Job::Running(_))
+                {
+                    shell.app.update_status = updates::UpdateUiStatus::Error(
+                        "Finish or cancel the active recording/transcription before installing an update."
+                            .to_string(),
+                    );
+                    return;
+                }
+                match updater.install_and_relaunch() {
+                    Ok(true) => {
+                        *quit = Some(QuitOutcome::ExitNow);
+                    }
+                    Ok(false) => {
+                        if let updates::UpdateUiStatus::ReadyToInstall { version, path, .. } =
+                            &shell.app.update_status
+                        {
+                            shell.app.update_status = updates::UpdateUiStatus::RevealedPortable {
+                                version: version.clone(),
+                                path: path.clone(),
+                            };
+                        }
+                    }
+                    Err(err) => {
+                        shell.app.update_status = updates::UpdateUiStatus::Error(err);
+                    }
+                }
+            }
+            Effect::SkipUpdate { version } => {
+                updater.skip_version(&version);
+                shell.app.update_status = updates::UpdateUiStatus::UpToDate;
+            }
+            _ => {}
         }
     }
 
@@ -2093,6 +2156,13 @@ impl ApplicationHandler<UserEvent> for App {
         self.drain_hud_settings(event_loop);
 
         let changed = self.pump();
+
+        if let (Some(updater), Some(shell)) = (self.updates.as_mut(), self.shell.as_mut()) {
+            if let Some(status) = updater.poll() {
+                shell.app.update_status = status;
+                shell.window.request_redraw();
+            }
+        }
 
         // M16B: execute what the HUD state machine asked for during the pump
         // (a transcript arrived, a capture failed), then re-read Accessibility

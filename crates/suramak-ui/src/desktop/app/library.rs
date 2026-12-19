@@ -61,16 +61,36 @@ pub fn ui(
     state: &mut AppState,
     effects: &mut Vec<Effect>,
 ) {
+    let panel_rect = ui.max_rect();
+    let footer_h = 44.0;
+    let footer_rect = Rect::from_min_max(
+        pos2(panel_rect.left(), panel_rect.bottom() - footer_h),
+        panel_rect.right_bottom(),
+    );
+    let body_rect = Rect::from_min_max(panel_rect.min, pos2(panel_rect.right(), footer_rect.top()));
+
+    // Draw the pinned footer bar first (always visible below the scroll area).
+    sidebar_footer(ui, tokens, motion, state, effects, footer_rect);
+
+    let mut body = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt("sidebar-body")
+            .max_rect(body_rect)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+
+    // ---- Sidebar header: Library + count pill + "+ New" --------------------
+    sidebar_header(&mut body, tokens, motion, state, effects);
+
     // M15.7: the search field sits above both lists — the library view is the
     // one search surface, there is no separate screen.
-    ui.add_space(10.0);
-    search_field(ui, tokens, state);
+    search_field(&mut body, tokens, state);
     // M24A: the watch status row (one line, only when watching is configured).
     // A named failure is painted in the error ink, never swallowed.
     if let Some(watch) = &state.watch {
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.add_space(10.0);
+        body.add_space(6.0);
+        body.horizontal(|ui| {
+            ui.add_space(12.0);
             let ink = if watch.failure.is_some() {
                 tokens.record_red_text
             } else {
@@ -87,28 +107,28 @@ pub fn ui(
                     .color(tokens.ink_faint),
             );
         });
-        ui.add_space(4.0);
+        body.add_space(4.0);
     }
-    ui.add_space(2.0);
+    body.add_space(6.0);
     if state.search.is_active() {
-        search_results(ui, tokens, state, effects);
+        search_results(&mut body, tokens, state, effects);
         return;
     }
 
     if state.library.items.is_empty() && state.library.leaving.is_empty() {
         // `available_rect_before_wrap`, not `max_rect`: the field above already
         // consumed the top of the panel.
-        let rect = ui.available_rect_before_wrap();
+        let rect = body.available_rect_before_wrap();
         // The empty state fades in on arrival (base; a snap under Reduce
         // Motion) — nothing loops.
         for (row, text) in [
             (0.0_f32, "No recordings yet."),
             (20.0, "Drop a file to transcribe it."),
         ] {
-            ui.scope_builder(
+            body.scope_builder(
                 egui::UiBuilder::new().max_rect(Rect::from_min_size(
-                    pos2(rect.left() + 16.0, rect.top() + 18.0 + row),
-                    vec2((rect.width() - 16.0).max(60.0), 18.0),
+                    pos2(rect.left() + 14.0, rect.top() + 18.0 + row),
+                    vec2((rect.width() - 28.0).max(60.0), 18.0),
                 )),
                 |ui| {
                     ui.horizontal(|ui| {
@@ -132,24 +152,31 @@ pub fn ui(
         .library
         .prune_motion(now, motion::token_duration(motion::BASE));
     egui::ScrollArea::vertical()
+        .id_salt("sidebar-recordings")
         .auto_shrink([false, false])
-        .show(ui, |ui| {
-            ui.add_space(12.0);
+        .show(&mut body, |ui| {
+            ui.add_space(4.0);
             let slots = list_slots(&state.library, None);
             for slot in slots {
                 match slot {
                     ListSlot::Live(index) => {
-                        let (id, title, meta) = {
+                        let (id, title, meta, badge) = {
                             let item = &state.library.items[index];
+                            let lang = item
+                                .language
+                                .as_deref()
+                                .filter(|l| !l.trim().is_empty())
+                                .map(|l| l.to_uppercase());
                             (
                                 item.id,
                                 item.title.clone(),
                                 format!(
                                     "{}{} · {}",
                                     part_prefix(item),
-                                    item.created_at.format("%d %b %Y %H:%M"),
+                                    item.created_at.format("%d %b · %H:%M"),
                                     super::model_manager::display_name(&item.model)
                                 ),
+                                lang,
                             )
                         };
                         let selected = state.library.selected == Some(index);
@@ -157,8 +184,17 @@ pub fn ui(
                             .library
                             .row_arrival(id, now, motion::BASE)
                             .unwrap_or(1.0);
-                        if sidebar_row(ui, tokens, motion, index, &title, &meta, selected, arrival)
-                        {
+                        if sidebar_row(
+                            ui,
+                            tokens,
+                            motion,
+                            index,
+                            &title,
+                            &meta,
+                            badge.as_deref(),
+                            selected,
+                            arrival,
+                        ) {
                             effects.extend(state.select_library(index));
                         }
                     }
@@ -168,7 +204,7 @@ pub fn ui(
                         let meta = format!(
                             "{}{} · {}",
                             part_prefix(&row.item),
-                            row.item.created_at.format("%d %b %Y %H:%M"),
+                            row.item.created_at.format("%d %b · %H:%M"),
                             super::model_manager::display_name(&row.item.model)
                         );
                         let progress = motion::arrival_progress(
@@ -179,7 +215,179 @@ pub fn ui(
                     }
                 }
             }
+            ui.add_space(8.0);
         });
+}
+
+/// Sidebar header: "Library" title + count pill + compact "+ New" action.
+fn sidebar_header(
+    ui: &mut egui::Ui,
+    tokens: &Tokens,
+    motion: &Motion,
+    state: &mut AppState,
+    effects: &mut Vec<Effect>,
+) {
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 40.0), egui::Sense::hover());
+    let title_font = FontId::new(13.0, crate::theme::sans_semibold());
+    let title_galley = ui
+        .painter()
+        .layout_no_wrap("Library".to_owned(), title_font, tokens.ink);
+    let title_pos = pos2(
+        rect.left() + 14.0,
+        rect.center().y - title_galley.size().y / 2.0,
+    );
+    ui.painter()
+        .galley(title_pos, title_galley.clone(), tokens.ink);
+
+    let count = state.library.items.len();
+    if count > 0 {
+        let count_text = count.to_string();
+        let count_galley = ui.painter().layout_no_wrap(
+            count_text,
+            FontId::new(10.5, crate::theme::sans_medium()),
+            tokens.ink_soft,
+        );
+        let pill_w = (count_galley.size().x + 10.0).max(18.0);
+        let pill = Rect::from_min_size(
+            pos2(
+                title_pos.x + title_galley.size().x + 8.0,
+                rect.center().y - 8.5,
+            ),
+            vec2(pill_w, 17.0),
+        );
+        ui.painter()
+            .rect_filled(pill, CornerRadius::same(9), tokens.control_fill);
+        ui.painter().rect_stroke(
+            pill,
+            CornerRadius::same(9),
+            egui::Stroke::new(tokens.stroke.hairline, tokens.hairline),
+            egui::StrokeKind::Inside,
+        );
+        ui.painter().galley(
+            pill.center() - count_galley.size() / 2.0,
+            count_galley,
+            tokens.ink_soft,
+        );
+    }
+
+    let new_rect = Rect::from_min_size(
+        pos2(rect.right() - 10.0 - 58.0, rect.center().y - 12.0),
+        vec2(58.0, 24.0),
+    );
+    ui.scope_builder(egui::UiBuilder::new().max_rect(new_rect), |ui| {
+        let new_btn = crate::app::controls::button_sized(
+            ui,
+            tokens,
+            motion,
+            "sidebar-new",
+            "+ New",
+            crate::app::controls::Tier::Tertiary,
+            true,
+            vec2(58.0, 24.0),
+        )
+        .on_hover_text("Start a new transcription or import a file");
+        if new_btn.clicked() {
+            effects.extend(state.back_home());
+        }
+    });
+}
+
+/// Pinned bottom sidebar bar: Models and Settings navigation buttons.
+fn sidebar_footer(
+    ui: &mut egui::Ui,
+    tokens: &Tokens,
+    motion: &Motion,
+    state: &mut AppState,
+    effects: &mut Vec<Effect>,
+    rect: Rect,
+) {
+    ui.painter().hline(
+        rect.x_range(),
+        rect.top() + 0.5,
+        egui::Stroke::new(tokens.stroke.hairline, tokens.hairline),
+    );
+    let pad = 8.0;
+    let gap = 6.0;
+    let btn_w = ((rect.width() - pad * 2.0 - gap) / 2.0).max(52.0);
+    let btn_h = 28.0;
+    let y = rect.center().y - btn_h / 2.0;
+
+    let models_rect = Rect::from_min_size(pos2(rect.left() + pad, y), vec2(btn_w, btn_h));
+    let settings_rect = Rect::from_min_size(pos2(models_rect.right() + gap, y), vec2(btn_w, btn_h));
+
+    for (id, label, target_rect, active, is_models) in [
+        (
+            "sidebar-models",
+            "Models",
+            models_rect,
+            state.route == super::Route::Models,
+            true,
+        ),
+        (
+            "sidebar-settings",
+            "Settings",
+            settings_rect,
+            state.route == super::Route::Settings,
+            false,
+        ),
+    ] {
+        let resp = ui.allocate_rect(target_rect, egui::Sense::click());
+        resp.widget_info(|| {
+            egui::WidgetInfo::selected(egui::WidgetType::Button, true, active, label)
+        });
+        let hover = motion.factor(
+            ui.ctx(),
+            egui::Id::new((id, "hover")),
+            resp.hovered() && !active,
+            motion::FAST,
+        );
+        if active {
+            ui.painter().rect_filled(
+                target_rect,
+                CornerRadius::same(tokens.radius.row),
+                tokens.accent_tint,
+            );
+        } else if hover > 0.01 {
+            ui.painter().rect_filled(
+                target_rect,
+                CornerRadius::same(tokens.radius.row),
+                tokens.surface_hover.gamma_multiply(hover),
+            );
+        }
+        if resp.has_focus() {
+            ui.painter().rect_stroke(
+                target_rect,
+                CornerRadius::same(tokens.radius.row),
+                egui::Stroke::new(tokens.stroke.focus, tokens.accent),
+                egui::StrokeKind::Inside,
+            );
+        }
+        let ink = if active {
+            tokens.accent
+        } else if resp.hovered() {
+            tokens.ink
+        } else {
+            tokens.ink_soft
+        };
+        ui.painter().text(
+            target_rect.center(),
+            Align2::CENTER_CENTER,
+            label,
+            FontId::new(12.0, crate::theme::sans_medium()),
+            ink,
+        );
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if resp.clicked() {
+            if is_models {
+                effects.extend(state.open_models());
+            } else {
+                effects.extend(state.open_settings());
+            }
+        }
+    }
 }
 
 /// M25B: `Part 2 of 3 · ` when the row's audio is one part, else empty.
@@ -193,28 +401,108 @@ fn part_prefix(transcript: &suramak_core::transcript::Transcript) -> String {
         .unwrap_or_default()
 }
 
-/// The library search box (M15.7).
+/// The library search box (M15.7): recessed rounded pill container with a
+/// leading search icon and a clear button while active.
 fn search_field(ui: &mut egui::Ui, tokens: &Tokens, state: &mut AppState) {
-    ui.horizontal(|ui| {
-        ui.add_space(8.0);
-        let width = (ui.available_width() - 16.0).max(80.0);
+    let width = (ui.available_width() - 20.0).max(80.0);
+    let (slot, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), egui::Sense::hover());
+    let box_rect = Rect::from_min_size(
+        pos2(slot.left() + 10.0, slot.top() + 1.0),
+        vec2(width, 30.0),
+    );
+    ui.painter().rect_filled(
+        box_rect,
+        CornerRadius::same(tokens.radius.control),
+        tokens.card,
+    );
+    ui.painter().rect_stroke(
+        box_rect,
+        CornerRadius::same(tokens.radius.control),
+        egui::Stroke::new(tokens.stroke.hairline, tokens.hairline),
+        egui::StrokeKind::Inside,
+    );
+    // Leading magnifier icon.
+    let icon_rect = Rect::from_center_size(
+        pos2(box_rect.left() + 15.0, box_rect.center().y),
+        vec2(14.0, 14.0),
+    );
+    suramak_ui::deck::icons::paint(
+        ui.painter(),
+        icon_rect,
+        suramak_ui::deck::icons::Icon::Search,
+        14.0,
+        tokens.ink_faint,
+    );
+
+    let has_query = !state.search.query.is_empty();
+    let trailing = if has_query { 24.0 } else { 8.0 };
+    let text_rect = Rect::from_min_max(
+        pos2(box_rect.left() + 26.0, box_rect.top() + 4.0),
+        pos2(box_rect.right() - trailing, box_rect.bottom() - 4.0),
+    );
+    let mut changed = false;
+    ui.scope_builder(egui::UiBuilder::new().max_rect(text_rect), |ui| {
         let response = ui.add_sized(
-            [width, 24.0],
+            text_rect.size(),
             egui::TextEdit::singleline(&mut state.search.query)
-                .hint_text("Search transcripts and terms")
-                .text_color(tokens.ink)
-                .margin(egui::Margin::symmetric(8, 4)),
+                .frame(false)
+                .font(FontId::new(12.5, FontFamily::Proportional))
+                .hint_text("Search transcripts…")
+                .text_color(tokens.ink),
         );
         response.widget_info(|| {
             egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, "Search the library")
         });
         if response.changed() {
-            state.on_search_edited(Instant::now());
+            changed = true;
         }
-        if ui.input(|input| input.key_pressed(egui::Key::Escape)) && state.search.is_active() {
-            state.search.clear();
+        if response.has_focus() {
+            ui.painter().rect_stroke(
+                box_rect,
+                CornerRadius::same(tokens.radius.control),
+                egui::Stroke::new(tokens.stroke.focus, tokens.accent),
+                egui::StrokeKind::Inside,
+            );
         }
     });
+    if changed {
+        state.on_search_edited(Instant::now());
+    }
+    if has_query {
+        let clear_rect = Rect::from_center_size(
+            pos2(box_rect.right() - 13.0, box_rect.center().y),
+            vec2(20.0, 20.0),
+        );
+        let clear_resp = ui.interact(
+            clear_rect,
+            egui::Id::new("sidebar-search-clear"),
+            egui::Sense::click(),
+        );
+        clear_resp.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Clear search")
+        });
+        let icon_color = if clear_resp.hovered() {
+            tokens.ink
+        } else {
+            tokens.ink_faint
+        };
+        suramak_ui::deck::icons::paint(
+            ui.painter(),
+            Rect::from_center_size(clear_rect.center(), vec2(11.0, 11.0)),
+            suramak_ui::deck::icons::Icon::Close,
+            11.0,
+            icon_color,
+        );
+        if clear_resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if clear_resp.clicked() {
+            state.search.clear();
+        }
+    }
+    if ui.input(|input| input.key_pressed(egui::Key::Escape)) && state.search.is_active() {
+        state.search.clear();
+    }
 }
 
 /// The result list: snippets with their timestamps, grouped by relevance.
@@ -455,9 +743,10 @@ fn snippet_galley(
     ui.ctx().fonts_mut(|fonts| fonts.layout_job(job))
 }
 
-/// One sidebar row (title + meta): selected = accent tint, hover = quiet wash
-/// (distinct states, both animated); `arrival` fades + rises the row on an
-/// insert (1.0 = settled). Returns true when clicked.
+/// One sidebar row (title + language pill + meta): 54 pt structured row.
+/// Selected = accent tint + left edge bar, hover = quiet wash (distinct
+/// states, both animated); `arrival` fades + rises the row on an insert
+/// (1.0 = settled). Returns true when clicked.
 #[allow(clippy::too_many_arguments)]
 fn sidebar_row(
     ui: &mut egui::Ui,
@@ -466,12 +755,14 @@ fn sidebar_row(
     index: usize,
     title: &str,
     meta: &str,
+    badge: Option<&str>,
     selected: bool,
     arrival: f32,
 ) -> bool {
-    let width = ui.available_width() - 16.0;
-    let (rect, response) = ui.allocate_exact_size(vec2(width, 40.0), egui::Sense::click());
-    let rect = Rect::from_min_size(pos2(rect.left() + 8.0, rect.top()), vec2(width, 40.0));
+    let width = (ui.available_width() - 16.0).max(80.0);
+    let (slot, response) =
+        ui.allocate_exact_size(vec2(ui.available_width(), 54.0), egui::Sense::click());
+    let rect = Rect::from_min_size(pos2(slot.left() + 8.0, slot.top() + 2.0), vec2(width, 50.0));
     // M9b a11y: the painted row is a labeled button; the selected state rides
     // along, and focus draws the one ring.
     response.widget_info(|| {
@@ -485,7 +776,7 @@ fn sidebar_row(
     if response.has_focus() {
         ui.painter().rect_stroke(
             rect,
-            CornerRadius::same(tokens.radius.row),
+            CornerRadius::same(tokens.radius.control),
             egui::Stroke::new(tokens.stroke.focus, tokens.accent),
             egui::StrokeKind::Inside,
         );
@@ -509,33 +800,76 @@ fn sidebar_row(
         tint,
     );
     if fill.a() > 0 {
-        painter.rect_filled(rect, CornerRadius::same(tokens.radius.row), fill);
+        painter.rect_filled(rect, CornerRadius::same(tokens.radius.control), fill);
     }
     if tint > 0.01 {
         // The selected row also carries the accent edge bar (same active-row
         // language as the transcript).
         painter.rect_filled(
             Rect::from_min_size(
-                pos2(rect.left() + 1.0, rect.top() + 6.0),
-                vec2(3.0, rect.height() - 12.0),
+                pos2(rect.left() + 2.0, rect.top() + 9.0),
+                vec2(3.0, rect.height() - 18.0),
             ),
             CornerRadius::same(2),
             tokens.accent.gamma_multiply(tint),
         );
     }
     let rise = motion::rise(arrival, 3.0);
-    painter.text(
-        pos2(rect.left() + 10.0, rect.top() + 5.0 + rise),
-        Align2::LEFT_TOP,
+    let text_left = rect.left() + 12.0;
+    let mut title_right = rect.right() - 10.0;
+    if let Some(code) = badge {
+        let code_galley = painter.layout_no_wrap(
+            code.to_owned(),
+            FontId::new(9.5, crate::theme::sans_semibold()),
+            if selected {
+                tokens.accent.gamma_multiply(arrival)
+            } else {
+                tokens.ink_soft.gamma_multiply(arrival)
+            },
+        );
+        let pill_w = (code_galley.size().x + 8.0).max(20.0);
+        let pill = Rect::from_min_size(
+            pos2(rect.right() - 8.0 - pill_w, rect.top() + 9.0 + rise),
+            vec2(pill_w, 16.0),
+        );
+        painter.rect_filled(
+            pill,
+            CornerRadius::same(4),
+            if selected {
+                tokens.accent_tint.gamma_multiply(arrival)
+            } else {
+                tokens.control_fill.gamma_multiply(arrival)
+            },
+        );
+        painter.galley(
+            pill.center() - code_galley.size() / 2.0,
+            code_galley,
+            tokens.ink_soft.gamma_multiply(arrival),
+        );
+        title_right = pill.left() - 6.0;
+    }
+    let title_galley = truncated_galley(
+        ui,
         title,
-        FontId::new(13.0, FontFamily::Proportional),
+        FontId::new(13.0, crate::theme::sans_medium()),
+        tokens.ink.gamma_multiply(arrival),
+        (title_right - text_left).max(40.0),
+    );
+    painter.galley(
+        pos2(text_left, rect.top() + 8.0 + rise),
+        title_galley,
         tokens.ink.gamma_multiply(arrival),
     );
-    painter.text(
-        pos2(rect.left() + 10.0, rect.top() + 23.0 + rise),
-        Align2::LEFT_TOP,
+    let meta_galley = truncated_galley(
+        ui,
         meta,
         FontId::new(11.0, FontFamily::Proportional),
+        tokens.ink_soft.gamma_multiply(arrival),
+        (rect.right() - 10.0 - text_left).max(40.0),
+    );
+    painter.galley(
+        pos2(text_left, rect.top() + 28.0 + rise),
+        meta_galley,
         tokens.ink_soft.gamma_multiply(arrival),
     );
     if response.hovered() {
@@ -556,23 +890,27 @@ pub(super) fn leaving_row(
     progress: f32,
 ) {
     let alpha = (1.0 - progress).clamp(0.0, 1.0);
-    let width = ui.available_width() - 16.0;
-    let height = 40.0 * alpha;
-    let (rect, _) = ui.allocate_exact_size(vec2(width, height), egui::Sense::hover());
+    let width = (ui.available_width() - 16.0).max(80.0);
+    let height = 54.0 * alpha;
+    let (rect, _) =
+        ui.allocate_exact_size(vec2(ui.available_width(), height), egui::Sense::hover());
     if height < 10.0 {
         return;
     }
-    let rect = Rect::from_min_size(pos2(rect.left() + 8.0, rect.top()), vec2(width, height));
+    let rect = Rect::from_min_size(
+        pos2(rect.left() + 8.0, rect.top() + 2.0),
+        vec2(width, height - 2.0),
+    );
     let painter = ui.painter();
     painter.text(
-        pos2(rect.left() + 10.0, rect.top() + 5.0),
+        pos2(rect.left() + 12.0, rect.top() + 8.0),
         Align2::LEFT_TOP,
         title,
-        FontId::new(13.0, FontFamily::Proportional),
+        FontId::new(13.0, crate::theme::sans_medium()),
         tokens.ink.gamma_multiply(alpha),
     );
     painter.text(
-        pos2(rect.left() + 10.0, rect.top() + 23.0),
+        pos2(rect.left() + 12.0, rect.top() + 28.0),
         Align2::LEFT_TOP,
         meta,
         FontId::new(11.0, FontFamily::Proportional),

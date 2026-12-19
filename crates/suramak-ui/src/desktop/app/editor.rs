@@ -272,6 +272,27 @@ fn deck_band(
         }
     });
 
+    // ---- recessed studio track well (lane + waveform) ----------------------
+    let well = Rect::from_min_max(
+        pos2(deck.lane.left() - 6.0, deck.lane.top() - 5.0),
+        pos2(deck.waveform.right() + 6.0, deck.waveform.bottom() + 5.0),
+    );
+    painter.rect_filled(
+        well,
+        CornerRadius::same(tokens.radius.control),
+        if tokens.ink.r() > 128 {
+            tokens.window
+        } else {
+            tokens.panel_faint
+        },
+    );
+    painter.rect_stroke(
+        well,
+        CornerRadius::same(tokens.radius.control),
+        Stroke::new(tokens.stroke.hairline, tokens.hairline),
+        StrokeKind::Inside,
+    );
+
     // ---- waveform strip (middle) -------------------------------------------
     let total_ms = state.playback.duration_ms();
     // M16I: the lane sits directly above the strip and is drawn from the
@@ -479,7 +500,7 @@ fn deck_band(
         }
     });
 
-    // ---- Export… (the one tier-2 action in the header) ---------------------
+    // ---- Export… (the one primary action in the deck) ----------------------
     ui.scope_builder(egui::UiBuilder::new().max_rect(deck.export), |ui| {
         let response = controls::button_sized(
             ui,
@@ -487,7 +508,7 @@ fn deck_band(
             motion,
             "deck-export",
             "Export…",
-            Tier::Secondary,
+            Tier::Primary,
             state.editor.is_some(),
             EXPORT_SIZE,
         )
@@ -540,6 +561,31 @@ fn waveform_strip(
         })
         .or(peaks);
 
+    let playhead_x = if total_ms > 0 {
+        let t = (drawn_ms / total_ms as f32).clamp(0.0, 1.0);
+        if t >= z0 && t <= z1 {
+            let local_t = (t - z0) / (z1 - z0);
+            Some(waveform_axis_x(bars, local_t))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    // Subtle vertical time-ruler ticks along the bottom edge of the well.
+    if total_ms > 0 {
+        let mut tick_x = bars.left() + 64.0;
+        while tick_x < bars.right() - 8.0 {
+            painter.vline(
+                tick_x,
+                (bars.bottom() - 3.0)..=bars.bottom(),
+                Stroke::new(1.0_f32, tokens.hairline.gamma_multiply(0.8)),
+            );
+            tick_x += 64.0;
+        }
+    }
+
     match active_peaks {
         Some(peaks) => {
             painter.hline(
@@ -569,7 +615,10 @@ fn waveform_strip(
                         (top, bottom)
                     };
                     let bar = Rect::from_min_max(pos2(x, top), pos2(x + bar_width, bottom));
-                    let color = if index % 9 == 0 {
+                    let played = playhead_x.is_some_and(|px| x <= px && drawn_ms > 0.0);
+                    let color = if played {
+                        tokens.accent
+                    } else if index % 9 == 0 {
                         tokens.wave_dim
                     } else {
                         tokens.wave
@@ -633,21 +682,16 @@ fn waveform_strip(
         return;
     }
 
-    if total_ms > 0 {
-        let t = (drawn_ms / total_ms as f32).clamp(0.0, 1.0);
-        if t >= z0 && t <= z1 {
-            let local_t = (t - z0) / (z1 - z0);
-            let x = waveform_axis_x(bars, local_t);
-            painter.rect_filled(
-                Rect::from_min_max(
-                    pos2(x - 1.0, bars.top() - 1.0),
-                    pos2(x + 1.0, bars.bottom() + 1.0),
-                ),
-                CornerRadius::same(1),
-                tokens.accent,
-            );
-            painter.circle_filled(pos2(x, bars.top() - 1.0), 2.5, tokens.accent);
-        }
+    if let Some(x) = playhead_x {
+        painter.rect_filled(
+            Rect::from_min_max(
+                pos2(x - 1.0, bars.top() - 1.0),
+                pos2(x + 1.0, bars.bottom() + 1.0),
+            ),
+            CornerRadius::same(1),
+            tokens.accent,
+        );
+        painter.circle_filled(pos2(x, bars.top() - 1.0), 3.0, tokens.accent);
     }
 }
 
@@ -770,9 +814,17 @@ fn title_line(
             ui.spacing_mut().item_spacing.x = tokens.space.s;
             ui.add_space(PANE_PAD_X - 8.0);
             let undo_available = state.polish_undo.is_some();
+            let polish_tooltip = if can_polish {
+                "Tidy up the transcript text with the configured endpoint"
+            } else {
+                state
+                    .polish_gate_reason
+                    .as_deref()
+                    .unwrap_or(POLISH_SETUP_NOTE)
+            };
             let polish =
                 controls::capsule_button(ui, tokens, motion, "editor-polish", "Polish", can_polish)
-                    .on_hover_text("Tidy up the transcript text with the configured endpoint");
+                    .on_hover_text(polish_tooltip);
             if polish.clicked() {
                 effects.extend(state.start_polish());
             }
@@ -869,7 +921,7 @@ fn title_galley(
     let mut job = egui::text::LayoutJob::single_section(
         text.to_owned(),
         egui::TextFormat {
-            font_id: FontId::new(20.0, theme::serif_family()),
+            font_id: FontId::new(18.0, theme::sans_semibold()),
             color: tokens.ink,
             ..Default::default()
         },
@@ -1002,15 +1054,20 @@ fn polish_actions(
     };
     match bar {
         Bar::Idle { show_setup_note } => {
+            // Only show an inline note when there is a specific non-default
+            // gate reason; the default setup hint lives on the disabled Polish
+            // button tooltip so the transcript canvas stays clean.
             if show_setup_note {
-                let note = state
+                if let Some(reason) = state
                     .polish_gate_reason
                     .as_deref()
-                    .unwrap_or(POLISH_SETUP_NOTE);
-                ui.horizontal(|ui| {
-                    ui.add_space(PANE_PAD_X - 8.0);
-                    pane_caption(ui, note, tokens, false);
-                });
+                    .filter(|reason| *reason != POLISH_SETUP_NOTE)
+                {
+                    ui.horizontal(|ui| {
+                        ui.add_space(PANE_PAD_X - 8.0);
+                        pane_caption(ui, reason, tokens, false);
+                    });
+                }
             }
         }
         Bar::Running { segments, local } => {
@@ -1363,10 +1420,10 @@ fn transcript_rows(
                 });
             }
             let mut edited: Option<(u32, String)> = None;
-            // M16I: the one speaker line at the top of the transcript — the run
-            // status/provenance, the count selector, the re-run and the delete
-            // affordance. It scrolls with the transcript (never a floating
-            // panel) and is drawn while the editor borrow is still free.
+            // M16I: the one speaker line at the top of the transcript — the
+            // clickable speaker chip bar, count selector, re-run and delete
+            // affordance. Scrolls with the transcript and is drawn while the
+            // editor borrow is still free.
             speaker_action = speaker_status_row(
                 ui,
                 tokens,
@@ -1375,6 +1432,8 @@ fn transcript_rows(
                 has_audio,
                 people_count,
                 state.people_open,
+                &mut badge_click,
+                &mut badge_color_click,
             );
             // M18.1: inline "Link to person…" picker and "People" directory
             // panel render while `state.editor` is not yet borrowed mutably.
@@ -1530,9 +1589,10 @@ fn transcript_rows(
                             }
                         }
                     }
-                    // M8: the timestamp seeks to the segment's start.
+                    // M8: the timestamp seeks to the segment's start, styled as a
+                    // recessed clickable chip for instant discoverability.
                     let stamp_rect =
-                        Rect::from_min_size(ui.cursor().min, vec2(gutter_w - 10.0, 20.0));
+                        Rect::from_min_size(ui.cursor().min, vec2(gutter_w - 8.0, 22.0));
                     let stamp = ui.allocate_rect(stamp_rect, egui::Sense::click());
                     // M9b a11y: the painted timestamp carries its semantic label.
                     stamp.widget_info(|| {
@@ -1545,7 +1605,7 @@ fn transcript_rows(
                     if stamp.has_focus() {
                         ui.painter().rect_stroke(
                             stamp_rect.expand(1.0),
-                            CornerRadius::same(3),
+                            CornerRadius::same(5),
                             Stroke::new(tokens.stroke.focus, tokens.accent),
                             StrokeKind::Outside,
                         );
@@ -1556,12 +1616,24 @@ fn transcript_rows(
                         stamp.hovered(),
                         motion::FAST,
                     );
+                    let chip_bg = if is_active {
+                        tokens.accent_tint
+                    } else {
+                        motion::tint_over(tokens.panel_faint, tokens.control_fill_hover, stamp_hover)
+                    };
+                    ui.painter()
+                        .rect_filled(stamp_rect, CornerRadius::same(4), chip_bg);
+                    let stamp_ink = if is_active {
+                        tokens.accent
+                    } else {
+                        motion::lerp_color(tokens.ink_soft, tokens.ink, stamp_hover)
+                    };
                     ui.painter().text(
-                        stamp_rect.left_center(),
-                        Align2::LEFT_CENTER,
+                        stamp_rect.center(),
+                        Align2::CENTER_CENTER,
                         suramak_core::time::fmt_plain(*start_ms),
-                        FontId::new(11.5, FontFamily::Monospace),
-                        motion::lerp_color(tokens.ink_soft, tokens.ink, stamp_hover),
+                        FontId::new(11.0, FontFamily::Monospace),
+                        stamp_ink,
                     );
                     if stamp.hovered() {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -1569,6 +1641,7 @@ fn transcript_rows(
                     if stamp.clicked() {
                         seek_to = Some((*start_ms).clamp(0, i64::from(u32::MAX)) as u32);
                     }
+                    ui.add_space(4.0);
 
                     let response = ui.add(
                         egui::TextEdit::multiline(&mut editor.buffers[index])
@@ -1576,7 +1649,7 @@ fn transcript_rows(
                             .desired_width(text_w)
                             .desired_rows(1)
                             .frame(false)
-                            .font(FontId::new(16.0, crate::theme::serif_family()))
+                            .font(FontId::new(15.0, FontFamily::Proportional))
                             .text_color(tokens.ink),
                     );
                     if response.changed() {
@@ -1596,19 +1669,28 @@ fn transcript_rows(
                             caret_update = Some((*idx, offset));
                         }
                     }
-                    // M15.4: advisory CPL/CPS badge, in the row's spare width.
-                    // It reads the editable buffer (what the reader sees), not
-                    // the persisted text, so it updates while typing.
+                    // M15.4: advisory CPL/CPS badge, styled as a compact tinted
+                    // status pill beside the text column. Reads the editable
+                    // buffer so it updates while typing.
                     if let Some((label, level)) =
                         segment_badge(&editor.buffers[index], *start_ms, *end_ms, &limits)
                     {
-                        ui.add_space(tokens.space.xs);
-                        ui.label(
-                            egui::RichText::new(label)
-                                .font(FontId::new(10.5, FontFamily::Proportional))
-                                .color(badge_color(level, tokens)),
-                        )
-                        .on_hover_text(
+                        ui.add_space(tokens.space.s);
+                        let fg = badge_color(level, tokens);
+                        let bg = fg.gamma_multiply(0.14);
+                        let galley = ui.painter().layout_no_wrap(
+                            label,
+                            FontId::new(10.5, crate::theme::sans_medium()),
+                            fg,
+                        );
+                        let pill_size = vec2(galley.size().x + 12.0, 18.0);
+                        let (pill_rect, pill_resp) =
+                            ui.allocate_exact_size(pill_size, egui::Sense::hover());
+                        ui.painter()
+                            .rect_filled(pill_rect, CornerRadius::same(4), bg);
+                        ui.painter()
+                            .galley(pill_rect.center() - galley.size() / 2.0, galley, fg);
+                        pill_resp.on_hover_text(
                             "Advisory subtitle pace — CPL is the longest line's \
                              graphemes, CPS is graphemes per second (37/42 CPL, \
                              17/20 CPS). Nothing is shortened or blocked.",
@@ -1705,7 +1787,7 @@ fn transcript_rows(
                                     .desired_width(text_w)
                                     .desired_rows(1)
                                     .frame(false)
-                                    .font(FontId::new(14.0, crate::theme::serif_family()))
+                                    .font(FontId::new(13.5, FontFamily::Proportional))
                                     .text_color(tokens.ink_soft),
                             );
                             if response.changed() {
@@ -1855,10 +1937,10 @@ fn transcript_rows(
                     );
                 }
 
-                // The row surface: full-width, padded around the content.
+                // The row surface: full-width, comfortably padded around the content.
                 let row_rect = Rect::from_min_max(
-                    pos2(row_max.left() + PANE_PAD_X - 10.0, content_rect.top() - 4.0),
-                    pos2(row_max.right() - 10.0, content_rect.bottom() + 4.0),
+                    pos2(row_max.left() + PANE_PAD_X - 10.0, content_rect.top() - 8.0),
+                    pos2(row_max.right() - 10.0, content_rect.bottom() + 8.0),
                 );
                 let hover_resp = ui.interact(
                     row_rect,
@@ -1876,15 +1958,15 @@ fn transcript_rows(
                     tokens.accent_tint,
                     active_f,
                 );
-                let radius = CornerRadius::same(tokens.radius.row);
+                let radius = CornerRadius::same(tokens.radius.control);
                 if fill.a() > 0 {
                     ui.painter()
                         .set(bg_idx, egui::Shape::rect_filled(row_rect, radius, fill));
                 }
                 if active_f > 0.01 {
                     let bar = Rect::from_min_size(
-                        pos2(row_rect.left() + 2.0, row_rect.top() + 3.0),
-                        vec2(3.0, (row_rect.height() - 6.0).max(1.0)),
+                        pos2(row_rect.left() + 2.0, row_rect.top() + 5.0),
+                        vec2(3.0, (row_rect.height() - 10.0).max(1.0)),
                     );
                     ui.painter().set(
                         bar_idx,
@@ -1916,7 +1998,7 @@ fn transcript_rows(
                         follow_scroll_animation(motion),
                     );
                 }
-                ui.add_space(tokens.space.xs);
+                ui.add_space(6.0);
             }
             if let Some((idx, text)) = edited {
                 edited_out = Some((idx, text));
@@ -2023,6 +2105,7 @@ enum SpeakerAction {
 /// When the feature is unavailable the line names the reason and draws no dead
 /// control (the "never silently absent" rule). When a run is stale the line
 /// says so in the warn colour and the re-run action is the repair.
+#[allow(clippy::too_many_arguments)]
 fn speaker_status_row(
     ui: &mut egui::Ui,
     tokens: &Tokens,
@@ -2031,6 +2114,8 @@ fn speaker_status_row(
     has_audio: bool,
     people_count: usize,
     people_open: bool,
+    badge_click: &mut Option<u32>,
+    badge_color_click: &mut Option<u32>,
 ) -> SpeakerAction {
     let mut action = SpeakerAction::None;
     let ready = diarization.availability.is_ready();
@@ -2070,11 +2155,78 @@ fn speaker_status_row(
         });
         return action;
     }
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.add_space(PANE_PAD_X - 8.0);
-        if let Some((line, error)) = diarization.status_line() {
+        if has_run {
+            if let Some(view) = &diarization.view {
+                // MacWhisper-style clickable speaker chip bar: colored dot + label.
+                let tooltip = diarization
+                    .status_line()
+                    .map(|(line, _)| line)
+                    .unwrap_or_else(|| "Speaker labels".to_string());
+                let count_label = count_noun(view.speakers.len(), "speaker");
+                let count_resp = ui.label(
+                    egui::RichText::new(count_label)
+                        .font(FontId::new(11.5, crate::theme::sans_medium()))
+                        .color(tokens.ink_soft),
+                );
+                count_resp.on_hover_text(tooltip);
+                for sp in &view.speakers {
+                    let dot_color = speakers::color(tokens, sp.color_slot);
+                    let chip_bg = speakers::chip_fill(tokens, sp.color_slot);
+                    let text_galley = ui.painter().layout_no_wrap(
+                        sp.label.clone(),
+                        FontId::new(11.5, crate::theme::sans_medium()),
+                        tokens.ink,
+                    );
+                    let pill_w = 8.0 + 7.0 + 6.0 + text_galley.size().x + 10.0;
+                    let (pill, resp) =
+                        ui.allocate_exact_size(vec2(pill_w, 22.0), egui::Sense::click());
+                    resp.widget_info(|| {
+                        egui::WidgetInfo::labeled(
+                            egui::WidgetType::Button,
+                            true,
+                            format!("{} — click to rename", sp.label),
+                        )
+                    });
+                    let stroke_col = if resp.hovered() {
+                        dot_color
+                    } else {
+                        dot_color.gamma_multiply(0.35)
+                    };
+                    ui.painter()
+                        .rect_filled(pill, CornerRadius::same(11), chip_bg);
+                    ui.painter().rect_stroke(
+                        pill,
+                        CornerRadius::same(11),
+                        Stroke::new(tokens.stroke.hairline, stroke_col),
+                        StrokeKind::Inside,
+                    );
+                    ui.painter()
+                        .circle_filled(pos2(pill.left() + 11.5, pill.center().y), 3.5, dot_color);
+                    ui.painter().galley(
+                        pos2(pill.left() + 21.0, pill.center().y - text_galley.size().y / 2.0),
+                        text_galley,
+                        tokens.ink,
+                    );
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if resp.clicked() {
+                        *badge_click = Some(sp.speaker_id);
+                    }
+                    if resp.secondary_clicked() {
+                        *badge_color_click = Some(sp.speaker_id);
+                    }
+                    resp.on_hover_text(format!(
+                        "{} — click to rename · right-click to change colour",
+                        sp.label
+                    ));
+                }
+            }
+        } else if let Some((line, error)) = diarization.status_line() {
             pane_caption(ui, &line, tokens, error);
-        } else if !has_run {
+        } else {
             pane_caption(ui, "Speakers · no labels yet", tokens, false);
         }
         ui.add_space(tokens.space.xs);
@@ -2544,7 +2696,7 @@ fn polish_panel(ui: &mut egui::Ui, tokens: &Tokens, state: &AppState) {
                         columns[1].label(
                             egui::RichText::new(&row.polished)
                                 .size(14.0)
-                                .family(crate::theme::serif_family())
+                                .family(FontFamily::Proportional)
                                 .color(tokens.ink),
                         );
                     });

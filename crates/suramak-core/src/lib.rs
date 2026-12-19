@@ -33,6 +33,8 @@ pub mod textrules;
 pub mod time;
 pub mod transcript;
 pub mod translate;
+// Windows in-app update manifest, Ed25519 verification, and asset download.
+pub mod updates;
 // M24A: the watched inbox (polling scanner, settle gate, sha256 dedupe).
 pub mod watch;
 

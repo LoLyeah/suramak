@@ -295,9 +295,20 @@ jobs:
 
       # The same binaries the CI windows job builds: `suramak.exe` is the GUI
       # (the [[bin]] name of suramak-ui), `suramak-cli.exe` the console CLI.
-      # No macOS-only features; Parakeet is not packaged on Windows (D4).
-      - name: Build release binaries (static CRT)
-        run: cargo build --release -p suramak-ui -p suramak-cli
+      # Builds with Parakeet/diarization (`parakeet`) and Windows in-app updates
+      # (`updates`). sherpa-onnx-c-api.dll is delay-loaded to preserve +crt-static.
+      - name: Build release binaries (static CRT, Parakeet + updates)
+        env:
+          SURAMAK_WINDOWS_UPDATE_PUBKEY: ${{ secrets.WINDOWS_UPDATE_PUBKEY }}
+        run: |
+          cargo build --release -p suramak-cli --features parakeet
+          cargo build --release -p suramak-ui --features parakeet,updates
+
+      - name: Stage pinned sherpa-onnx DLLs
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          & scripts/windows/bundle-sherpa-dlls.ps1 -SourceDir "target/release" -DestDir "build/windows-pkg/sherpa-dlls"
 
       - name: Package suramak-<tag>-windows-x86_64.zip + .sha256
         shell: pwsh
@@ -313,9 +324,14 @@ jobs:
             if (-not (Test-Path $src)) { throw "$src was not produced by the release build" }
             Copy-Item $src (Join-Path $stage $exe)
           }
-          foreach ($doc in @("LICENSE", "README.md")) {
+          foreach ($dll in @("sherpa-onnx-c-api.dll", "onnxruntime.dll", "onnxruntime_providers_shared.dll")) {
+            $src = "build/windows-pkg/sherpa-dlls/$dll"
+            if (-not (Test-Path $src)) { throw "$src is missing from staged sherpa DLLs" }
+            Copy-Item $src (Join-Path $stage $dll)
+          }
+          foreach ($doc in @("LICENSE", "README.md", "packaging/THIRD-PARTY-NOTICES.txt")) {
             if (-not (Test-Path $doc)) { throw "$doc is missing from the checkout" }
-            Copy-Item $doc (Join-Path $stage $doc)
+            Copy-Item $doc (Join-Path $stage (Split-Path $doc -Leaf))
           }
 
           $zip = "$name.zip"
@@ -380,6 +396,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "dumpbin /headers failed on suramak-cli.exe" }
           if ($cliHeaders -notmatch '\(Windows CUI\)') { throw "packaged suramak-cli.exe is not a console binary — wrong binary in the zip?" }
           Write-Host "PE-OK: suramak.exe (Windows GUI), suramak-cli.exe (Windows CUI), no VCRUNTIME/MSVCP imports"
+          & scripts/windows/check-dlls.ps1 -StageDir $out -NegativeTest
+          & scripts/windows/smoke-parakeet.ps1 -StageDir $out
 
       - name: Build Windows per-user installer (Inno Setup) + .sha256
         shell: pwsh
@@ -412,6 +430,17 @@ jobs:
           Write-Host "packaged $setup ($((Get-Item $setup).Length) bytes)"
           Write-Host "sha256 $hash"
 
+      - name: Build signed Windows update manifest (skipped loudly without WINDOWS_UPDATE_ED_KEY)
+        shell: pwsh
+        env:
+          WINDOWS_UPDATE_ED_KEY: ${{ secrets.WINDOWS_UPDATE_ED_KEY }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = $env:GITHUB_REF_NAME
+          $setup = "Suramak-$tag-windows-x86_64-setup.exe"
+          $zip = "suramak-$tag-windows-x86_64.zip"
+          & scripts/windows/make-update-manifest.ps1 -Tag $tag -InstallerPath $setup -PortablePath $zip -OutDir "build/windows-update"
+
       - uses: actions/upload-artifact@v7
         with:
           name: windows-app
@@ -421,6 +450,14 @@ jobs:
             Suramak-*-windows-x86_64-setup.exe
             Suramak-*-windows-x86_64-setup.exe.sha256
           if-no-files-found: error
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-update
+          if-no-files-found: ignore
+          path: |
+            build/windows-update/update-windows-x86_64.json
+            build/windows-update/update-windows-x86_64.json.sig
 
   release:
     name: Publish GitHub Release
@@ -482,4 +519,6 @@ jobs:
             suramak-*-android-arm64-v8a.apk.sha256
             appcast.xml
             *.delta
+            update-windows-x86_64.json
+            update-windows-x86_64.json.sig
           body_path: RELEASE-NOTES.md

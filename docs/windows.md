@@ -74,10 +74,10 @@ You can inspect enumerated WASAPI capture devices with:
 
 ## Platform scope on Windows
 
-- **Speech engine:** `whisper.cpp` on CPU (AVX2 portable baseline) + built-in native Opus decoding (`libopus`). Apple Core ML, Metal, `SpeechTranscriber`, and macOS Process Taps do not apply on Windows; Parakeet (`sherpa-onnx`) is not bundled in Windows releases.
+- **Speech engine:** `whisper.cpp` on CPU (AVX2 portable baseline) + built-in native Opus decoding (`libopus`) + **Parakeet** (`sherpa-onnx`, CPU provider) + offline **Speaker Diarization** (riding the same pinned `sherpa-onnx` DLLs). `sherpa-onnx-c-api.dll` is delay-loaded so `suramak.exe` and `suramak-cli.exe` remain static-CRT (`+crt-static`). Apple Core ML, Metal, `SpeechTranscriber`, and macOS Process Taps do not apply on Windows.
 - **System-audio capture:** Whole-endpoint desktop audio loopback via WASAPI (`M16.5`) alongside WASAPI microphone capture; per-app capture remains macOS-only.
 - **Polish API key:** Stored in **Windows Credential Manager** (`Suramak` / `polish`), or read from `SURAMAK_OPENAI_API_KEY`.
-- **In-app updates:** Not included on Windows; download new releases from GitHub Releases.
+- **In-app updates:** Enabled with the `updates` feature via an Ed25519-signed GitHub Releases manifest (`update-windows-x86_64.json` + `.sig`, verified with SHA-256). Installer installs upgrade in place via Inno Setup; portable `.zip` installs download, verify, and reveal the zip in Explorer. See [`docs/UPDATES.md`](UPDATES.md).
 
 ### Optional Local Polish (M17)
 

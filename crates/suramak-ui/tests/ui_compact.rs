@@ -1547,10 +1547,10 @@ fn the_library_wears_the_type_scale_and_the_gear_is_settings() {
     use suramak_ui::deck::type_scale;
 
     // The app bar's title is the title token's size/tracking/line height in the
-    // house serif — not a per-screen `FontId::new(20.0, ..)`.
+    // studio sans face — not a per-screen `FontId::new(20.0, ..)`.
     let title = library::title();
     let scale_title = type_scale::title();
-    assert_eq!(title.font.family, theme::serif_family());
+    assert_eq!(title.font.family, theme::sans_semibold());
     assert_eq!(title.size(), scale_title.size());
     assert_eq!(title.tracking, scale_title.tracking);
     assert_eq!(title.line_height, scale_title.line_height);

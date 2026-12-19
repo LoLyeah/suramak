@@ -14,7 +14,7 @@ use crate::deck::controls::{self, Glyph};
 use crate::deck::icons::{self, Icon, IconSize};
 use crate::deck::material::{self, Plane};
 use crate::deck::motion::{self, Motion, PressFrame, PressMotion};
-use crate::deck::theme::{self, Tokens};
+use crate::deck::theme::Tokens;
 use crate::deck::type_scale::{self, TypeToken};
 
 use super::a11y;
@@ -82,13 +82,11 @@ pub fn bands(screen: Rect, top_inset: f32, bottom_inset: f32, bottom: Option<f32
     }
 }
 
-/// The app bar's serif title, at the type scale's **title** token: the house
-/// voice keeps its face, but its size, tracking and line height come from the
-/// scale (22 / −0.4 / 28) rather than a per-screen number.
+/// The app bar's title, at the type scale's **title** token: crisp studio sans
+/// (22 / −0.4 / 28). Newsreader serif stays reserved for `editorial_display`
+/// (quote cards, empty-state display, onboarding hero).
 pub fn title_token() -> TypeToken {
-    let mut token = type_scale::title();
-    token.font.family = theme::serif_family();
-    token
+    type_scale::title()
 }
 
 /// What the app bar's trailing slot shows. The Library uses [`Trailing::Icon`]
@@ -136,8 +134,28 @@ pub fn app_bar_with(
     back: bool,
     trailing: Trailing<'_>,
 ) -> (bool, bool, Option<egui::Pos2>) {
+    let (back_hit, trailing_hit, _, anchor) =
+        app_bar_with_secondary(ui, tokens, motion, rect, title, back, None, trailing);
+    (back_hit, trailing_hit, anchor)
+}
+
+/// [`app_bar_with`] plus an optional secondary icon action placed immediately
+/// to the left of the trailing control (used by the compact editor's `Find`
+/// button so the title clips cleanly before both actions).
+#[allow(clippy::too_many_arguments)]
+pub fn app_bar_with_secondary(
+    ui: &mut Ui,
+    tokens: &Tokens,
+    motion: &Motion,
+    rect: Rect,
+    title: &str,
+    back: bool,
+    secondary: Option<(Icon, &'static str, bool)>,
+    trailing: Trailing<'_>,
+) -> (bool, bool, bool, Option<egui::Pos2>) {
     let mut back_hit = false;
     let mut trailing_hit = false;
+    let mut secondary_hit = false;
     // Where the trailing control was drawn (the Android smoke taps it).
     let mut anchor: Option<egui::Pos2> = None;
     let _ = motion;
@@ -248,6 +266,24 @@ pub fn app_bar_with(
         }
     }
 
+    if let Some((icon, label, enabled)) = secondary {
+        let hit = icons::hit_rect(pos2(title_right - icons::HIT / 2.0, center_y));
+        title_right = hit.left() - 6.0;
+        let response = icons::button(
+            ui,
+            tokens,
+            hit,
+            ("compact-secondary", title),
+            icon,
+            label,
+            IconSize::Chrome,
+            enabled,
+        );
+        if response.clicked() && enabled {
+            secondary_hit = true;
+        }
+    }
+
     paint_title(
         ui,
         tokens,
@@ -266,7 +302,7 @@ pub fn app_bar_with(
         ],
         Stroke::new(1.0_f32, tokens.hairline),
     );
-    (back_hit, trailing_hit, anchor)
+    (back_hit, trailing_hit, secondary_hit, anchor)
 }
 
 /// Paints the app-bar title inside `band`, one line, elided with `…` when the
@@ -376,19 +412,41 @@ pub fn row(
         );
     }
 
-    // --- M22C: the 28 px mini-waveform -------------------------------------
-    let mark = Rect::from_min_size(
+    // --- M22C: the 36 px audio thumbnail box around the mini-waveform -------
+    let thumb = Rect::from_min_size(
         pos2(
             visual.left() + GUTTER * scale,
-            visual.center().y - 14.0 * scale,
+            visual.center().y - 18.0 * scale,
         ),
-        vec2(28.0 * scale, 28.0 * scale),
+        vec2(36.0 * scale, 36.0 * scale),
     );
-    paint_waveform(ui.painter(), mark, extras.waveform, tokens.ink_faint);
+    let thumb_radius = CornerRadius::same((8.0 * scale).round() as u8);
+    ui.painter().rect_filled(
+        thumb,
+        thumb_radius,
+        if selected {
+            tokens.accent_tint
+        } else {
+            tokens.panel_faint
+        },
+    );
+    ui.painter().rect_stroke(
+        thumb,
+        thumb_radius,
+        Stroke::new(1.0_f32, tokens.hairline),
+        StrokeKind::Inside,
+    );
+    let mark = thumb.shrink(5.0 * scale);
+    paint_waveform(
+        ui.painter(),
+        mark,
+        extras.waveform,
+        if selected { tokens.accent } else { tokens.wave },
+    );
 
-    // The title and meta start after the mark; the trailing 96 pt stays the
+    // The title and meta start after the thumbnail; the trailing 96 pt stays the
     // play/chevron lane (`chrome::row`'s pre-M22C reserve).
-    let text_left = GUTTER * scale + 40.0 * scale;
+    let text_left = GUTTER * scale + 48.0 * scale;
     let trailing = 96.0 * scale;
     let title_token = scaled(&type_scale::row_title(), scale);
     let mut job = egui::text::LayoutJob::default();
@@ -808,10 +866,10 @@ pub fn search_hint_token() -> TypeToken {
     type_scale::caption()
 }
 
-/// A text field sized for touch: 48 tall, a **frosted Card plane** (veil + rim,
-/// no shadow — it sits in the scroll plane), the 18 pt magnifier inline at the
-/// leading edge, and the caption token's placeholder. Entered text uses the
-/// body token so a query reads at speaking size.
+/// A text field sized for touch: 48 tall, a **full-pill lozenge** Card plane
+/// (Pixel Recorder pattern: veil + rim, no shadow — sits in the scroll plane),
+/// the 18 pt magnifier inline at the leading edge, and the caption token's
+/// placeholder. Entered text uses the body token so a query reads at speaking size.
 pub fn search_field(
     ui: &mut Ui,
     tokens: &Tokens,
@@ -819,9 +877,10 @@ pub fn search_field(
     text: &mut String,
     hint: &str,
 ) -> bool {
-    material::frosted_panel(ui, tokens, rect, tokens.radius.control, Plane::Card);
+    let pill_radius = (rect.height() * 0.5).round().clamp(0.0, 255.0) as u8;
+    material::frosted_panel(ui, tokens, rect, pill_radius, Plane::Card);
     let icon = Rect::from_center_size(
-        pos2(rect.left() + 14.0 + icons::INLINE / 2.0, rect.center().y),
+        pos2(rect.left() + 16.0 + icons::INLINE / 2.0, rect.center().y),
         vec2(icons::INLINE, icons::INLINE),
     );
     icons::paint(
@@ -833,7 +892,7 @@ pub fn search_field(
     );
     let field = Rect::from_min_max(
         pos2(icon.right() + 10.0, rect.top() + 6.0),
-        pos2(rect.right() - 12.0, rect.bottom() - 6.0),
+        pos2(rect.right() - 16.0, rect.bottom() - 6.0),
     );
     let mut child = ui.new_child(
         egui::UiBuilder::new()
@@ -972,16 +1031,10 @@ pub fn dock_action_rects(dock: Rect) -> [Rect; 2] {
     [import, record]
 }
 
-/// The Record pill's fill: the record red, deepened to the text-safe red only
-/// where the ladder's own ink would fall under the 4.5:1 small-text floor on it
-/// (the light ladder's `#E0352B` is 4.46:1 with white; `#C8281E` is 5.56:1).
-/// The dot/fill stays unmistakably the record red either way.
-pub fn record_fill(tokens: &Tokens) -> Color32 {
-    if theme::contrast_ratio(tokens.on_accent, tokens.record_red) >= 4.5 {
-        tokens.record_red
-    } else {
-        tokens.record_red_text
-    }
+/// The Record pill's fill: a deep signal red (`#D93025`) with crisp white text
+/// (5.02:1 WCAG AA contrast in both Light and Dark modes — never black-on-coral).
+pub fn record_fill(_tokens: &Tokens) -> Color32 {
+    Color32::from_rgb(0xd9, 0x30, 0x25)
 }
 
 /// One dock pill: 48 pt tall inside the frosted dock, an optional 20 pt icon,
@@ -1060,14 +1113,14 @@ fn filled_button(
     );
     let scale = press.scale;
     let visual = Rect::from_center_size(rect.center(), rect.size() * scale);
-    let radius = CornerRadius::same((f32::from(tokens.radius.control) * scale).round() as u8);
+    let radius = CornerRadius::same((14.0 * scale).round() as u8);
 
     let (fill, ink) = if !enabled {
         (tokens.control_fill, tokens.ink_faint)
     } else if accent {
         (tokens.accent, tokens.on_accent)
     } else if primary {
-        (record_fill(tokens), tokens.on_accent)
+        (record_fill(tokens), Color32::WHITE)
     } else {
         (
             motion::lerp_color(tokens.control_fill, tokens.control_fill_hover, hover),

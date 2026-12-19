@@ -233,6 +233,28 @@ pub fn apply(window: &Window, config: GlassConfig) -> Result<Handle, GlassError>
     Ok(Handle::from_hwnd(hwnd))
 }
 
+/// Queries Windows client-area animation preference (`SPI_GETCLIENTAREAANIMATION`).
+/// Returns `true` when animations are disabled (reduced motion requested).
+pub(crate) fn reduce_motion() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    };
+
+    let mut animations_enabled: BOOL = TRUE;
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some(core::ptr::from_mut(&mut animations_enabled).cast::<c_void>()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    if ok.is_err() {
+        return false;
+    }
+    !animations_enabled.as_bool()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -241,5 +263,10 @@ mod tests {
     fn rtl_get_version_returns_nonzero_build_on_windows() {
         let build = os_build_number().expect("RtlGetVersion should succeed on Windows");
         assert!(build > 0, "expected a positive Windows build number");
+    }
+
+    #[test]
+    fn reduce_motion_query_does_not_panic() {
+        let _ = reduce_motion();
     }
 }

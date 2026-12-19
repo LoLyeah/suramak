@@ -2,22 +2,29 @@ Suramak — third-party notices for the bundled native libraries
 ================================================================
 
 Suramak itself is GPL-3.0-or-later (see LICENSE). This file records the
-licenses of the native shared libraries shipped inside
-Contents/Frameworks when the macOS app is built with the `parakeet`
-feature (the Parakeet fast engine):
+licenses of the native shared libraries shipped with release builds that
+enable the `parakeet` feature (Parakeet fast engine & speaker diarization):
 
   sherpa-onnx v1.12.9            Apache-2.0
-    libsherpa-onnx-c-api.dylib
+    macOS: Contents/Frameworks/libsherpa-onnx-c-api.dylib
+    Windows: sherpa-onnx-c-api.dll (placed beside suramak.exe / suramak-cli.exe)
     source: https://github.com/k2-fsa/sherpa-onnx (tag v1.12.9)
-    archive: sherpa-onnx-v1.12.9-osx-universal2-shared.tar.bz2
-    archive sha256: e3f3596b84c65eef8939a8a45ced3d7c4ed857455ba5ae1148ce7a1c93ff9a3c
-    bundled file pins: packaging/sherpa-dylibs.tsv
+    macOS archive: sherpa-onnx-v1.12.9-osx-universal2-shared.tar.bz2
+    macOS archive sha256: e3f3596b84c65eef8939a8a45ced3d7c4ed857455ba5ae1148ce7a1c93ff9a3c
+    bundled file pins: packaging/sherpa-dylibs.tsv (macOS), packaging/sherpa-dlls-windows.tsv (Windows)
     upstream license file sha256: cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30
 
   ONNX Runtime 1.17.1            MIT
-    libonnxruntime.1.17.1.dylib (bundled with sherpa-onnx above)
+    macOS: Contents/Frameworks/libonnxruntime.1.17.1.dylib
+    Windows: onnxruntime.dll, onnxruntime_providers_shared.dll (bundled with sherpa-onnx above)
     source: https://github.com/microsoft/onnxruntime (tag v1.17.1)
     upstream license file sha256: 2f07c72751aed99790b8a4869cf2311df85a860b22ded05fa22803587a48922c
+
+  Note (Windows CRT): suramak.exe and suramak-cli.exe link the MSVC C runtime
+  statically (+crt-static) and delay-load sherpa-onnx-c-api.dll. Proprietary
+  Visual C++ Redistributable DLLs (VCRUNTIME140*.dll, MSVCP140.dll) are NOT
+  bundled in Suramak archives or installers; they are provided by Microsoft's
+  system runtime on Windows 11.
 
 The Apache-2.0 and MIT texts follow verbatim. They are also kept in the
 repository at packaging/THIRD-PARTY-NOTICES.txt; scripts/make-app.sh copies

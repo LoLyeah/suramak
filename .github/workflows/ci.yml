@@ -588,18 +588,18 @@ jobs:
       - name: Parakeet feature — compile check only (not packaged on Windows)
         run: cargo check -p suramak-asr --features parakeet
 
-      - name: Build release CLI (static CRT)
-        run: cargo build --release -p suramak-cli
+      - name: Build release CLI (static CRT, Parakeet)
+        run: cargo build --release -p suramak-cli --features parakeet
 
       # M14b's real proof: this is the only step that compiles the .rc via
       # rc.exe, embeds the manifest/icon/VERSIONINFO and LINKS the GUI binary
       # (clippy only checks it). The two assertions then verify the results:
       # the exe must be a GUI-subsystem binary (windows_subsystem attribute) and
       # must carry the VERSIONINFO from packaging/windows/suramak.rc.
-      - name: Build release GUI (resources + link) and verify subsystem/version
+      - name: Build release GUI (resources + link, Parakeet + updates) and verify subsystem/version
         shell: pwsh
         run: |
-          cargo build --release -p suramak-ui
+          cargo build --release -p suramak-ui --features parakeet,updates
           if ($LASTEXITCODE -ne 0) { throw "release GUI build failed" }
           # The crate is suramak-ui but its [[bin]] is named `suramak`
           # (packaging/Info.plist CFBundleExecutable agrees) — the exe is
@@ -622,6 +622,22 @@ jobs:
           Write-Host "FileVersion=$($vi.FileVersion) ProductVersion=$($vi.ProductVersion)"
           if ([string]::IsNullOrWhiteSpace($vi.FileVersion)) { throw "no VERSIONINFO in suramak-ui.exe — the rc.exe resource step did not embed packaging/windows/suramak.rc" }
           Write-Host "GUI-OK: windows subsystem + version resource present"
+
+      # D4 / M14g enforcement + Windows Parakeet DLL verification: neither
+      # release binary may import a dynamic VC++ runtime DLL, and all pinned
+      # sherpa-onnx DLLs must validate beside the staged EXEs (delay-loaded).
+      - name: Stage & verify sherpa-onnx DLLs + static CRT + clean-dir Parakeet smoke
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $stage = "build/windows-ci-stage"
+          if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "target/release/suramak.exe" $stage
+          Copy-Item "target/release/suramak-cli.exe" $stage
+          & scripts/windows/bundle-sherpa-dlls.ps1 -SourceDir "target/release" -DestDir $stage
+          & scripts/windows/check-dlls.ps1 -StageDir $stage -NegativeTest
+          & scripts/windows/smoke-parakeet.ps1 -StageDir $stage
 
       # D4 / M14g enforcement: neither release binary may import a VC++ runtime DLL.
       - name: CRT check — dumpbin /dependents on CLI and GUI must show no VCRUNTIME/MSVCP

@@ -61,21 +61,27 @@ pub fn ui(
     effects: &mut Vec<Effect>,
 ) {
     let rect = ui.max_rect();
-    let left = rect.left() + PANE_PAD_X;
-    let right = rect.right() - PANE_PAD_X;
+    let max_width = (rect.width() - PANE_PAD_X * 2.0).min(820.0).max(200.0);
+    let left = rect.left() + ((rect.width() - max_width) * 0.5).max(PANE_PAD_X);
+    let right = left + max_width;
 
-    ui.horizontal(|ui| {
-        ui.add_space(PANE_PAD_X - 8.0);
-        ui.vertical(|ui| {
-            pane_title(ui, "New transcription", tokens);
-            pane_caption(
-                ui,
-                "Drop an audio or video file anywhere in this window, or import one below.",
-                tokens,
-                false,
-            );
-        });
-    });
+    ui.scope_builder(
+        egui::UiBuilder::new().max_rect(Rect::from_min_size(
+            pos2(left, rect.top()),
+            vec2(right - left, 80.0),
+        )),
+        |ui| {
+            ui.vertical(|ui| {
+                pane_title(ui, "New transcription", tokens);
+                pane_caption(
+                    ui,
+                    "Drop an audio or video file anywhere in this window, or import one below.",
+                    tokens,
+                    false,
+                );
+            });
+        },
+    );
 
     // ---- drop zone card -----------------------------------------------------
     let zone_top = rect.top() + 84.0;
@@ -90,32 +96,140 @@ pub fn ui(
         state.home.drop_hover,
         motion::FAST,
     );
+    let inner = zone.shrink(10.0);
     if ring > 0.01 {
         let inset = motion::scale(ring, 4.0, 0.0);
+        painter.rect_filled(
+            inner.shrink(inset),
+            CornerRadius::same(tokens.radius.control),
+            tokens.accent_tint.gamma_multiply(ring),
+        );
         painter.rect_stroke(
             zone.shrink(inset),
             CornerRadius::same(tokens.radius.card),
             egui::Stroke::new(tokens.stroke.strong, tokens.accent.gamma_multiply(ring)),
             egui::StrokeKind::Inside,
         );
+    } else {
+        // Subtle dashed drop frame inside the card when idle.
+        painter.add(egui::Shape::dashed_line(
+            &[
+                pos2(inner.left() + 8.0, inner.top()),
+                pos2(inner.right() - 8.0, inner.top()),
+            ],
+            egui::Stroke::new(1.0_f32, tokens.hairline_strong.gamma_multiply(0.55)),
+            6.0,
+            5.0,
+        ));
+        painter.add(egui::Shape::dashed_line(
+            &[
+                pos2(inner.left() + 8.0, inner.bottom()),
+                pos2(inner.right() - 8.0, inner.bottom()),
+            ],
+            egui::Stroke::new(1.0_f32, tokens.hairline_strong.gamma_multiply(0.55)),
+            6.0,
+            5.0,
+        ));
+        painter.add(egui::Shape::dashed_line(
+            &[
+                pos2(inner.left(), inner.top() + 8.0),
+                pos2(inner.left(), inner.bottom() - 8.0),
+            ],
+            egui::Stroke::new(1.0_f32, tokens.hairline_strong.gamma_multiply(0.55)),
+            6.0,
+            5.0,
+        ));
+        painter.add(egui::Shape::dashed_line(
+            &[
+                pos2(inner.right(), inner.top() + 8.0),
+                pos2(inner.right(), inner.bottom() - 8.0),
+            ],
+            egui::Stroke::new(1.0_f32, tokens.hairline_strong.gamma_multiply(0.55)),
+            6.0,
+            5.0,
+        ));
     }
+
+    // Small circular icon badge above the headline.
+    let badge_center = pos2(zone.center().x, zone.center().y - 34.0);
+    painter.circle_filled(
+        badge_center,
+        18.0,
+        if state.home.drop_hover {
+            tokens.accent_tint
+        } else {
+            tokens.panel_faint
+        },
+    );
+    painter.circle_stroke(
+        badge_center,
+        18.0,
+        egui::Stroke::new(
+            tokens.stroke.hairline,
+            if state.home.drop_hover {
+                tokens.accent
+            } else {
+                tokens.hairline
+            },
+        ),
+    );
+    suramak_ui::deck::icons::paint(
+        painter,
+        Rect::from_center_size(badge_center, vec2(18.0, 18.0)),
+        suramak_ui::deck::icons::Icon::ImportWave,
+        18.0,
+        if state.home.drop_hover {
+            tokens.accent
+        } else {
+            tokens.ink_soft
+        },
+    );
+
     painter.text(
-        pos2(zone.center().x, zone.center().y - 12.0),
+        pos2(zone.center().x, zone.center().y + 4.0),
         Align2::CENTER_CENTER,
         if state.home.drop_hover {
             "Release to transcribe"
         } else {
-            "Drop a file here"
+            "Drop audio or video to transcribe"
         },
-        FontId::new(24.0, theme::serif_family()),
+        FontId::new(18.0, theme::sans_semibold()),
         tokens.ink,
     );
+
+    // Compact format pills instead of one dot-separated caption.
+    const FORMATS: [&str; 8] = ["WAV", "MP3", "M4A", "OPUS", "FLAC", "MP4", "MOV", "MKV"];
+    let chip_h = 18.0;
+    let chip_gap = 6.0;
+    let chip_font = FontId::new(9.5, theme::sans_semibold());
+    let chip_galleys: Vec<_> = FORMATS
+        .iter()
+        .map(|fmt| painter.layout_no_wrap((*fmt).to_owned(), chip_font.clone(), tokens.ink_soft))
+        .collect();
+    let total_w: f32 = chip_galleys.iter().map(|g| g.size().x + 12.0).sum::<f32>()
+        + chip_gap * (FORMATS.len() - 1) as f32;
+    let mut chip_x = zone.center().x - total_w * 0.5;
+    let chip_y = zone.center().y + 28.0;
+    for galley in chip_galleys {
+        let w = galley.size().x + 12.0;
+        let pill = Rect::from_min_size(pos2(chip_x, chip_y), vec2(w, chip_h));
+        painter.rect_filled(pill, CornerRadius::same(4), tokens.panel_faint);
+        painter.rect_stroke(
+            pill,
+            CornerRadius::same(4),
+            egui::Stroke::new(tokens.stroke.hairline, tokens.hairline),
+            egui::StrokeKind::Inside,
+        );
+        painter.galley(pill.center() - galley.size() / 2.0, galley, tokens.ink_soft);
+        chip_x += w + chip_gap;
+    }
+
     painter.text(
-        pos2(zone.center().x, zone.center().y + 20.0),
+        pos2(zone.center().x, zone.center().y + 60.0),
         Align2::CENTER_CENTER,
-        "wav · mp3 · m4a · flac · ogg · mp4 · mov · m4v · mkv — transcribed on this machine, never uploaded",
-        FontId::new(12.0, FontFamily::Proportional),
-        tokens.ink_soft,
+        "Transcribed on this machine — never uploaded",
+        FontId::new(11.0, FontFamily::Proportional),
+        tokens.ink_faint,
     );
 
     // ---- import affordance --------------------------------------------------
@@ -134,7 +248,7 @@ pub fn ui(
                         motion,
                         "home-choose",
                         "Choose files…",
-                        Tier::Secondary,
+                        Tier::Primary,
                         true,
                     );
                     if choose.clicked() {
@@ -147,14 +261,41 @@ pub fn ui(
                 }
                 let reserved = if HAS_NATIVE_DIALOG { 100.0 } else { 112.0 };
                 let field_width = (ui.available_width() - reserved).max(120.0);
-                let response = ui.add_sized(
-                    [field_width, 24.0],
-                    egui::TextEdit::singleline(&mut state.home.path_field)
-                        .hint_text("path to an audio or video file — press Enter to import")
-                        .text_color(tokens.ink),
+                let field_rect = ui.allocate_space(vec2(field_width, 28.0)).1;
+                ui.painter().rect_filled(
+                    field_rect,
+                    CornerRadius::same(tokens.radius.control),
+                    tokens.card,
                 );
-                let submitted =
-                    response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                ui.painter().rect_stroke(
+                    field_rect,
+                    CornerRadius::same(tokens.radius.control),
+                    egui::Stroke::new(tokens.stroke.hairline, tokens.hairline),
+                    egui::StrokeKind::Inside,
+                );
+                let mut submitted = false;
+                ui.scope_builder(
+                    egui::UiBuilder::new().max_rect(field_rect.shrink2(vec2(8.0, 4.0))),
+                    |ui| {
+                        let response = ui.add_sized(
+                            field_rect.shrink2(vec2(8.0, 4.0)).size(),
+                            egui::TextEdit::singleline(&mut state.home.path_field)
+                                .frame(false)
+                                .hint_text("path to an audio or video file — press Enter to import")
+                                .text_color(tokens.ink),
+                        );
+                        if response.has_focus() {
+                            ui.painter().rect_stroke(
+                                field_rect,
+                                CornerRadius::same(tokens.radius.control),
+                                egui::Stroke::new(tokens.stroke.focus, tokens.accent),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                        submitted =
+                            response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    },
+                );
                 ui.add_space(tokens.space.xs);
                 let import = controls::button(
                     ui,
@@ -329,8 +470,9 @@ pub fn ui(
     );
 }
 
-/// One clickable recording row (title + meta): `arrival` fades + rises the row
-/// on an insert (1.0 = settled). Returns true when clicked.
+/// One clickable recording row (title + meta): 50 pt structured row with
+/// ellipsized sans-medium title and subtle trailing chevron. `arrival` fades +
+/// rises the row on an insert (1.0 = settled). Returns true when clicked.
 pub fn recording_row(
     ui: &mut egui::Ui,
     tokens: &Tokens,
@@ -340,8 +482,12 @@ pub fn recording_row(
     meta: &str,
     arrival: f32,
 ) -> bool {
-    let (rect, response) =
-        ui.allocate_exact_size(vec2(ui.available_width(), 40.0), egui::Sense::click());
+    let (slot, response) =
+        ui.allocate_exact_size(vec2(ui.available_width(), 50.0), egui::Sense::click());
+    let rect = Rect::from_min_size(
+        pos2(slot.left(), slot.top() + 2.0),
+        vec2(slot.width(), 46.0),
+    );
     // M9b a11y: the painted row is a labeled button; it carries the one focus
     // ring when tabbed to.
     response.widget_info(|| {
@@ -350,7 +496,7 @@ pub fn recording_row(
     if response.has_focus() {
         ui.painter().rect_stroke(
             rect,
-            CornerRadius::same(tokens.radius.row),
+            CornerRadius::same(tokens.radius.control),
             egui::Stroke::new(tokens.stroke.focus, tokens.accent),
             egui::StrokeKind::Inside,
         );
@@ -362,28 +508,59 @@ pub fn recording_row(
         motion::FAST,
     );
     let painter = ui.painter();
-    if hover > 0.01 {
-        painter.rect_filled(
-            rect,
-            CornerRadius::same(tokens.radius.row),
-            motion::tint_over(egui::Color32::TRANSPARENT, tokens.surface_hover, hover),
-        );
-    }
+    painter.rect_filled(
+        rect,
+        CornerRadius::same(tokens.radius.control),
+        motion::tint_over(tokens.panel, tokens.control_fill_hover, hover),
+    );
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(tokens.radius.control),
+        egui::Stroke::new(
+            tokens.stroke.hairline,
+            if response.hovered() {
+                tokens.hairline_strong
+            } else {
+                tokens.hairline.gamma_multiply(0.7)
+            },
+        ),
+        egui::StrokeKind::Inside,
+    );
     let rise = motion::rise(arrival, 3.0);
-    painter.text(
-        pos2(rect.left() + 10.0, rect.top() + 5.0 + rise),
-        Align2::LEFT_TOP,
+    let text_max = (rect.width() - 48.0).max(80.0);
+    let title_galley = super::views::truncated_galley(
+        ui,
         title,
-        FontId::new(13.0, FontFamily::Proportional),
+        FontId::new(13.0, theme::sans_medium()),
+        tokens.ink.gamma_multiply(arrival),
+        text_max,
+    );
+    painter.galley(
+        pos2(rect.left() + 12.0, rect.top() + 7.0 + rise),
+        title_galley,
         tokens.ink.gamma_multiply(arrival),
     );
-    painter.text(
-        pos2(rect.left() + 10.0, rect.top() + 22.0 + rise),
-        Align2::LEFT_TOP,
+    let meta_galley = super::views::truncated_galley(
+        ui,
         meta,
         FontId::new(11.0, FontFamily::Proportional),
         tokens.ink_soft.gamma_multiply(arrival),
+        text_max,
     );
+    painter.galley(
+        pos2(rect.left() + 12.0, rect.top() + 26.0 + rise),
+        meta_galley,
+        tokens.ink_soft.gamma_multiply(arrival),
+    );
+    let c = pos2(rect.right() - 18.0, rect.center().y + rise);
+    painter.add(egui::Shape::line(
+        vec![
+            pos2(c.x - 2.5, c.y - 4.5),
+            pos2(c.x + 2.5, c.y),
+            pos2(c.x - 2.5, c.y + 4.5),
+        ],
+        egui::Stroke::new(1.5_f32, tokens.ink_faint.gamma_multiply(arrival)),
+    ));
     if response.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }

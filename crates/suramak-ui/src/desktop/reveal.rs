@@ -48,11 +48,13 @@ pub(crate) fn explorer_exe(system_root: Option<&std::ffi::OsStr>) -> std::path::
     }
 }
 
-/// Opens the containing folder with `path` selected.
-///
-/// Spawns and returns immediately — `explorer.exe` hands the request to the
-/// running shell and exits. A missing path is not an error here: `explorer`
-/// opens its default folder instead (the caller creates the folder it reveals).
+/// Arguments passed to `/usr/bin/open` on macOS to reveal `path` in Finder.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn finder_args(path: &Path) -> Vec<OsString> {
+    vec![OsString::from("-R"), path.as_os_str().to_os_string()]
+}
+
+/// Opens the containing folder with `path` selected in Explorer (Windows).
 #[cfg(windows)]
 pub(crate) fn reveal_in_folder(path: &Path) -> io::Result<()> {
     std::process::Command::new(explorer_exe(std::env::var_os("SystemRoot").as_deref()))
@@ -62,15 +64,23 @@ pub(crate) fn reveal_in_folder(path: &Path) -> io::Result<()> {
         .map(|_| ())
 }
 
-/// Non-Windows: no reveal action exists (macOS has none either), so say so —
-/// naming the command that *would* have run — instead of pretending it worked.
-#[cfg(not(windows))]
+/// Opens the containing folder with `path` selected in Finder (macOS).
+#[cfg(target_os = "macos")]
+pub(crate) fn reveal_in_folder(path: &Path) -> io::Result<()> {
+    std::process::Command::new("/usr/bin/open")
+        .args(finder_args(path))
+        .spawn()
+        .map(|_| ())
+}
+
+/// Linux / other: no reveal action wired yet — return `Unsupported`.
+#[cfg(not(any(windows, target_os = "macos")))]
 pub(crate) fn reveal_in_folder(path: &Path) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         format!(
-            "reveal-in-folder is Windows-only (M14b); would run `explorer.exe {}`",
-            explorer_args(path)[0].to_string_lossy()
+            "reveal-in-folder is supported on macOS and Windows only (target: {})",
+            path.display()
         ),
     ))
 }
@@ -78,6 +88,16 @@ pub(crate) fn reveal_in_folder(path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finder_arguments_pass_reveal_flag_and_path() {
+        let target = Path::new("/Users/example/Suramak/recordings");
+        let args = finder_args(target);
+        assert_eq!(
+            args,
+            vec![OsString::from("-R"), target.as_os_str().to_os_string()]
+        );
+    }
 
     /// `/select,` and the path are ONE argument — the whole point of `explorer`'s
     /// syntax — and a path with spaces in it does not split into two.

@@ -41,6 +41,7 @@
 fn main() {
     macos_frameworks_rpath();
     macos_swift_runtime_rpath();
+    windows_sherpa_delayload();
     windows_resources();
 }
 
@@ -83,6 +84,22 @@ fn macos_frameworks_rpath() {
         return;
     }
     println!("cargo:rustc-link-arg-bins=-Wl,-rpath,@executable_path/../Frameworks");
+}
+
+/// Windows + `parakeet`: delay-load `sherpa-onnx-c-api.dll` so `suramak.exe`
+/// stays 100% static-CRT (`+crt-static`, no `VCRUNTIME`/`MSVCP` imports in the
+/// EXE) and never crashes at startup if the DLLs or VC++ Redistributable are
+/// absent. `suramak_asr::parakeet::runtime_available()` probes the DLL safely
+/// before any FFI call.
+fn windows_sherpa_delayload() {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return;
+    }
+    if std::env::var_os("CARGO_FEATURE_PARAKEET").is_none() {
+        return;
+    }
+    println!("cargo:rustc-link-arg-bins=/DELAYLOAD:sherpa-onnx-c-api.dll");
+    println!("cargo:rustc-link-lib=delayimp");
 }
 
 /// M14b: the Windows resources (icon + VERSIONINFO + application manifest).

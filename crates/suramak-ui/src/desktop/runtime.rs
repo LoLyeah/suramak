@@ -1686,6 +1686,12 @@ impl Runtime {
                 Effect::Quit(outcome) => {
                     tracing::warn!(?outcome, "quit outcome reached the runtime — ignored");
                 }
+                Effect::CheckForUpdates
+                | Effect::DownloadUpdate
+                | Effect::InstallUpdate
+                | Effect::SkipUpdate { .. } => {
+                    tracing::warn!("update effect reached the runtime — ignored");
+                }
                 Effect::AdjustSegmentBoundary {
                     transcript_id,
                     idx,

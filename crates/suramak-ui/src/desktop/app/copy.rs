@@ -93,6 +93,44 @@ pub fn merge_separator_hint_here() -> &'static str {
     merge_separator_hint(Platform::current())
 }
 
+/// Label for revealing the recordings folder in the platform file manager.
+pub fn reveal_label(platform: Platform) -> &'static str {
+    match platform {
+        Platform::MacOs => "Show in Finder",
+        Platform::Windows => "Show in Explorer",
+        Platform::Linux => "Show in Files",
+    }
+}
+
+/// [`reveal_label`] for this build.
+pub fn reveal_label_here() -> &'static str {
+    reveal_label(Platform::current())
+}
+
+/// Honest caption for the Settings → Updates section on each platform.
+pub fn updates_caption(platform: Platform, compiled: bool) -> &'static str {
+    match (platform, compiled) {
+        (Platform::MacOs, true) => {
+            "On by default. The packaged app checks for a new version in the background (about \
+             once a day) and installs it in place — Sparkle shows the release notes and asks \
+             before installing. Off: only Check for Updates… checks."
+        }
+        (Platform::Windows, true) => {
+            "On by default. Checks the Ed25519-signed GitHub Releases manifest about once a day \
+             and verifies SHA-256 before installing (Inno Setup) or opening the verified portable \
+             zip in Explorer."
+        }
+        (Platform::MacOs | Platform::Windows, false) => {
+            "On by default, but this build was compiled without the `updates` feature. The \
+             setting is persisted and takes effect in release builds that include the updater."
+        }
+        (Platform::Linux, _) => {
+            "On by default, but in-app updates are currently macOS and Windows only. The setting \
+             is persisted and takes effect on supported release builds."
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

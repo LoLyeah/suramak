@@ -71,9 +71,16 @@ pub fn draw(ctx: &egui::Context, state: &mut AppState) -> Vec<Effect> {
         .exact_width(sidebar_width)
         .resizable(false)
         .show_separator_line(false)
-        .frame(egui::Frame::NONE.fill(tokens.window))
+        .frame(egui::Frame::NONE.fill(tokens.panel_faint))
         .show(ctx, |ui| {
-            library::ui(ui, &tokens, &motion, state, &mut effects)
+            let rect = ui.max_rect();
+            library::ui(ui, &tokens, &motion, state, &mut effects);
+            // Architectural 1 px vertical rule separating sidebar from workspace.
+            ui.painter().vline(
+                rect.right() - 0.5,
+                rect.y_range(),
+                Stroke::new(tokens.stroke.hairline, tokens.hairline),
+            );
         });
 
     let central_margin = if cfg!(target_os = "macos") {
@@ -330,10 +337,19 @@ fn float_control(
                     morph,
                 );
                 painter.rect_filled(body, radius, fill);
+                if tokens.rim_specular.a() > 0 {
+                    // Subtle top specular highlight along the pill edge.
+                    let inset = (body.height() * 0.42).min(body.width() * 0.35);
+                    painter.hline(
+                        (body.left() + inset)..=(body.right() - inset),
+                        body.top() + 1.0,
+                        Stroke::new(1.0_f32, tokens.rim_specular.gamma_multiply(0.45)),
+                    );
+                }
                 painter.rect_stroke(
                     body,
                     radius,
-                    Stroke::new(tokens.stroke.hairline, tokens.hairline),
+                    Stroke::new(tokens.stroke.hairline, tokens.hairline_strong),
                     StrokeKind::Inside,
                 );
             }
@@ -372,6 +388,14 @@ fn float_control(
                 } else {
                     tokens.record_red.gamma_multiply(0.35)
                 };
+                if interactive {
+                    // Soft halo around the signal-red record dot.
+                    painter.circle_filled(
+                        pos2(left + dot_radius, center_y),
+                        dot_radius + 3.0 * scale,
+                        alpha(tokens.record_red.gamma_multiply(0.22), idle_alpha),
+                    );
+                }
                 painter.circle_filled(
                     pos2(left + dot_radius, center_y),
                     dot_radius,
@@ -435,12 +459,12 @@ fn float_control(
         });
 }
 
-/// Serif pane title (comp type scale: 34 px).
+/// Studio sans pane title (26 px semibold).
 pub fn pane_title(ui: &mut egui::Ui, text: &str, tokens: &Tokens) {
     ui.add_space(12.0);
     ui.label(
         egui::RichText::new(text)
-            .font(FontId::new(34.0, theme::serif_family()))
+            .font(FontId::new(26.0, theme::sans_semibold()))
             .color(tokens.ink),
     );
 }
@@ -567,11 +591,11 @@ pub fn truncated_galley(
     ui.ctx().fonts_mut(|fonts| fonts.layout_job(job))
 }
 
-/// Section heading inside a card (serif, 20 px).
+/// Section heading (studio sans semibold, 15 px).
 pub fn section_title(ui: &mut egui::Ui, text: &str, tokens: &Tokens) {
     ui.label(
         egui::RichText::new(text)
-            .font(FontId::new(20.0, theme::serif_family()))
+            .font(FontId::new(15.0, theme::sans_semibold()))
             .color(tokens.ink),
     );
 }
@@ -600,21 +624,27 @@ mod tests {
     /// The painted alpha of a pane title's text shape in a frame — the route
     /// fade multiplies every shape inside the pane, so this reads the pane's
     /// effective opacity. `None` when the text is not in the frame at all.
+    /// Filters to the pane title size (≥ 20 pt) so sidebar footer nav buttons
+    /// with the same label (e.g. `"Settings"`) are never mistaken for the title.
     fn title_alpha(output: &egui::FullOutput, text: &str) -> Option<u8> {
         output
             .shapes
             .iter()
             .find_map(|clipped| match &clipped.shape {
-                egui::Shape::Text(shape) if shape.galley.text() == text => Some(
-                    shape
-                        .galley
-                        .rows
-                        .iter()
-                        .flat_map(|placed| placed.row.visuals.mesh.vertices.iter())
-                        .map(|vertex| vertex.color.a())
-                        .max()
-                        .unwrap_or(0),
-                ),
+                egui::Shape::Text(shape)
+                    if shape.galley.text() == text && shape.galley.size().y >= 20.0 =>
+                {
+                    Some(
+                        shape
+                            .galley
+                            .rows
+                            .iter()
+                            .flat_map(|placed| placed.row.visuals.mesh.vertices.iter())
+                            .map(|vertex| vertex.color.a())
+                            .max()
+                            .unwrap_or(0),
+                    )
+                }
                 _ => None,
             })
     }

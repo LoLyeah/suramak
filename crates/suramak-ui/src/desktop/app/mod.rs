@@ -1390,6 +1390,8 @@ pub struct AppState {
     /// M17.3: fidelity warnings (dropped numbers, flipped EN/ID negations)
     /// surfaced alongside `PolishReview`.
     pub polish_warnings: Vec<String>,
+    /// In-app updater status (Settings → Updates).
+    pub update_status: crate::updates::UpdateUiStatus,
 }
 
 /// M24A: what the Library's watch row says.
@@ -1669,6 +1671,14 @@ pub enum Effect {
     CancelPolish,
     /// M17.4: cancel the in-flight notes run.
     CancelNotes,
+    /// Trigger an immediate in-app update check.
+    CheckForUpdates,
+    /// Download and SHA-256 verify the offered Windows update artifact.
+    DownloadUpdate,
+    /// Launch the verified Windows installer (or reveal the portable zip).
+    InstallUpdate,
+    /// Skip the offered update version.
+    SkipUpdate { version: String },
 }
 
 impl Default for AppState {
@@ -1770,6 +1780,7 @@ impl AppState {
             slm_runtime_available: false,
             polish_gate_reason: Some(polish::POLISH_SETUP_NOTE.to_string()),
             polish_warnings: Vec::new(),
+            update_status: crate::updates::UpdateUiStatus::default(),
         }
     }
 

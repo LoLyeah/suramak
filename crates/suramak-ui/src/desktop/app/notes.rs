@@ -308,7 +308,7 @@ fn contents(
 
     ui.label(
         egui::RichText::new("Notes")
-            .font(egui::FontId::new(17.0, crate::theme::serif_family()))
+            .font(egui::FontId::new(17.0, crate::theme::sans_semibold()))
             .color(tokens.ink),
     );
     ui.add_space(tokens.space.s);

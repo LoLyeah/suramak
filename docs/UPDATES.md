@@ -1,8 +1,8 @@
-# In-app updates (macOS)
+# In-app updates (macOS & Windows)
 
-In-app updates are **macOS-only** and live behind the default-OFF `updates`
-cargo feature; the updater is compiled out of every other build. This page is
-the developer-facing detail that used to sit in the README.
+In-app updates live behind the default-OFF `updates` cargo feature:
+- **macOS:** Sparkle 2 (`appcast.xml`, EdDSA-signed, delta updates, menu item).
+- **Windows:** Native Rust updater (`update-windows-x86_64.json` + `.sig`, Ed25519-signed via `ring`, SHA-256 verified, Inno Setup in-place upgrade or portable zip reveal in Explorer).
 
 ## What the packaged app does
 
@@ -54,3 +54,10 @@ SURAMAK_FEATURES=speech-transcriber,updates ./scripts/make-app.sh   # the releas
 
 Exact commands, the expected first-cycle behaviour and the honest boundaries
 are in `docs/reports/M12.md`; the owner smoke is `docs/USER_SMOKE.md` §32.
+
+## Windows updater build and release wiring
+
+- **Public key:** Pass the base64-encoded 32-byte Ed25519 public key at build time via `SURAMAK_WINDOWS_UPDATE_PUBKEY` (stored as repo secret `WINDOWS_UPDATE_PUBKEY` in CI/release). Without it, builds keep the placeholder sentinel and stay safely dormant.
+- **Private key:** Store the base64-encoded Ed25519 PKCS#8 PEM private key in repo secret `WINDOWS_UPDATE_ED_KEY`. `scripts/windows/make-update-manifest.ps1` generates `update-windows-x86_64.json` and `update-windows-x86_64.json.sig` (or skips with a loud workflow warning when unset).
+- **Client verification order:** Ed25519 signature verified first → schema/semver check → `https://github.com/LoLyeah/suramak/releases/download/` URL prefix allowlist → exact byte count & SHA-256 check → atomic rename.
+- **Apply flow:** Refuses to install while a recording or transcription job is active. Inno Setup installs run `/SP- /SILENT /CLOSEAPPLICATIONS /RESTARTAPPLICATIONS /NORESTART` and exit Suramak cleanly; portable `.zip` installs reveal the verified archive in Explorer.

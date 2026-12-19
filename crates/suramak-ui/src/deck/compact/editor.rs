@@ -76,19 +76,26 @@ pub fn ui(
         return actions;
     };
     let now = ui.input(|input| input.time);
-    let (back, notes_hit) = chrome::app_bar(
+    let (back, notes_hit, search_hit, _) = chrome::app_bar_with_secondary(
         ui,
         tokens,
         motion,
         bands.app_bar,
         &editor.transcript.title,
         true,
-        Some(("Notes", true)),
+        Some((Icon::Search, "Find", true)),
+        chrome::Trailing::Text {
+            label: "Notes",
+            enabled: true,
+        },
     );
     let mut left_editor = false;
     if back {
         state.back(now);
         left_editor = state.nav.current() != super::model::CompactRoute::Editor;
+    }
+    if search_hit {
+        editor.search_open = !editor.search_open;
     }
     if notes_hit {
         if let Some(action) = state.open_notes_sheet(now) {
@@ -359,7 +366,7 @@ pub fn ui(
                 motion::FAST,
             );
             let fill = if selected {
-                tokens.accent_tint
+                motion::tint_over(tokens.card, tokens.accent_tint, 0.72)
             } else {
                 motion::tint_over(
                     tokens.surface_hover.gamma_multiply(hover),
@@ -369,17 +376,16 @@ pub fn ui(
             };
             if fill.a() > 0 {
                 ui.painter()
-                    .rect_filled(rect, CornerRadius::same(tokens.radius.row), fill);
+                    .rect_filled(rect, CornerRadius::same(tokens.radius.control), fill);
             }
             if selected {
-                // One hairline of accent names the row being edited; the tint
-                // alone is too quiet at this density.
-                ui.painter().rect_stroke(
-                    rect,
-                    CornerRadius::same(tokens.radius.row),
-                    Stroke::new(1.0_f32, tokens.accent.gamma_multiply(0.55)),
-                    StrokeKind::Inside,
+                // Clean left accent bar (matches desktop editor; no harsh box border).
+                let accent_bar = Rect::from_min_max(
+                    pos2(rect.left() + 2.0, rect.top() + 8.0),
+                    pos2(rect.left() + 5.5, rect.bottom() - 8.0),
                 );
+                ui.painter()
+                    .rect_filled(accent_bar, CornerRadius::same(2), tokens.accent);
             }
 
             // M23A: the 4 px turn rail down the row's leading edge. It is the
@@ -717,14 +723,10 @@ pub fn ui(
         [bar.left_top(), pos2(bar.right(), bar.top())],
         Stroke::new(1.0_f32, tokens.hairline),
     );
-    // Position, not just numbers: a 3 pt track with the played portion in the
-    // accent. It is a read-out (the transcript rows are the seek targets), so it
-    // never steals the row taps. The drawn playhead eases to a seek and follows
-    // playback exactly (the Deck's seek rule); a jump asks for frames only for
-    // the ease, never as a constant redraw.
+    // Position track: 4 pt rounded pill with played fill and a subtle thumb dot.
     let track = Rect::from_min_size(
-        pos2(bar.left() + GUTTER, bar.top() + 6.0),
-        vec2(bar.width() - GUTTER * 2.0, 3.0),
+        pos2(bar.left() + GUTTER, bar.top() + 5.0),
+        vec2(bar.width() - GUTTER * 2.0, 4.0),
     );
     ui.painter()
         .rect_filled(track, CornerRadius::same(2), tokens.control_fill);
@@ -741,14 +743,19 @@ pub fn ui(
     };
     if played > 0.0 {
         ui.painter().rect_filled(
-            Rect::from_min_size(track.min, vec2(track.width() * played, 3.0)),
+            Rect::from_min_size(track.min, vec2(track.width() * played, 4.0)),
             CornerRadius::same(2),
             tokens.accent,
         );
     }
+    if duration > 0 {
+        let thumb_x = track.left() + track.width() * played;
+        ui.painter()
+            .circle_filled(pos2(thumb_x, track.center().y), 5.0, tokens.accent);
+    }
     let play_rect = Rect::from_center_size(
-        pos2(bar.left() + GUTTER + 28.0, bar.center().y),
-        vec2(56.0, 56.0),
+        pos2(bar.left() + GUTTER + 24.0, bar.center().y + 2.0),
+        vec2(48.0, 48.0),
     );
     let play = a11y::touch(
         ui,
@@ -765,7 +772,7 @@ pub fn ui(
         play.is_pointer_button_down_on(),
         motion.reduce,
     );
-    let radius = 26.0 * play_press.scale;
+    let radius = 23.0 * play_press.scale;
     ui.painter()
         .circle_filled(play_rect.center(), radius, tokens.accent);
     if editor.playing {
@@ -857,10 +864,7 @@ pub fn ui(
             tokens.ink_soft,
         );
     }
-    // M23A: the Speakers button. It reads `Tag speakers` until the transcript
-    // has a label, then `Speakers · N` — the label is the control, the count is
-    // the secondary line, never a sentence. The sheet behind it is the only
-    // door to Add/Clear.
+    // M23A: the Speakers button (`Find` moved to the app bar so nothing overlaps).
     let speakers_label = editor
         .speakers
         .as_ref()
@@ -882,47 +886,6 @@ pub fn ui(
     }
     a11y::record_button(ui, speakers_btn, &speakers_label, true);
 
-    let search_btn = Rect::from_center_size(
-        pos2(bar.right() - GUTTER - 128.0, bar.center().y),
-        vec2(72.0, 48.0),
-    );
-    if a11y::touch(
-        ui,
-        tokens,
-        search_btn,
-        "editor-search",
-        WidgetType::Button,
-        "Find",
-        true,
-    )
-    .clicked()
-    {
-        editor.search_open = !editor.search_open;
-    }
-    let find_token = type_scale::row_value();
-    let find_galley = ui
-        .painter()
-        .layout_no_wrap("Find".to_owned(), find_token.font, tokens.ink);
-    let find_total = 16.0 + 6.0 + find_galley.size().x;
-    let find_start = search_btn.center().x - find_total / 2.0;
-    icons::paint(
-        ui.painter(),
-        Rect::from_center_size(
-            pos2(find_start + 8.0, search_btn.center().y),
-            vec2(16.0, 16.0),
-        ),
-        Icon::Search,
-        16.0,
-        tokens.ink_soft,
-    );
-    ui.painter().galley(
-        pos2(
-            find_start + 22.0,
-            search_btn.center().y - find_galley.size().y / 2.0,
-        ),
-        find_galley,
-        tokens.ink,
-    );
     let export_btn = Rect::from_center_size(
         pos2(bar.right() - GUTTER - 38.0, bar.center().y),
         vec2(76.0, 48.0),
@@ -1043,17 +1006,8 @@ fn word_strip(
         if highlight > 0.01 {
             painter.rect_filled(
                 chip,
-                CornerRadius::same(4),
+                CornerRadius::same(6),
                 motion::tint_over(egui::Color32::TRANSPARENT, tokens.accent_tint, highlight),
-            );
-            let bar = Rect::from_center_size(
-                pos2(chip.center().x, chip.bottom() + 0.5),
-                vec2(chip.width() * highlight, 2.0),
-            );
-            painter.rect_filled(
-                bar,
-                CornerRadius::same(1),
-                tokens.accent.gamma_multiply(highlight),
             );
         }
         painter.galley(

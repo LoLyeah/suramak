@@ -24,6 +24,7 @@
 
 fn main() {
     macos_rpaths();
+    windows_sherpa_delayload();
     windows_resources();
 }
 
@@ -35,6 +36,20 @@ fn macos_rpaths() {
     if std::env::var_os("CARGO_FEATURE_PARAKEET").is_some() {
         println!("cargo:rustc-link-arg-bins=-Wl,-rpath,@executable_path/../Frameworks");
     }
+}
+
+/// Windows + `parakeet`: delay-load `sherpa-onnx-c-api.dll` so `suramak-cli.exe`
+/// stays 100% static-CRT (`+crt-static`) and never fails at startup if the DLLs
+/// or Microsoft VC++ Redistributable (x64) are absent.
+fn windows_sherpa_delayload() {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return;
+    }
+    if std::env::var_os("CARGO_FEATURE_PARAKEET").is_none() {
+        return;
+    }
+    println!("cargo:rustc-link-arg-bins=/DELAYLOAD:sherpa-onnx-c-api.dll");
+    println!("cargo:rustc-link-lib=delayimp");
 }
 
 fn windows_resources() {

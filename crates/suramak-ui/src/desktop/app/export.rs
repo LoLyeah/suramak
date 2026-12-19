@@ -167,7 +167,7 @@ fn contents(
     ui.horizontal(|ui| {
         ui.label(
             egui::RichText::new("Export")
-                .font(egui::FontId::new(17.0, crate::theme::serif_family()))
+                .font(egui::FontId::new(17.0, crate::theme::sans_semibold()))
                 .color(tokens.ink),
         );
     });
@@ -326,7 +326,7 @@ fn quote_card_section(
 ) {
     ui.label(
         egui::RichText::new("Quote card (PNG)")
-            .font(egui::FontId::new(15.0, crate::theme::serif_family()))
+            .font(egui::FontId::new(15.0, crate::theme::sans_semibold()))
             .color(tokens.ink),
     );
     let target_desc = match state.quote_card.segment_idx {

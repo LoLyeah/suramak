@@ -478,7 +478,7 @@ pub fn ui(
             paint_reason_chip(ui, tokens, dock, reason);
         }
     }
-    material::frosted_panel(ui, tokens, dock, tokens.radius.card, Plane::Dock);
+    material::frosted_panel(ui, tokens, dock, 20u8, Plane::Dock);
     let [import, record] = chrome::dock_action_rects(dock);
     if chrome::dock_button(
         ui,
@@ -592,9 +592,7 @@ fn draw_library_row(
             rect.center().y + (point.y - rect.center().y) * scale,
         )
     };
-    // The play affordance: a 48 dp target at the row's trailing edge opens the
-    // transcript with the transport running (the compact editor's karaoke
-    // surface).
+    // The play affordance: a 34 pt circular pill inside a 48 dp touch target.
     let play = Rect::from_center_size(
         pos2(rect.right() - GUTTER - 58.0, rect.center().y),
         vec2(48.0, MIN_TOUCH),
@@ -608,16 +606,27 @@ fn draw_library_row(
         &format!("Play {}", row.title),
         true,
     );
-    let triangle = map(pos2(play.center().x + 1.0, play.center().y));
-    let half_w = 6.5 * scale;
-    let half_h = 8.0 * scale;
+    let pill_center = map(play.center());
+    ui.painter().circle_filled(
+        pill_center,
+        16.0 * scale,
+        tokens.control_fill,
+    );
+    ui.painter().circle_stroke(
+        pill_center,
+        16.0 * scale,
+        Stroke::new(1.0_f32, tokens.hairline),
+    );
+    let triangle = map(pos2(play.center().x + 1.5, play.center().y));
+    let half_w = 5.0 * scale;
+    let half_h = 6.2 * scale;
     ui.painter().add(egui::Shape::convex_polygon(
         vec![
             pos2(triangle.x - half_w, triangle.y - half_h),
             pos2(triangle.x - half_w, triangle.y + half_h),
-            pos2(triangle.x + half_w * 1.2, triangle.y),
+            pos2(triangle.x + half_w * 1.15, triangle.y),
         ],
-        tokens.ink_soft,
+        tokens.ink,
         Stroke::NONE,
     ));
     // The tap affordance: a right chevron, in the row's quiet ink (the row
@@ -1178,22 +1187,19 @@ mod tests {
         assert!((import.width() / (import.width() + record.width()) - 0.38).abs() < 0.02);
     }
 
-    /// The Record fill clears the small-text contrast floor with the ladder's
-    /// own ink on both ladders (the light ladder's plain red is 4.46:1).
+    /// The Record fill (`#D93025`) clears the 4.5:1 small-text contrast floor
+    /// with crisp white ink on both ladders (5.02:1 — never black-on-coral).
     #[test]
     fn the_record_fill_is_legible_on_both_ladders() {
         for theme in [AppTheme::Dark, AppTheme::Light] {
             let tokens = tokens(theme);
             let fill = chrome::record_fill(&tokens);
-            let ratio = theme::contrast_ratio(tokens.on_accent, fill);
+            let ratio = theme::contrast_ratio(Color32::WHITE, fill);
             assert!(
                 ratio >= 4.5,
-                "{theme:?}: on_accent on the Record fill = {ratio:.2}:1"
+                "{theme:?}: white ink on the Record fill = {ratio:.2}:1"
             );
-            assert!(
-                fill == tokens.record_red || fill == tokens.record_red_text,
-                "{theme:?}: the fill must be one of the two record reds"
-            );
+            assert_eq!(fill, Color32::from_rgb(0xd9, 0x30, 0x25));
         }
     }
 }

@@ -135,7 +135,7 @@ pub fn ui(
                 title_pos,
                 Align2::LEFT_TOP,
                 title,
-                FontId::new(22.0, crate::theme::serif_family()),
+                FontId::new(20.0, crate::theme::sans_semibold()),
                 tokens.ink,
             );
             painter.text(

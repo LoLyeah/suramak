@@ -306,7 +306,11 @@ pub fn reduce_motion() -> bool {
     {
         macos::reduce_motion()
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        windows::reduce_motion()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         false
     }

@@ -482,7 +482,7 @@ fn slm_models_section(
 ) {
     ui.label(
         egui::RichText::new("Local Polish models (optional, Apache-2.0)")
-            .font(FontId::new(16.0, crate::theme::serif_family()))
+            .font(FontId::new(16.0, crate::theme::sans_semibold()))
             .color(tokens.ink),
     );
     let runtime_note = if state.slm_runtime_available {

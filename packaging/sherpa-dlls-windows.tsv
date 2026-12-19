@@ -1,0 +1,13 @@
+# Suramak — sha256 pins for the sherpa-onnx shared libraries bundled beside
+# suramak.exe and suramak-cli.exe on Windows release builds with `parakeet` ON.
+#
+# Source: sherpa-rs-sys 0.6.8's pinned download for x86_64-pc-windows-msvc:
+#   sherpa-onnx v1.12.9 win-x64 shared archive (CPU execution provider).
+#   The cxx-api library and cargs.dll are not linked by sherpa-rs and are
+#   deliberately excluded.
+#
+# Format: <file name> <TAB> <bytes> <TAB> <sha256>
+# Verified by scripts/windows/bundle-sherpa-dlls.ps1 and check-dlls.ps1.
+sherpa-onnx-c-api.dll	3770368	8cf3a55962a9c820e3df50ae2ad20d3be49fc05b753392dcb3c6756731057649
+onnxruntime.dll	10951200	b9dba35ec85d49c0186332c19a01601ae598ede701b79dcc70de50d4dba36fa6
+onnxruntime_providers_shared.dll	22560	ba645bf03bd60df622cf27d6111d1359506a90d0e3b5558f0a271f0b560cf97c

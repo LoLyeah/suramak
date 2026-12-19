@@ -204,13 +204,13 @@ pub enum Platform {
     Android,
 }
 
-/// Whether this platform's shipped build bundles the sherpa-onnx dylibs.
+/// Whether this platform's shipped build bundles the sherpa-onnx dylibs/DLLs.
 ///
-/// M16F bundles them on macOS only; Windows/Linux/Android follow the per-
-/// platform packaging when each ships. This is the *product* fact, not whether
-/// a developer build happens to link a prebuilt copy.
+/// Bundled on macOS (Contents/Frameworks) and Windows (DLLs beside the EXEs);
+/// Linux/Android follow their per-platform packaging. This is the *product*
+/// fact, not whether a developer build happens to link a prebuilt copy.
 pub const fn ships_sherpa_dylibs(platform: Platform) -> bool {
-    matches!(platform, Platform::MacOs)
+    matches!(platform, Platform::MacOs | Platform::Windows)
 }
 
 /// The running binary's platform.
@@ -275,7 +275,7 @@ pub fn availability(platform: Platform, linked: bool, models: &ModelCheck) -> Av
     if !ships_sherpa_dylibs(platform) {
         return Availability::Unavailable {
             reason: format!(
-                "the speech libraries are bundled in the macOS app only today; \
+                "the speech libraries are bundled in the macOS and Windows apps today; \
                  {platform:?} follows when its packaging ships them"
             ),
         };
@@ -289,11 +289,18 @@ pub fn availability(platform: Platform, linked: bool, models: &ModelCheck) -> Av
 /// The availability of this binary for `models` (size-only: the full sha256
 /// check runs on the worker at load, where it cannot hitch the frame).
 pub fn current_availability(models: &DiarizationModels) -> Availability {
-    availability(
+    let base = availability(
         current_platform(),
         engine_linked(),
         &check_models_size(models),
-    )
+    );
+    if !base.is_ready() {
+        return base;
+    }
+    if let Err(reason) = crate::parakeet::runtime_available() {
+        return Availability::Unavailable { reason };
+    }
+    base
 }
 
 /// The clustering parameters. The binding's `DiarizeConfig::default()` forces
@@ -826,6 +833,7 @@ impl SherpaDiarizer {
         params: &DiarizeParams,
     ) -> Result<Self, DiarizationError> {
         params.validate()?;
+        crate::parakeet::runtime_available().map_err(DiarizationError::Unavailable)?;
         match check_models(models) {
             ModelCheck::Ready => {}
             other => {
@@ -1509,17 +1517,20 @@ mod tests {
     #[test]
     fn every_platform_without_the_dylibs_reports_unavailable_and_names_why() {
         let ready = ModelCheck::Ready;
-        assert_eq!(
-            availability(Platform::MacOs, true, &ready),
-            Availability::Ready
-        );
+        for platform in [Platform::MacOs, Platform::Windows] {
+            assert_eq!(
+                availability(platform, true, &ready),
+                Availability::Ready,
+                "{platform:?} ships the sherpa runtime"
+            );
+        }
         // A platform whose packaging does not ship the dylibs is a designed
         // unavailable state — never a silently absent control.
-        for platform in [Platform::Windows, Platform::Linux, Platform::Android] {
+        for platform in [Platform::Linux, Platform::Android] {
             let state = availability(platform, true, &ready);
             assert!(!state.is_ready(), "{platform:?} must be unavailable");
             assert!(
-                state.reason().unwrap().contains("macOS app only"),
+                state.reason().unwrap().contains("macOS and Windows apps"),
                 "{platform:?}: {:?}",
                 state.reason()
             );
@@ -1535,12 +1546,20 @@ mod tests {
         };
         let state = availability(Platform::MacOs, true, &missing);
         assert!(state.reason().unwrap().contains("/models/model.onnx"));
-        // The current build reports the same rule.
-        assert_eq!(
-            current_availability(&DiarizationModels::in_dir(Path::new("/tmp/no-models")))
-                .is_ready(),
-            engine_linked() && cfg!(target_os = "macos")
+        // With no models in /tmp/no-models, the current build is always unavailable.
+        let no_models = DiarizationModels::in_dir(Path::new("/tmp/no-models"));
+        let cur = current_availability(&no_models);
+        assert!(
+            !cur.is_ready(),
+            "missing diarization models must report unavailable"
         );
+        if engine_linked() && ships_sherpa_dylibs(current_platform()) {
+            let reason = cur.reason().unwrap();
+            assert!(
+                reason.contains("model") || reason.contains("segmentation"),
+                "expected missing model reason, got: {reason}"
+            );
+        }
     }
 
     #[test]

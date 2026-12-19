@@ -51,11 +51,9 @@ fn app_audio_offered() -> bool {
 /// setting is persisted by every build).
 const UPDATES_COMPILED: bool = crate::updates::compiled();
 
-/// M14b: whether this build can reveal a folder in the platform file manager.
-/// Windows only — macOS has no reveal action in the app today, and the Linux
-/// build is layout-truth. The code path stays compiled everywhere (so the host
-/// build type-checks it) and simply never runs elsewhere.
-const REVEAL_IN_FOLDER: bool = cfg!(windows);
+/// Whether this build can reveal a folder in the platform file manager
+/// (macOS Finder via `/usr/bin/open -R`, Windows Explorer via `explorer /select,`).
+const REVEAL_IN_FOLDER: bool = cfg!(any(target_os = "macos", target_os = "windows"));
 
 /// M16B / M16.3: the Compact HUD global hotkey is supported on macOS (Carbon),
 /// Windows (`RegisterHotKey`), and Linux X11 (`x11rb` `GrabKey`, Copy-first HUD);
@@ -183,6 +181,7 @@ fn form(
     let slm_load_state = state.slm_load_state.clone();
     let slm_runtime_available = state.slm_runtime_available;
     let polish_gate_reason = state.polish_gate_reason.clone();
+    let update_status = state.update_status.clone();
 
     let mut dirty = false;
     // The form is borrowed in two spans (M14e): the readiness list between them
@@ -217,7 +216,7 @@ fn form(
             polish_gate_reason.as_deref(),
             effects,
         );
-        dirty |= updates_section(ui, tokens, form);
+        dirty |= updates_section(ui, tokens, motion, form, &update_status, effects);
         dirty |= watch_section(ui, tokens, motion, form);
     }
     dirty |= text_rules_section(ui, tokens, motion, state, effects);
@@ -480,20 +479,19 @@ fn transcription_section_tail(
                 .size(11.5)
                 .color(tokens.ink_soft),
         );
-        // M14b: "reveal in folder" — Windows only, because the app has no reveal
-        // action on any other platform (macOS included); this is the one entry,
-        // and it uses `explorer /select,` via `crate::reveal`. The folder is
-        // created first: `explorer` silently opens Documents for a missing path,
-        // which would look like a bug.
+        // Reveal the recordings folder in Finder (macOS) or Explorer (Windows).
+        // The folder is created first so the platform file manager never falls
+        // back to a default directory for a missing path.
         if REVEAL_IN_FOLDER && form.keep_audio {
             if let Some(dir) = &recordings_path {
                 ui.add_space(8.0);
+                let label = super::copy::reveal_label_here();
                 let response = controls::button(
                     ui,
                     tokens,
                     motion,
                     "settings-reveal-recordings",
-                    "Show in Explorer",
+                    label,
                     Tier::Tertiary,
                     true,
                 );
@@ -504,7 +502,7 @@ fn transcription_section_tail(
                         tracing::warn!(
                             error = %err,
                             path = %dir.display(),
-                            "reveal in Explorer failed"
+                            "reveal in folder failed"
                         );
                     }
                 }
@@ -1357,19 +1355,10 @@ fn polish_section(
     dirty
 }
 
-/// M12: the Updates section's caption — the same string the view paints and
-/// the paint test asserts, so the two can never drift.
+/// M12: the Updates section's caption — resolved per platform via `copy.rs`
+/// so the view and paint tests always match.
 fn updates_caption() -> &'static str {
-    if UPDATES_COMPILED {
-        "On by default. The packaged app checks for a new version in the background (about \
-         once a day) and installs it in place — Sparkle shows the release notes and asks \
-         before installing. Off: only the app menu's Check for Updates… checks. Development \
-         builds (`cargo run`) have no updater; the release app does."
-    } else {
-        "On by default, but this build has no updater: in-app updates are macOS-only and \
-         compiled out of this build (the `updates` cargo feature). The setting is persisted \
-         and takes effect in a macOS build that has it."
-    }
+    super::copy::updates_caption(super::copy::Platform::current(), UPDATES_COMPILED)
 }
 
 /// M24A — the watched inbox: one folder, polled every 5 s.
@@ -1459,11 +1448,19 @@ fn pick_watch_folder() -> Option<std::path::PathBuf> {
     None
 }
 
-/// M12: the in-app updates section — one row ("Automatic updates", ON by
-/// default) and the honest platform note. The updater itself is macOS-only
-/// behind the default-OFF `updates` cargo feature (`crate::updates`); the row
-/// always exists because the setting is persisted by every build.
-fn updates_section(ui: &mut egui::Ui, tokens: &Tokens, form: &mut SettingsForm) -> bool {
+/// M12: the in-app updates section — "Automatic updates" (ON by default),
+/// manual "Check for Updates…" button when compiled in, and Windows download /
+/// install / skip controls.
+fn updates_section(
+    ui: &mut egui::Ui,
+    tokens: &Tokens,
+    motion: &Motion,
+    form: &mut SettingsForm,
+    status: &crate::updates::UpdateUiStatus,
+    effects: &mut Vec<Effect>,
+) -> bool {
+    use crate::updates::UpdateUiStatus;
+
     let mut dirty = false;
     section(ui, tokens, "Updates");
 
@@ -1477,8 +1474,140 @@ fn updates_section(ui: &mut egui::Ui, tokens: &Tokens, form: &mut SettingsForm) 
         {
             dirty = true;
         }
+        if UPDATES_COMPILED {
+            ui.add_space(10.0);
+            let checking = matches!(
+                status,
+                UpdateUiStatus::Checking | UpdateUiStatus::Downloading { .. }
+            );
+            if controls::button(
+                ui,
+                tokens,
+                motion,
+                "settings-check-updates",
+                "Check for Updates…",
+                Tier::Secondary,
+                !checking,
+            )
+            .clicked()
+            {
+                effects.push(Effect::CheckForUpdates);
+            }
+        }
     });
     row_caption(ui, tokens, updates_caption(), false);
+
+    match status {
+        UpdateUiStatus::Idle => {}
+        UpdateUiStatus::Checking => {
+            row_caption(ui, tokens, "Checking for updates…", false);
+        }
+        UpdateUiStatus::UpToDate => {
+            row_caption(ui, tokens, "Suramak is up to date.", false);
+        }
+        UpdateUiStatus::Available {
+            version,
+            notes_md,
+            install_kind,
+            bytes,
+        } => {
+            let size_mb = (*bytes as f64) / (1024.0 * 1024.0);
+            row_caption(
+                ui,
+                tokens,
+                &format!("Update available: v{version} ({install_kind}, {size_mb:.1} MB)"),
+                false,
+            );
+            let snippet: String = notes_md.lines().take(4).collect::<Vec<_>>().join(" · ");
+            if !snippet.trim().is_empty() {
+                row_caption(ui, tokens, &snippet, false);
+            }
+            ui.horizontal(|ui| {
+                ui.add_space(140.0);
+                if controls::button(
+                    ui,
+                    tokens,
+                    motion,
+                    "settings-download-update",
+                    "Download update",
+                    Tier::Primary,
+                    true,
+                )
+                .clicked()
+                {
+                    effects.push(Effect::DownloadUpdate);
+                }
+                if controls::button(
+                    ui,
+                    tokens,
+                    motion,
+                    "settings-skip-update",
+                    "Skip this version",
+                    Tier::Tertiary,
+                    true,
+                )
+                .clicked()
+                {
+                    effects.push(Effect::SkipUpdate {
+                        version: version.clone(),
+                    });
+                }
+            });
+        }
+        UpdateUiStatus::Downloading { version, pct } => {
+            row_caption(
+                ui,
+                tokens,
+                &format!("Downloading v{version}… {pct}% (SHA-256 verified before apply)"),
+                false,
+            );
+        }
+        UpdateUiStatus::ReadyToInstall {
+            version,
+            install_kind,
+            ..
+        } => {
+            let action_label = if install_kind == "installer" {
+                "Install & Relaunch"
+            } else {
+                "Show Verified Zip"
+            };
+            row_caption(
+                ui,
+                tokens,
+                &format!("v{version} downloaded and SHA-256 verified."),
+                false,
+            );
+            ui.horizontal(|ui| {
+                ui.add_space(140.0);
+                if controls::button(
+                    ui,
+                    tokens,
+                    motion,
+                    "settings-install-update",
+                    action_label,
+                    Tier::Primary,
+                    true,
+                )
+                .clicked()
+                {
+                    effects.push(Effect::InstallUpdate);
+                }
+            });
+        }
+        UpdateUiStatus::RevealedPortable { version, path } => {
+            row_caption(
+                ui,
+                tokens,
+                &format!("v{version} verified zip opened in Explorer: {path}"),
+                false,
+            );
+        }
+        UpdateUiStatus::Error(err) => {
+            row_caption(ui, tokens, &format!("Update check failed: {err}"), true);
+        }
+    }
+
     ui.add_space(12.0);
     dirty
 }
@@ -1735,12 +1864,12 @@ fn model_options(current: &str) -> Vec<(String, String)> {
     options
 }
 
-/// Section heading (serif, flow).
+/// Section heading (sans semibold, flow).
 fn section(ui: &mut egui::Ui, tokens: &Tokens, title: &str) {
     ui.add_space(6.0);
     ui.label(
         egui::RichText::new(title)
-            .font(FontId::new(17.0, crate::theme::serif_family()))
+            .font(FontId::new(15.0, crate::theme::sans_semibold()))
             .color(tokens.ink),
     );
     ui.add_space(8.0);
