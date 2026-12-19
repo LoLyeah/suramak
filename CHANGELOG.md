@@ -4,6 +4,20 @@ All notable changes to Suramak. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-20
+
+### Added
+- **Windows native in-app updater:** Ed25519-signed release manifest (`update-windows-x86_64.json` + `.sig`, SHA-256 verified via `ring`) behind the `updates` feature, with Inno Setup in-place upgrade and portable `.zip` reveal in Explorer (`docs/UPDATES.md`).
+- **Windows Parakeet & offline speaker diarization packaging:** Delay-loaded `sherpa-onnx` DLL bundling (`packaging/sherpa-dlls-windows.tsv`), verification/bundle/smoke scripts under `scripts/windows/`, and updated CI/release workflow wiring while keeping `+crt-static`.
+
+### Changed
+- **Studio UI/UX redesign (desktop & compact/mobile):** Replaced the cold navy dark surfaces with neutral Studio Graphite (`#141416`–`#242429`) and Warm Paper light mode (`#F3F1EC`–`#FFFFFF`) aligned with `BRAND.md` while keeping macOS Liquid Glass transparent. Switched UI chrome and editable transcript text to crisp studio sans (keeping Newsreader serif for `editorial_display`).
+- **Desktop shell & editor polish:** Distinct tinted sidebar with header (`Library` + count pill + `+ New`), recessed search input with clear button, 54 pt structured rows with language pills, and pinned `Models` / `Settings` footer; centered Home drop zone with dashed frame, icon badge, format pills, and primary `Choose files…` CTA; recessed editor waveform track well with time-ruler ticks, played-portion accent fill, primary `Export…`, MacWhisper-style clickable speaker chip bar, tooltip-only default polish setup note, recessed timestamp chips, and tinted CPL/CPS status pills.
+- **Compact/mobile polish:** Full-pill search lozenge, framed 36 × 36 waveform thumbnails, circular trailing Play buttons, tonal active-segment selection with a 3.5 px left accent bar, rounded karaoke word chips, 4 pt transport scrubber with thumb dot, and a `#D93025` Record pill with crisp white ink (5.02:1 WCAG AA contrast).
+
+### Fixed
+- **Compact editor bottom-bar overlap:** Moved `Find` into the app bar beside `Notes` (`app_bar_with_secondary`) so it no longer collides with `Tag speakers` / `Speakers · N` on narrow phone widths.
+
 ## [0.9.0] - 2026-12-19
 
 ### Added
