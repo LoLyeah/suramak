@@ -29,6 +29,11 @@ use suramak_core::decode;
 /// strip's ~110 columns, so each drawn bar aggregates a real span of audio.
 pub const DEFAULT_BUCKETS: usize = 1024;
 
+/// M16.7: multiresolution mip levels (powers of 4 from [`DEFAULT_BUCKETS`] up to
+/// 65,536 buckets) so zooming into long recordings keeps crisp peaks without
+/// re-decoding the audio file.
+pub const PYRAMID_LEVELS: [usize; 4] = [1024, 4096, 16384, 65536];
+
 /// The envelope below which a file counts as silent (no scaling is applied).
 const SILENCE: f32 = 1e-6;
 
@@ -165,6 +170,155 @@ impl Peaks {
             bars.push((rms * scale).clamp(0.0, 1.0));
         }
         bars
+    }
+
+    /// Downsamples a finer [`Peaks`] envelope into `target_buckets` by taking
+    /// the `(min, max)` extremes across each child span (preserving `peak`).
+    fn downsample(&self, target_buckets: usize) -> Peaks {
+        if target_buckets == 0 || self.buckets.is_empty() {
+            return Peaks {
+                buckets: Vec::new(),
+                peak: 0.0,
+            };
+        }
+        let len = self.buckets.len();
+        let mut buckets = vec![(0.0f32, 0.0f32); target_buckets];
+        for (index, bucket) in buckets.iter_mut().enumerate() {
+            let start = index * len / target_buckets;
+            let end = (index + 1) * len / target_buckets;
+            if start >= end {
+                continue;
+            }
+            let mut min = f32::INFINITY;
+            let mut max = f32::NEG_INFINITY;
+            for &(b_min, b_max) in &self.buckets[start..end] {
+                min = min.min(b_min);
+                max = max.max(b_max);
+            }
+            *bucket = (min, max);
+        }
+        let peak = buckets
+            .iter()
+            .fold(0.0f32, |acc, (min, max)| acc.max(max.abs()).max(min.abs()));
+        Peaks { buckets, peak }
+    }
+}
+
+/// M16.7: multiresolution min/max peak pyramid for a decoded audio source.
+///
+/// Built in a single pass over the decoded samples at the finest applicable
+/// level from [`PYRAMID_LEVELS`], then reduced 4× per level down to
+/// [`DEFAULT_BUCKETS`]. All levels share the same global normalization peak so
+/// zooming never shifts vertical amplitude.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PeakPyramid {
+    /// Sorted coarsest-to-finest (`levels[0]` is always `DEFAULT_BUCKETS`).
+    levels: Vec<Peaks>,
+}
+
+impl PeakPyramid {
+    /// Builds a multiresolution pyramid in a single pass over `samples`.
+    ///
+    /// For short clips (`samples.len() <= DEFAULT_BUCKETS`), only the
+    /// [`DEFAULT_BUCKETS`] level is stored; longer clips populate levels from
+    /// [`PYRAMID_LEVELS`] up to the smallest level `>= samples.len()` (capped at
+    /// `65,536` buckets).
+    pub fn from_samples(samples: &[f32]) -> PeakPyramid {
+        let mut counts: Vec<usize> = vec![PYRAMID_LEVELS[0]];
+        for &n in &PYRAMID_LEVELS[1..] {
+            if samples.len() >= n / 2 {
+                counts.push(n);
+            }
+        }
+        let finest_count = *counts.last().unwrap_or(&DEFAULT_BUCKETS);
+        let finest = Peaks::from_samples(samples, finest_count);
+
+        let mut levels = Vec::with_capacity(counts.len());
+        for &count in &counts[..counts.len().saturating_sub(1)] {
+            levels.push(finest.downsample(count));
+        }
+        levels.push(finest);
+        PeakPyramid { levels }
+    }
+
+    /// Decodes `path` once and builds its multiresolution peak pyramid.
+    pub fn from_file(path: &Path) -> Result<PeakPyramid, String> {
+        let buffer = decode::decode_file(path).map_err(|err| err.to_string())?;
+        Ok(PeakPyramid::from_samples(&buffer.samples))
+    }
+
+    /// Wraps a single [`Peaks`] envelope as a 1-level pyramid (for tests/legacy callers).
+    pub fn from_single(peaks: Peaks) -> PeakPyramid {
+        PeakPyramid {
+            levels: vec![peaks],
+        }
+    }
+
+    /// Coarsest envelope (`DEFAULT_BUCKETS`), compatible with unzoomed strip/bars drawing.
+    pub fn coarsest(&self) -> &Peaks {
+        &self.levels[0]
+    }
+
+    /// Finest envelope stored in this pyramid.
+    pub fn finest(&self) -> &Peaks {
+        self.levels.last().unwrap_or(&self.levels[0])
+    }
+
+    /// All stored levels, coarsest to finest.
+    pub fn levels(&self) -> &[Peaks] {
+        &self.levels
+    }
+
+    /// Approximate heap + struct memory footprint in bytes (used by [`crate::WaveformCache`]).
+    pub fn byte_size(&self) -> usize {
+        let bucket_bytes: usize = self
+            .levels
+            .iter()
+            .map(|level| std::mem::size_of_val(level.buckets()))
+            .sum();
+        std::mem::size_of::<Self>()
+            + self.levels.len() * std::mem::size_of::<Peaks>()
+            + bucket_bytes
+    }
+
+    /// Selects the coarsest pyramid level whose density covers `px_width` pixels
+    /// across `start_ms..end_ms` of a `total_ms` recording (or the finest available).
+    pub fn level_for_span(
+        &self,
+        start_ms: u32,
+        end_ms: u32,
+        total_ms: u32,
+        px_width: usize,
+    ) -> &Peaks {
+        if total_ms == 0 || px_width == 0 {
+            return self.coarsest();
+        }
+        let span_ms = end_ms.saturating_sub(start_ms).max(1);
+        let desired = (px_width as u64)
+            .saturating_mul(total_ms as u64)
+            .div_ceil(span_ms as u64);
+        self.levels
+            .iter()
+            .find(|level| level.buckets().len() as u64 >= desired)
+            .unwrap_or_else(|| self.finest())
+    }
+
+    /// Normalized `(min, max)` envelope over `start_ms..end_ms` of a `total_ms`
+    /// recording, selecting the appropriate mip level for `px_width`.
+    pub fn range_for_span(
+        &self,
+        start_ms: u32,
+        end_ms: u32,
+        total_ms: u32,
+        px_width: usize,
+    ) -> (f32, f32) {
+        if total_ms == 0 {
+            return (0.0, 0.0);
+        }
+        let level = self.level_for_span(start_ms, end_ms, total_ms, px_width);
+        let from_t = start_ms as f32 / total_ms as f32;
+        let to_t = end_ms as f32 / total_ms as f32;
+        level.range(from_t, to_t)
     }
 }
 
@@ -348,5 +502,55 @@ mod tests {
         assert_eq!(Peaks::from_samples(&[0.0; 16], 4).bars(3), [0.0, 0.0, 0.0]);
         assert!(Peaks::from_samples(&[], 0).bars(4).is_empty());
         assert!(peaks.bars(0).is_empty());
+    }
+
+    #[test]
+    fn peak_pyramid_builds_levels_in_one_pass_and_selects_by_zoom_span() {
+        // 100,000 samples exercises all 4 pyramid levels (1024..65536).
+        let mut samples = vec![0.1f32; 100_000];
+        // Place a sharp spike inside a narrow 10 ms slice around 50% of the recording.
+        samples[50_000] = 0.9;
+        samples[50_001] = -0.9;
+
+        let pyramid = PeakPyramid::from_samples(&samples);
+        assert_eq!(
+            pyramid
+                .levels()
+                .iter()
+                .map(|l| l.buckets().len())
+                .collect::<Vec<_>>(),
+            vec![1024, 4096, 16384, 65536]
+        );
+        assert!((pyramid.coarsest().peak() - 0.9).abs() < 1e-6);
+        assert!((pyramid.finest().peak() - 0.9).abs() < 1e-6);
+
+        // Full-file overview at 200 px picks the coarsest 1024-bucket level.
+        assert_eq!(
+            pyramid
+                .level_for_span(0, 60_000, 60_000, 200)
+                .buckets()
+                .len(),
+            1024
+        );
+        // Zoomed 10x (6_000 ms of 60_000 ms at 600 px => desired 6000 buckets) picks 16384.
+        assert_eq!(
+            pyramid
+                .level_for_span(10_000, 16_000, 60_000, 600)
+                .buckets()
+                .len(),
+            16384
+        );
+        // Deep zoom (1_000 ms of 60_000 ms at 600 px => desired 36000 buckets) picks 65536.
+        assert_eq!(
+            pyramid
+                .level_for_span(29_500, 30_500, 60_000, 600)
+                .buckets()
+                .len(),
+            65536
+        );
+
+        let (min, max) = pyramid.range_for_span(29_500, 30_500, 60_000, 600);
+        assert!((min + 1.0).abs() < 1e-5 && (max - 1.0).abs() < 1e-5);
+        assert_eq!(pyramid.range_for_span(0, 100, 0, 100), (0.0, 0.0));
     }
 }

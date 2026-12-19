@@ -80,6 +80,19 @@ pub fn theme_caption_here() -> &'static str {
     theme_caption(Platform::current())
 }
 
+/// Platform-aware shortcut hint for merging the focused segment with the next.
+pub fn merge_separator_hint(platform: Platform) -> &'static str {
+    match platform {
+        Platform::MacOs => "used by ⌘⇧M and the row's Merge",
+        Platform::Windows | Platform::Linux => "used by Ctrl+Shift+M and the row's Merge",
+    }
+}
+
+/// [`merge_separator_hint`] for this build.
+pub fn merge_separator_hint_here() -> &'static str {
+    merge_separator_hint(Platform::current())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -132,6 +145,20 @@ mod tests {
         assert_eq!(
             here == Platform::Linux,
             cfg!(not(any(target_os = "macos", target_os = "windows")))
+        );
+    }
+
+    #[test]
+    fn merge_separator_hint_uses_platform_modifier() {
+        assert!(merge_separator_hint(Platform::MacOs).contains("⌘⇧M"));
+        for platform in [Platform::Windows, Platform::Linux] {
+            let hint = merge_separator_hint(platform);
+            assert!(hint.contains("Ctrl+Shift+M"), "got {hint:?}");
+            assert!(!hint.contains('⌘'), "mac glyph leaked: {hint:?}");
+        }
+        assert_eq!(
+            merge_separator_hint_here(),
+            merge_separator_hint(Platform::current())
         );
     }
 }

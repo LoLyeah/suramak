@@ -15,11 +15,12 @@ use suramak_asr::queue::{CancelDecision, JobQueue, QueueItem};
 use suramak_asr::worker::{JobStage, WorkerEvent};
 use suramak_asr::EngineId;
 use suramak_core::diagnostics::SubtitleLimits;
+use suramak_core::diarization::Person;
 use suramak_core::export as core_export;
 use suramak_core::models as core_models;
 use suramak_core::notes::NotePreset;
 use suramak_core::segment_edit::{
-    EditKind, SegmentHistory, SegmentRow, SegmentSnapshot, UNDO_DEPTH,
+    EditKind, SegmentHistory, SegmentRow, SegmentSnapshot, MIN_SEGMENT_DURATION_MS, UNDO_DEPTH,
 };
 use suramak_core::settings::{Appearance, EngineSetting, RecordSource};
 use suramak_core::store::{SessionIdentity, WordAlignment};
@@ -29,8 +30,8 @@ use suramak_core::textrules::{
 use suramak_core::transcript::{Segment, Transcript, WordTiming};
 use suramak_core::translate::{TargetLanguage, TranslationRecord};
 use suramak_playback::{
-    resolve_playback_source, transcript_duration_ms, Command as PlaybackCommand, Peaks, Playback,
-    Status as PlaybackStatus,
+    resolve_playback_source, transcript_duration_ms, Command as PlaybackCommand, PeakPyramid,
+    Peaks, Playback, Status as PlaybackStatus,
 };
 use uuid::Uuid;
 
@@ -183,7 +184,13 @@ pub fn record_source_label(source: &RecordSource) -> String {
     match source {
         RecordSource::Default => "Default microphone".to_string(),
         RecordSource::Device { name } => name.clone(),
-        RecordSource::SystemAudio => "System audio (all processes except Suramak)".to_string(),
+        RecordSource::SystemAudio => {
+            if capture::app_audio_available() {
+                "System audio (all processes except Suramak)".to_string()
+            } else {
+                "System audio".to_string()
+            }
+        }
         RecordSource::AppAudio { apps } => format!("App audio ({})", apps.join(", ")),
     }
 }
@@ -1074,12 +1081,65 @@ pub struct Status {
 /// switched away from) is discarded, never drawn over another one. While
 /// `peaks` is `None` the strip draws the honest flat baseline (no audio, or the
 /// decode still in flight) — never fake data.
+/// Decoded multiresolution waveform payload returned by `Runtime::peaks_status`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoadedPeaks(pub PeakPyramid);
+
+impl LoadedPeaks {
+    /// Down-sampled RMS bars for the library row's mini-waveform (`desktop.rs`).
+    pub fn bars(&self, count: usize) -> Vec<f32> {
+        self.0.coarsest().bars(count)
+    }
+}
+
+/// Which edge of a segment is being dragged on the waveform strip (M16.7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoundarySide {
+    Start,
+    End,
+}
+
+/// Live boundary drag preview on the editor waveform strip (M16.7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BoundaryDrag {
+    pub idx: u32,
+    pub side: BoundarySide,
+    pub preview_start_ms: i64,
+    pub preview_end_ms: i64,
+}
+
+/// M18.2: destination + options for exporting one segment as a quote-card PNG.
+#[derive(Debug, Clone)]
+pub struct QuoteCardState {
+    pub segment_idx: Option<u32>,
+    pub include_speakers: bool,
+    pub dark_theme: bool,
+    pub dest: PathBuf,
+    pub status: Option<String>,
+    pub saving: bool,
+}
+
+impl Default for QuoteCardState {
+    fn default() -> Self {
+        Self {
+            segment_idx: None,
+            include_speakers: true,
+            dark_theme: true,
+            dest: default_quote_card_dest("transcript"),
+            status: None,
+            saving: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct EditorPeaks {
     /// The transcript the envelope belongs to (`None` until a job is started).
     pub transcript: Option<Uuid>,
-    /// The decoded envelope, once the background job answered.
+    /// The coarsest envelope, once the background job answered.
     pub peaks: Option<Peaks>,
+    /// M16.7: multiresolution pyramid for zoomed waveform rendering.
+    pub pyramid: Option<PeakPyramid>,
     /// Why the envelope is missing (a decode failure) — logged, not shown.
     pub error: Option<String>,
 }
@@ -1090,6 +1150,31 @@ pub struct EditorPeaks {
 pub struct SaveOutcome {
     pub transcript: Transcript,
     pub error: Option<String>,
+}
+
+/// M17.2: lifecycle of the bounded local SLM runtime slot.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum LocalSlmLoadState {
+    #[default]
+    Unloaded,
+    Loading(String),
+    Loaded(String),
+    Failed(String),
+}
+
+/// M17.2: one row in the Model Manager's optional Local Polish SLM table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlmRowState {
+    pub id: &'static str,
+    pub display_name: &'static str,
+    pub size_bytes: u64,
+    pub min_ram_bytes: u64,
+    pub license: &'static str,
+    pub role: &'static str,
+    pub state: suramak_core::models::ModelFileState,
+    pub fits_ram: bool,
+    pub selected: bool,
+    pub loaded: bool,
 }
 
 /// Everything the UI draws from, plus the effects it wants executed.
@@ -1274,6 +1359,37 @@ pub struct AppState {
     /// M25C: the open editor's session (session id, part count, transcribed
     /// parts), read by the runtime when the transcript is loaded.
     pub editor_session: Option<(Uuid, u32, u32)>,
+    /// M16.7: normalized visible time range `(start_t, end_t)` on the waveform
+    /// strip (`0.0..=1.0`, default `(0.0, 1.0)` = full recording).
+    pub waveform_zoom: (f32, f32),
+    /// M16.7: active drag preview of a segment boundary on the waveform strip.
+    pub boundary_drag: Option<BoundaryDrag>,
+    /// M18.1: user-created people in the manual speaker directory.
+    pub people: Vec<Person>,
+    /// M18.1: whether the People directory drawer/panel is open.
+    pub people_open: bool,
+    /// M18.1: inline validation/store error in the People directory panel.
+    pub people_error: Option<String>,
+    /// M18.1: draft name for creating a person in the People directory panel.
+    pub people_new_name: String,
+    /// M18.1: active inline rename `(person_id, draft_name)` in the directory panel.
+    pub people_rename: Option<(Uuid, String)>,
+    /// M18.2: quote-card PNG export options, destination, and completion status.
+    pub quote_card: QuoteCardState,
+    /// M17.2: pinned optional local SLM rows shown in Model Manager / Settings.
+    pub slm_rows: Vec<SlmRowState>,
+    /// M17.2: active local SLM download progress (`None` when idle).
+    pub slm_download: Option<model_manager::DownloadState>,
+    /// M17.2: current load state of the bounded local SLM runtime slot.
+    pub slm_load_state: LocalSlmLoadState,
+    /// M17.2: whether a local SLM runtime binary was discovered on this host.
+    pub slm_runtime_available: bool,
+    /// M17.2: resolved polish gate refusal reason (`None` when ready; synced
+    /// with `polish_configured = polish_gate_reason.is_none()`).
+    pub polish_gate_reason: Option<String>,
+    /// M17.3: fidelity warnings (dropped numbers, flipped EN/ID negations)
+    /// surfaced alongside `PolishReview`.
+    pub polish_warnings: Vec<String>,
 }
 
 /// M24A: what the Library's watch row says.
@@ -1499,6 +1615,60 @@ pub enum Effect {
     /// M15.7: run the library search against the store's FTS5 index. The
     /// runtime answers through [`AppState::on_search_results`].
     Search { query: String },
+    /// M16.7: adjust segment `idx`'s `[start_ms, end_ms)` boundary in one
+    /// transaction, returning a [`SegmentSnapshot`] for Undo/Redo.
+    AdjustSegmentBoundary {
+        transcript_id: Uuid,
+        idx: u32,
+        start_ms: i64,
+        end_ms: i64,
+        audio_ms: Option<i64>,
+    },
+    /// M18.1: load the manual speaker directory (`people`) from the store.
+    LoadPeople,
+    /// M18.1: create a directory person (and optionally link a speaker to it).
+    CreatePerson {
+        display_name: String,
+        note: Option<String>,
+        link_target: Option<(Uuid, u32)>,
+    },
+    /// M18.1: rename a directory person and propagate to linked speakers.
+    RenamePerson { id: Uuid, display_name: String },
+    /// M18.1: delete a directory person, unlinking & reverting speaker labels.
+    DeletePerson { id: Uuid },
+    /// M18.1: explicitly link a transcript speaker to a directory person.
+    LinkSpeakerToPerson {
+        transcript_id: Uuid,
+        speaker_id: u32,
+        person_id: Uuid,
+    },
+    /// M18.1: explicitly unlink a transcript speaker from its directory person.
+    UnlinkSpeaker {
+        transcript_id: Uuid,
+        speaker_id: u32,
+    },
+    /// M18.2: render and save a desktop quote-card PNG for a segment.
+    SaveQuoteCard {
+        transcript_id: Uuid,
+        segment_idx: Option<u32>,
+        include_speakers: bool,
+        dark_theme: bool,
+        dest: PathBuf,
+    },
+    /// M17.2: download a pinned local SLM GGUF model in the background.
+    DownloadSlmModel { id: String },
+    /// M17.2: cancel the in-flight local SLM download (preserves `.part`).
+    CancelSlmDownload,
+    /// M17.2: delete a downloaded local SLM GGUF (and any `.part`).
+    DeleteSlmModel { id: String },
+    /// M17.2: select a pinned local SLM as the active local polish model.
+    SelectSlmModel { id: String },
+    /// M17.2: explicitly unload the bounded local SLM runtime slot.
+    UnloadLocalPolish,
+    /// M17.2/M17.3: cancel the in-flight polish run.
+    CancelPolish,
+    /// M17.4: cancel the in-flight notes run.
+    CancelNotes,
 }
 
 impl Default for AppState {
@@ -1586,7 +1756,35 @@ impl AppState {
             watch_deferred: Vec::new(),
             notes: crate::notes_sheet::NotesSheet::new(),
             editor_session: None,
+            waveform_zoom: (0.0, 1.0),
+            boundary_drag: None,
+            people: Vec::new(),
+            people_open: false,
+            people_error: None,
+            people_new_name: String::new(),
+            people_rename: None,
+            quote_card: QuoteCardState::default(),
+            slm_rows: Vec::new(),
+            slm_download: None,
+            slm_load_state: LocalSlmLoadState::Unloaded,
+            slm_runtime_available: false,
+            polish_gate_reason: Some(polish::POLISH_SETUP_NOTE.to_string()),
+            polish_warnings: Vec::new(),
         }
+    }
+
+    /// M17.2: updates both `polish_gate_reason` and `polish_configured` in lockstep.
+    pub fn set_polish_gate(&mut self, reason: Option<String>) {
+        self.polish_configured = reason.is_none();
+        self.polish_gate_reason = reason;
+    }
+
+    /// M17.2: whether the local SLM polish backend is currently active.
+    pub fn is_local_polish_active(&self) -> bool {
+        matches!(
+            self.slm_load_state,
+            LocalSlmLoadState::Loading(_) | LocalSlmLoadState::Loaded(_)
+        ) || self.slm_rows.iter().any(|row| row.selected)
     }
 
     /// Effects to run once at startup (library list from the store).
@@ -2217,21 +2415,222 @@ impl AppState {
         self.peaks.peaks.as_ref()
     }
 
+    /// M16.7: the multiresolution pyramid for zoomed waveform rendering.
+    pub fn strip_pyramid(&self) -> Option<&PeakPyramid> {
+        let editor = self.editor.as_ref()?;
+        if self.peaks.transcript != Some(editor.transcript.id) {
+            return None;
+        }
+        self.peaks.pyramid.as_ref()
+    }
+
     /// The runtime's answer to [`Effect::LoadPeaks`]: stored only for the
     /// transcript it was requested for — a late decode for another (or a
     /// closed) editor is discarded, never drawn over the wrong strip.
-    pub fn on_peaks_loaded(&mut self, transcript: Uuid, result: Result<Peaks, String>) {
+    pub fn on_peaks_loaded(&mut self, transcript: Uuid, result: Result<LoadedPeaks, String>) {
         if self.peaks.transcript != Some(transcript) {
             return;
         }
         match result {
-            Ok(peaks) => {
-                self.peaks.peaks = Some(peaks);
+            Ok(loaded) => {
+                self.peaks.peaks = Some(loaded.0.coarsest().clone());
+                self.peaks.pyramid = Some(loaded.0);
                 self.peaks.error = None;
             }
             Err(err) => {
                 tracing::warn!(transcript = %transcript, error = %err, "peaks: decode failed");
                 self.peaks.error = Some(err);
+            }
+        }
+    }
+
+    // ---- M16.7: waveform boundary editing -----------------------------------
+
+    /// Pure drag clamp for a segment edge against neighbors, minimum duration
+    /// (`40 ms`), and optional audio length.
+    pub fn clamp_boundary_drag(
+        segments: &[Segment],
+        idx: u32,
+        side: BoundarySide,
+        target_ms: i64,
+        audio_ms: Option<i64>,
+    ) -> Option<(i64, i64)> {
+        let pos = segments.iter().position(|seg| seg.idx == idx)?;
+        let seg = &segments[pos];
+        let min_start = if pos > 0 {
+            segments[pos - 1].end_ms.max(0)
+        } else {
+            0
+        };
+        let mut max_end = if pos + 1 < segments.len() {
+            segments[pos + 1].start_ms
+        } else {
+            audio_ms.unwrap_or(i64::MAX)
+        };
+        if let Some(audio) = audio_ms {
+            max_end = max_end.min(audio);
+        }
+        match side {
+            BoundarySide::Start => {
+                let upper = seg.end_ms - MIN_SEGMENT_DURATION_MS;
+                if upper < min_start {
+                    return None;
+                }
+                let start = target_ms.clamp(min_start, upper);
+                Some((start, seg.end_ms))
+            }
+            BoundarySide::End => {
+                let lower = seg.start_ms + MIN_SEGMENT_DURATION_MS;
+                if max_end < lower {
+                    return None;
+                }
+                let end = target_ms.clamp(lower, max_end);
+                Some((seg.start_ms, end))
+            }
+        }
+    }
+
+    /// Commits a segment boundary edit through the same transactional undo log
+    /// as split/merge (M16.7).
+    pub fn adjust_segment_boundary(&mut self, idx: u32, start_ms: i64, end_ms: i64) -> Vec<Effect> {
+        let Some(editor) = &self.editor else {
+            return Vec::new();
+        };
+        let transcript_id = editor.transcript.id;
+        let dirty = editor.dirty;
+        let audio_ms = Some(i64::from(self.playback.duration_ms())).filter(|ms| *ms > 0);
+        let effect = Effect::AdjustSegmentBoundary {
+            transcript_id,
+            idx,
+            start_ms,
+            end_ms,
+            audio_ms,
+        };
+        self.queue_structural(effect, dirty)
+    }
+
+    // ---- M18.1: manual speaker directory ------------------------------------
+
+    pub fn on_people_loaded(&mut self, result: Result<Vec<Person>, String>) {
+        match result {
+            Ok(people) => {
+                self.people = people;
+                self.people_error = None;
+            }
+            Err(err) => {
+                self.people_error = Some(err);
+            }
+        }
+    }
+
+    pub fn create_person(
+        &mut self,
+        display_name: String,
+        note: Option<String>,
+        link_target: Option<(Uuid, u32)>,
+    ) -> Vec<Effect> {
+        let trimmed = display_name.trim().to_string();
+        if trimmed.is_empty() {
+            let msg = "a person name cannot be empty".to_string();
+            if link_target.is_some() {
+                if let Some(picker) = self.diarization.link_picker.as_mut() {
+                    picker.error = Some(msg);
+                }
+            } else {
+                self.people_error = Some(msg);
+            }
+            return Vec::new();
+        }
+        self.people_error = None;
+        vec![Effect::CreatePerson {
+            display_name: trimmed,
+            note,
+            link_target,
+        }]
+    }
+
+    pub fn rename_person(&mut self, id: Uuid, display_name: String) -> Vec<Effect> {
+        let trimmed = display_name.trim().to_string();
+        if trimmed.is_empty() {
+            self.people_error = Some("a person name cannot be empty".to_string());
+            return Vec::new();
+        }
+        self.people_error = None;
+        self.people_rename = None;
+        vec![Effect::RenamePerson {
+            id,
+            display_name: trimmed,
+        }]
+    }
+
+    pub fn delete_person(&mut self, id: Uuid) -> Vec<Effect> {
+        self.people_error = None;
+        if self
+            .people_rename
+            .as_ref()
+            .is_some_and(|(rid, _)| *rid == id)
+        {
+            self.people_rename = None;
+        }
+        vec![Effect::DeletePerson { id }]
+    }
+
+    pub fn link_speaker_to_person(&mut self, speaker_id: u32, person_id: Uuid) -> Vec<Effect> {
+        let Some(editor) = &self.editor else {
+            return Vec::new();
+        };
+        self.diarization.link_picker = None;
+        self.diarization.rename = None;
+        vec![Effect::LinkSpeakerToPerson {
+            transcript_id: editor.transcript.id,
+            speaker_id,
+            person_id,
+        }]
+    }
+
+    pub fn unlink_speaker(&mut self, speaker_id: u32) -> Vec<Effect> {
+        let Some(editor) = &self.editor else {
+            return Vec::new();
+        };
+        self.diarization.link_picker = None;
+        self.diarization.rename = None;
+        vec![Effect::UnlinkSpeaker {
+            transcript_id: editor.transcript.id,
+            speaker_id,
+        }]
+    }
+
+    // ---- M18.2: quote card --------------------------------------------------
+
+    /// Selects `segment_idx` for a quote card and opens the export sheet.
+    pub fn open_quote_card(&mut self, segment_idx: u32) {
+        self.quote_card.segment_idx = Some(segment_idx);
+        self.quote_card.dark_theme = matches!(self.theme, AppTheme::Dark);
+        self.quote_card.status = None;
+        if let Some(editor) = &self.editor {
+            if self.quote_card.dest.as_os_str().is_empty() {
+                self.quote_card.dest = default_quote_card_dest(&editor.transcript.title);
+            }
+        }
+        if !self.export.open {
+            self.toggle_export();
+        }
+    }
+
+    pub fn on_quote_card_saved(&mut self, dest: &Path, result: Result<(), String>) {
+        self.quote_card.saving = false;
+        match result {
+            Ok(()) => {
+                let name = dest
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("quote.png");
+                self.quote_card.status = Some(format!("Saved {name}"));
+                self.set_status(format!("quote card saved to {}", dest.display()), false);
+            }
+            Err(err) => {
+                self.quote_card.status = Some(format!("Failed: {err}"));
+                self.set_status(format!("quote card failed: {err}"), true);
             }
         }
     }
@@ -2461,10 +2860,10 @@ impl AppState {
         }
     }
 
-    /// Resets the chord field to the shipped default (⌘⇧Space).
+    /// Resets the chord field to the shipped default for the current platform.
     pub fn reset_hud_chord(&mut self) -> Vec<Effect> {
         let mut next = self.hud_settings.clone();
-        next.chord = suramak_taps::hotkey::DEFAULT_HOTKEY.canonical();
+        next.chord = suramak_taps::hotkey::default_hotkey().canonical();
         self.hud_chord_error = None;
         self.save_hud_settings(next)
     }
@@ -2487,7 +2886,9 @@ impl AppState {
                     self.hud_status = Some((
                         format!(
                             "{} is registered — press it anywhere to dictate",
-                            self.hud_settings.chord().label()
+                            self.hud_settings
+                                .chord()
+                                .label_for(suramak_taps::hotkey::HotkeyPlatform::current())
                         ),
                         false,
                     ));
@@ -3809,6 +4210,12 @@ impl AppState {
         self.export.follows_default = true;
         self.export.result = None;
         self.export.open = false;
+        self.quote_card.segment_idx = None;
+        self.quote_card.dest = default_quote_card_dest(&transcript.title);
+        self.quote_card.status = None;
+        self.quote_card.saving = false;
+        self.waveform_zoom = (0.0, 1.0);
+        self.boundary_drag = None;
         self.library.selected = self.library.items.iter().position(|t| t.id == id);
         self.editor = Some(Editor::open(transcript));
         // A pending polish review (or one-step undo) belongs to the transcript
@@ -3836,6 +4243,7 @@ impl AppState {
         self.diarization.view = None;
         self.diarization.per_segment.clear();
         self.diarization.rename = None;
+        self.diarization.link_picker = None;
         self.diarization.note = None;
         self.diarization.confirm_delete = false;
         self.route = Route::Editor;
@@ -3907,6 +4315,26 @@ pub fn default_dest(title: &str, format: ExportFormat) -> String {
     dir.join(format!("{stem}.{}", format.extension()))
         .to_string_lossy()
         .into_owned()
+}
+
+/// Default PNG destination for a desktop quote card (`~/Pictures/Suramak/<stem>-quote.png`,
+/// falling back to `<data_dir>/quotes/<stem>-quote.png`, M18.2).
+pub fn default_quote_card_dest(title: &str) -> PathBuf {
+    let stem = Path::new(title)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(recording_file_stem)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "transcript".to_string());
+    let dir = home_dir()
+        .map(|home| home.join("Pictures").join("Suramak"))
+        .or_else(|| {
+            suramak_core::paths::data_dir()
+                .ok()
+                .map(|data| data.join("quotes"))
+        })
+        .unwrap_or_else(|| PathBuf::from("."));
+    dir.join(format!("{stem}-quote.png"))
 }
 
 /// The user's home directory without pulling in a new dependency.
@@ -4734,9 +5162,14 @@ mod tests {
             }),
             "BlackHole 2ch"
         );
+        let expected_system = if capture::app_audio_available() {
+            "System audio (all processes except Suramak)"
+        } else {
+            "System audio"
+        };
         assert_eq!(
             record_source_label(&RecordSource::SystemAudio),
-            "System audio (all processes except Suramak)"
+            expected_system
         );
         assert_eq!(
             record_source_label(&RecordSource::AppAudio {
@@ -5614,9 +6047,10 @@ mod tests {
         let peaks = Peaks::from_samples(&[0.5, -0.5, 0.25, -0.25], 2);
         state.on_peaks_loaded(
             state.editor.as_ref().unwrap().transcript.id,
-            Ok(peaks.clone()),
+            Ok(LoadedPeaks(PeakPyramid::from_single(peaks.clone()))),
         );
         assert_eq!(state.strip_peaks(), Some(&peaks));
+        assert!(state.strip_pyramid().is_some());
     }
 
     #[test]
@@ -5651,13 +6085,14 @@ mod tests {
         let second_id = state.editor.as_ref().unwrap().transcript.id;
         assert_ne!(first_id, second_id);
         let peaks = Peaks::from_samples(&[1.0], 1);
-        state.on_peaks_loaded(first_id, Ok(peaks.clone()));
+        let loaded = LoadedPeaks(PeakPyramid::from_single(peaks.clone()));
+        state.on_peaks_loaded(first_id, Ok(loaded.clone()));
         assert!(
             state.strip_peaks().is_none(),
             "the stale envelope never lands"
         );
         assert!(state.peaks.peaks.is_none());
-        state.on_peaks_loaded(second_id, Ok(peaks.clone()));
+        state.on_peaks_loaded(second_id, Ok(loaded));
         assert_eq!(state.strip_peaks(), Some(&peaks));
     }
 
@@ -6797,13 +7232,14 @@ mod tests {
 
     #[test]
     fn hud_settings_default_to_off_and_idle() {
+        let expected = suramak_taps::hotkey::default_hotkey().canonical();
         let state = AppState::new();
         assert_eq!(state.hud, crate::hud::HudState::Idle);
         assert!(!state.hud_settings.enabled);
-        assert_eq!(state.hud_settings.chord, "cmd+shift+space");
+        assert_eq!(state.hud_settings.chord, expected);
         assert!(!state.hud_accessibility);
         assert!(state.hud_hotkey_error.is_none());
-        assert_eq!(state.hud_chord_input, "cmd+shift+space");
+        assert_eq!(state.hud_chord_input, expected);
     }
 
     #[test]
@@ -6830,16 +7266,17 @@ mod tests {
 
     #[test]
     fn the_hud_chord_field_refuses_reserved_chords_without_persisting() {
+        let expected = suramak_taps::hotkey::default_hotkey().canonical();
         let mut state = AppState::new();
         state.hud_chord_input = "cmd+space".to_string();
         let effects = state.apply_hud_chord_input();
         assert!(effects.is_empty(), "nothing is saved for a refused chord");
-        assert_eq!(state.hud_settings.chord, "cmd+shift+space");
+        assert_eq!(state.hud_settings.chord, expected);
         assert!(state
             .hud_chord_error
             .as_deref()
             .unwrap_or_default()
-            .contains("Spotlight"));
+            .contains("reserved by the system"));
     }
 
     #[test]
@@ -6858,15 +7295,16 @@ mod tests {
 
     #[test]
     fn resetting_the_hud_chord_restores_the_shipped_default() {
+        let expected = suramak_taps::hotkey::default_hotkey().canonical();
         let mut state = AppState::new();
         state.hud_settings.chord = "cmd+shift+r".to_string();
         state.hud_chord_input = "cmd+shift+r".to_string();
         let effects = state.reset_hud_chord();
-        assert_eq!(state.hud_settings.chord, "cmd+shift+space");
+        assert_eq!(state.hud_settings.chord, expected);
         assert!(matches!(
             effects.as_slice(),
             [Effect::Hud(crate::hud::HudEffect::Save(settings))]
-                if settings.chord == "cmd+shift+space"
+                if settings.chord == expected
         ));
     }
 
@@ -7025,5 +7463,84 @@ mod tests {
             &transcript_with_audio("Notes.wav", &PathBuf::from("/tmp/Notes.wav")),
         );
         assert!(plain.part.is_none());
+    }
+
+    #[test]
+    fn boundary_drag_clamps_to_neighbors_min_duration_and_emits_effect() {
+        let mut state = AppState::new();
+        let t = transcript("clip.wav");
+        let id = t.id;
+        state.on_transcript_loaded(t);
+
+        let segments = &state.editor.as_ref().unwrap().transcript.segments;
+        // Segment 0 is 0..1000, segment 1 is 1000..2000 (from helper).
+        let (s, e) =
+            AppState::clamp_boundary_drag(segments, 0, BoundarySide::End, 5_000, Some(2_000))
+                .expect("clamped");
+        assert_eq!(s, segments[0].start_ms);
+        assert_eq!(e, segments[1].start_ms);
+
+        let (s, e) = AppState::clamp_boundary_drag(segments, 0, BoundarySide::End, 0, Some(2_000))
+            .expect("clamped to min duration");
+        assert_eq!(e - s, MIN_SEGMENT_DURATION_MS);
+
+        let effects = state.adjust_segment_boundary(0, 100, 800);
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::AdjustSegmentBoundary {
+                transcript_id,
+                idx: 0,
+                start_ms: 100,
+                end_ms: 800,
+                ..
+            }] if *transcript_id == id
+        ));
+    }
+
+    #[test]
+    fn quote_card_and_people_directory_effects_wire_cleanly() {
+        let mut state = AppState::new();
+        let t = transcript("interview.wav");
+        let tid = t.id;
+        state.on_transcript_loaded(t);
+
+        state.open_quote_card(1);
+        assert_eq!(state.quote_card.segment_idx, Some(1));
+        assert!(state.export.open);
+        assert!(state
+            .quote_card
+            .dest
+            .to_string_lossy()
+            .ends_with("interview-quote.png"));
+
+        let effects = state.create_person("  Sari ".to_string(), None, Some((tid, 0)));
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::CreatePerson {
+                display_name,
+                link_target: Some((t_id, 0)),
+                ..
+            }] if display_name == "Sari" && *t_id == tid
+        ));
+
+        let pid = Uuid::new_v4();
+        let link = state.link_speaker_to_person(0, pid);
+        assert!(matches!(
+            link.as_slice(),
+            [Effect::LinkSpeakerToPerson {
+                transcript_id,
+                speaker_id: 0,
+                person_id,
+            }] if *transcript_id == tid && *person_id == pid
+        ));
+
+        let unlink = state.unlink_speaker(0);
+        assert!(matches!(
+            unlink.as_slice(),
+            [Effect::UnlinkSpeaker {
+                transcript_id,
+                speaker_id: 0,
+            }] if *transcript_id == tid
+        ));
     }
 }

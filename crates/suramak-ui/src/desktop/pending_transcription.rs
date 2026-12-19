@@ -96,9 +96,14 @@ pub fn write(entry: &PendingTranscription) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|err| err.to_string())?;
     }
-    let tmp = path.with_extension("tmp");
+    let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
+    tmp_name.push(format!(".{}.tmp", std::process::id()));
+    let tmp = path.with_file_name(tmp_name);
     std::fs::write(&tmp, encode(entry)).map_err(|err| err.to_string())?;
-    std::fs::rename(&tmp, &path).map_err(|err| err.to_string())
+    suramak_core::fs_util::rename_with_retry(&tmp, &path).map_err(|err| {
+        let _ = std::fs::remove_file(&tmp);
+        err.to_string()
+    })
 }
 
 /// Reads the stored entry; `None` when there is none (or it is unreadable —

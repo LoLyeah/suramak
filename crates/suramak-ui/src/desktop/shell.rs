@@ -85,10 +85,13 @@ pub struct Shell {
     pub config: wgpu::SurfaceConfiguration,
     /// App state (routes, job, editor, library) drawn every frame.
     pub app: AppState,
-    /// The window-material handle (M8.5): drives the floating record control's
-    /// glass. `None` on platforms without the macOS material (see
-    /// [`apply_glass`]) — the UI then paints its fallback pill.
+    /// The window-material handle (M8.5 / M14c): drives the floating record
+    /// control's glass on macOS and the Win32 frame dark-mode attribute on
+    /// Windows. `None` on Linux — the UI paints its fallback pill.
     glass: Option<suramak_glass::GlassHandle>,
+    /// Tracks whether the native glass/chrome appearance has been synced at
+    /// least once for the current effective theme.
+    glass_theme: Option<AppTheme>,
     /// M9e (P1-1): the quit-veto bridge (see [`QuitVeto`]). Installed into the
     /// AppKit delegate on macOS; on other platforms it exists but nothing ever
     /// sets `pending` (there is no menu Quit) — the window-close path handles
@@ -148,7 +151,7 @@ impl Shell {
             .with_title(WINDOW_TITLE)
             .with_inner_size(INITIAL_SIZE)
             .with_min_inner_size(MIN_SIZE)
-            .with_transparent(true)
+            .with_transparent(cfg!(target_os = "macos"))
             .with_visible(false);
         let window = Arc::new(
             event_loop
@@ -282,6 +285,7 @@ impl Shell {
             config,
             app: AppState::new(),
             glass,
+            glass_theme: None,
             quit_veto,
             float_applied: None,
             egui_ctx: egui_ctx.clone(),
@@ -365,20 +369,30 @@ impl Shell {
         // Read on the main thread; the settings screen's open/apply moments are
         // exactly when this runs (startup, settings save, system theme change).
         let reduce = suramak_glass::reduce_motion();
+        let theme_changed = effective != self.app.theme;
+        let glass_needs_sync = self.glass_theme != Some(effective);
         self.app.appearance = setting;
-        if effective == self.app.theme && reduce == self.app.reduce_motion {
+        if !theme_changed && reduce == self.app.reduce_motion && !glass_needs_sync {
             return;
         }
         self.app.theme = effective;
         self.app.reduce_motion = reduce;
         theme::install(&self.egui_ctx, effective, reduce);
         if let Some(glass) = self.glass.as_mut() {
-            glass.set_appearance(match setting {
+            #[cfg(target_os = "windows")]
+            let mode = match effective {
+                AppTheme::Light => suramak_glass::ThemeMode::Light,
+                AppTheme::Dark => suramak_glass::ThemeMode::Dark,
+            };
+            #[cfg(not(target_os = "windows"))]
+            let mode = match setting {
                 Appearance::System => suramak_glass::ThemeMode::System,
                 Appearance::Light => suramak_glass::ThemeMode::Light,
                 Appearance::Dark => suramak_glass::ThemeMode::Dark,
-            });
+            };
+            glass.set_appearance(mode);
         }
+        self.glass_theme = Some(effective);
         tracing::info!(
             setting = ?setting,
             effective = ?effective,
@@ -532,6 +546,17 @@ impl Shell {
         let view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
+        let clear_color = if cfg!(target_os = "macos") {
+            wgpu::Color::TRANSPARENT
+        } else {
+            let base = theme::tokens(self.app.theme).window;
+            wgpu::Color {
+                r: f64::from(base.r()) / 255.0,
+                g: f64::from(base.g()) / 255.0,
+                b: f64::from(base.b()) / 255.0,
+                a: 1.0,
+            }
+        };
         {
             let mut pass = encoder
                 .begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -541,10 +566,9 @@ impl Shell {
                         depth_slice: None,
                         resolve_target: None,
                         ops: wgpu::Operations {
-                            // Transparent clear every frame — never an opaque root.
-                            // On macOS the AppKit material behind the surface shows
-                            // through; on Linux the shell paints its own dark base.
-                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            // Transparent clear on macOS so AppKit material shows
+                            // through; opaque Deck window base on Windows/Linux.
+                            load: wgpu::LoadOp::Clear(clear_color),
                             store: wgpu::StoreOp::Store,
                         },
                     })],
@@ -709,10 +733,25 @@ fn apply_glass(window: &Window) -> Option<suramak_glass::GlassHandle> {
     }
 }
 
-/// Non-macOS: no window material, so no float-glass handle — the UI paints its
-/// fallback pill. (Linux is a deliberate no-op per PLAN §1; the Windows DWM
-/// path stays compile-checked-only per M4, so `apply` is not called there.)
-#[cfg(not(target_os = "macos"))]
+/// Windows: applies native Win32 frame chrome (rounded corners on Win11 +
+/// live Light/Dark titlebar via `DWMWA_USE_IMMERSIVE_DARK_MODE`) without
+/// enabling a transparent backdrop on an opaque DX12/Vulkan swapchain.
+#[cfg(target_os = "windows")]
+fn apply_glass(window: &Window) -> Option<suramak_glass::GlassHandle> {
+    match suramak_glass::apply_chrome(window) {
+        Ok(handle) => {
+            tracing::info!("Windows DWM frame chrome applied");
+            Some(handle)
+        }
+        Err(err) => {
+            tracing::warn!("Windows DWM frame chrome not applied: {err}");
+            None
+        }
+    }
+}
+
+/// Linux: no window material, so no handle — the UI paints its fallback pill.
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn apply_glass(_window: &Window) -> Option<suramak_glass::GlassHandle> {
     None
 }

@@ -123,6 +123,82 @@ pub struct NoteLine {
     pub level: u8,
 }
 
+/// One span inside a rendered note line: plain text or a clickable
+/// `[mm:ss]` / `[hh:mm:ss]` transcript timestamp citation (M17.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NoteSpan {
+    Text(String),
+    Citation { label: String, ms: u32 },
+}
+
+/// Parses a bare `mm:ss` or `hh:mm:ss` timestamp token (without brackets) into
+/// milliseconds, returning `None` for non-time or malformed tokens.
+pub fn parse_citation_ms(token: &str) -> Option<u32> {
+    let trimmed = token.trim();
+    if !trimmed.contains(':') || !trimmed.chars().all(|c| c.is_ascii_digit() || c == ':') {
+        return None;
+    }
+    let parts: Vec<&str> = trimmed.split(':').collect();
+    if (parts.len() != 2 && parts.len() != 3)
+        || parts.iter().any(|part| part.is_empty() || part.len() > 3)
+    {
+        return None;
+    }
+    let values: Vec<u32> = parts
+        .iter()
+        .map(|part| part.parse::<u32>().ok())
+        .collect::<Option<Vec<_>>>()?;
+    let (hours, minutes, seconds) = match values.as_slice() {
+        [minutes, seconds] => (0, *minutes, *seconds),
+        [hours, minutes, seconds] => (*hours, *minutes, *seconds),
+        _ => return None,
+    };
+    if minutes >= 60 || seconds >= 60 {
+        return None;
+    }
+    let total_secs = u64::from(hours) * 3600 + u64::from(minutes) * 60 + u64::from(seconds);
+    u32::try_from(total_secs.saturating_mul(1000)).ok()
+}
+
+/// Splits a rendered note line into plain text and clickable `[mm:ss]` /
+/// `[hh:mm:ss]` citation spans (M17.4). Non-time brackets such as `[note]` stay
+/// in plain text.
+pub fn note_line_spans(line: &str) -> Vec<NoteSpan> {
+    let mut spans = Vec::new();
+    let mut plain = String::new();
+    let mut rest = line;
+
+    while let Some(open) = rest.find('[') {
+        plain.push_str(&rest[..open]);
+        let after_open = &rest[open + 1..];
+        let Some(close) = after_open.find(']') else {
+            plain.push_str(&rest[open..]);
+            rest = "";
+            break;
+        };
+        let token = &after_open[..close];
+        if let Some(ms) = parse_citation_ms(token) {
+            if !plain.is_empty() {
+                spans.push(NoteSpan::Text(std::mem::take(&mut plain)));
+            }
+            spans.push(NoteSpan::Citation {
+                label: format!("[{}]", token.trim()),
+                ms,
+            });
+        } else {
+            plain.push('[');
+            plain.push_str(token);
+            plain.push(']');
+        }
+        rest = &after_open[close + 1..];
+    }
+    plain.push_str(rest);
+    if !plain.is_empty() {
+        spans.push(NoteSpan::Text(plain));
+    }
+    spans
+}
+
 /// Splits a stored note into paintable lines. Blank lines are dropped.
 pub fn note_lines(body: &str) -> Vec<NoteLine> {
     let mut lines = Vec::new();
@@ -436,7 +512,12 @@ mod tests {
     fn the_sheet_lists_the_three_presets_in_product_order() {
         assert_eq!(
             NotePreset::ALL.map(NotePreset::label),
-            ["Minutes", "Action items", "Bilingual brief (EN↔ID)"]
+            [
+                "Minutes",
+                "Action items",
+                "Bilingual brief (EN↔ID)",
+                "Structured notes",
+            ]
         );
         let mut sheet = NotesSheet::new();
         sheet.open(true, Vec::new(), &transcript(60));
@@ -638,6 +719,7 @@ mod tests {
         sheet.open(
             true,
             vec![
+                stored(NotePreset::Structured, 4, 0),
                 stored(NotePreset::BilingualBrief, 1, 0),
                 stored(NotePreset::Minutes, 2, 0),
                 stored(NotePreset::ActionItems, 3, 0),
@@ -703,5 +785,37 @@ mod tests {
         plain.open(true, Vec::new(), &part);
         assert_eq!(plain.scope, NoteScope::ThisPart);
         assert!(plain.scope_note().is_none());
+    }
+
+    #[test]
+    fn citation_spans_parse_mm_ss_and_hh_mm_ss_and_leave_plain_brackets_untouched() {
+        assert_eq!(parse_citation_ms("00:12"), Some(12_000));
+        assert_eq!(parse_citation_ms("01:05"), Some(65_000));
+        assert_eq!(parse_citation_ms("01:02:03"), Some(3_723_000));
+        assert_eq!(parse_citation_ms("12:60"), None);
+        assert_eq!(parse_citation_ms("note"), None);
+        assert_eq!(parse_citation_ms("12"), None);
+
+        let spans = note_line_spans(
+            "Own migration (owner: unspecified, deadline: unspecified) [01:05] and [note] [01:00:00].",
+        );
+        assert_eq!(
+            spans,
+            vec![
+                NoteSpan::Text(
+                    "Own migration (owner: unspecified, deadline: unspecified) ".to_string()
+                ),
+                NoteSpan::Citation {
+                    label: "[01:05]".to_string(),
+                    ms: 65_000,
+                },
+                NoteSpan::Text(" and [note] ".to_string()),
+                NoteSpan::Citation {
+                    label: "[01:00:00]".to_string(),
+                    ms: 3_600_000,
+                },
+                NoteSpan::Text(".".to_string()),
+            ]
+        );
     }
 }

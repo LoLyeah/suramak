@@ -116,4 +116,11 @@
     <string name="mic_recovered_notification_empty">%1$s ended abruptly before any audio was saved.</string>
     <string name="mic_quit_title">Quit Suramak?</string>
     <string name="mic_quit_body">Any recording is stopped, saved and queued for transcription first.</string>
+
+    <!-- M18.4: Quick Settings tile. -->
+    <string name="tile_record_label">Record</string>
+    <string name="tile_record_subtitle_idle">Tap to record</string>
+    <string name="tile_record_subtitle_active">Recording · tap to stop</string>
+    <string name="tile_record_subtitle_permission">Tap to allow mic</string>
+    <string name="tile_record_subtitle_unlock">Unlock to record</string>
 </resources>

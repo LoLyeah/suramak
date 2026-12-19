@@ -84,22 +84,31 @@ const KEEP_HISTORY_BYTES: u64 = 48 * 1024;
 /// stack-related fault cannot afford.
 const SIGNAL_SNAPSHOT_CAP: usize = 16 * 1024;
 /// The snapshot line that opens the file and identifies what wrote it.
+#[cfg(unix)]
 const SIGNAL_HEADER: &[u8] = b"=== Suramak spike NATIVE SIGNAL ===\n";
 /// Signals the handler covers. The field's failure class is
 /// `SIGSEGV`/`SIGABRT`; `SIGBUS` is the third native-kill shape ARM produces
 /// (misaligned/absent device memory). `SIGILL`/`SIGFPE` are left to the
 /// tombstone on purpose — see `docs/reports/M13b6-spike-v2.4.md` §9.
+#[cfg(unix)]
 const SIGABRT: i32 = 6;
+#[cfg(unix)]
 const SIGBUS: i32 = 7;
+#[cfg(unix)]
 const SIGSEGV: i32 = 11;
 /// `signal(2)`'s "restore the default action" value.
+#[cfg(unix)]
 const SIG_DFL: usize = 0;
 /// `open(2)` flags, from the Linux generic `fcntl.h` (same values on Android
 /// and on the host this is tested on). `O_CLOEXEC` keeps the fd out of any
 /// child; `O_APPEND` is used for the history file only.
+#[cfg(unix)]
 const O_WRONLY: i32 = 1;
+#[cfg(unix)]
 const O_CREAT: i32 = 0o100;
+#[cfg(unix)]
 const O_TRUNC: i32 = 0o1000;
+#[cfg(unix)]
 const O_APPEND: i32 = 0o2000;
 
 /// What the app was doing when a native signal arrives.
@@ -384,6 +393,7 @@ pub fn files_dir() -> Option<&'static Path> {
 /// adding `libc` as a dependency (the workorder forbids new ones). All of them
 /// are exported by bionic on every Android version this spike supports and by the
 /// host libc the subprocess test runs against, and none of them allocates.
+#[cfg(unix)]
 mod sys {
     use core::ffi::{c_char, c_int, c_long, c_void};
 
@@ -483,10 +493,13 @@ static SIGNAL_SNAPSHOT: SignalSnapshot = SignalSnapshot {
 static PHASE: AtomicU8 = AtomicU8::new(Phase::Boot as u8);
 /// `spike-last-crash.txt`, NUL-terminated, resolved once at install time: the
 /// handler may not build a `Path`.
+#[cfg(unix)]
 static SIGNAL_LAST_PATH: OnceLock<Vec<u8>> = OnceLock::new();
 /// `spike-crash-log.txt`, same shape, appended so consecutive native kills all
 /// survive instead of overwriting each other.
+#[cfg(unix)]
 static SIGNAL_LOG_PATH: OnceLock<Vec<u8>> = OnceLock::new();
+#[cfg(unix)]
 static SIGNAL_HANDLERS: AtomicBool = AtomicBool::new(false);
 
 /// What the app is doing right now, as the signal dump will report it.
@@ -547,6 +560,7 @@ fn render_signal_snapshot(diag: &Diag) -> String {
 
 /// The per-signal line that closes the dump. Pre-formatted so the handler does
 /// no formatting at all.
+#[cfg(unix)]
 fn signal_line(sig: i32) -> &'static [u8] {
     match sig {
         SIGSEGV => {
@@ -569,6 +583,7 @@ fn signal_line(sig: i32) -> &'static [u8] {
 /// formatting, no logging — `open`/`write`/`fsync`/`close` on static bytes,
 /// then the default action restored and the signal re-raised so Android's
 /// tombstone still records the fault at the real address.
+#[cfg(unix)]
 extern "C" fn on_fatal_signal(sig: i32) {
     let len = SIGNAL_SNAPSHOT.len.load(Ordering::Acquire);
     let bytes = SIGNAL_SNAPSHOT.bytes.get().cast::<u8>();
@@ -619,6 +634,7 @@ extern "C" fn on_fatal_signal(sig: i32) {
 ///
 /// Requires [`set_files_dir`] to have run, otherwise there is nowhere to write
 /// and the handler is installed anyway (it simply finds no path and re-raises).
+#[cfg(unix)]
 pub fn init_signal_handlers() {
     if SIGNAL_HANDLERS.swap(true, Ordering::SeqCst) {
         return;
@@ -652,6 +668,10 @@ pub fn init_signal_handlers() {
     }
     info("native signal handler installed (SIGSEGV/SIGABRT/SIGBUS -> spike-last-crash.txt)");
 }
+
+/// Non-Unix no-op stub: POSIX fatal-signal handlers do not exist on Windows.
+#[cfg(not(unix))]
+pub fn init_signal_handlers() {}
 
 /// Delete the crash record (both files) and forget it in memory. Only the
 /// on-screen **Clear crash** button calls this.
@@ -1183,6 +1203,7 @@ mod tests {
     /// Without the environment variable it returns immediately, so a normal
     /// `cargo test` run counts it as a pass and nothing is raised.
     #[test]
+    #[cfg(target_family = "unix")]
     fn signal_child_raises_sigsegv() {
         let Ok(dir) = std::env::var("SURAMAK_SIGNAL_CHILD_DIR") else {
             return;

@@ -200,10 +200,39 @@ impl AppState {
         }
     }
 
-    /// The gate's hint for the sheet (the same sentence the Polish action
-    /// shows when nothing is configured).
-    pub fn notes_gate_note(&self) -> Option<&'static str> {
-        (!self.polish_configured).then_some(crate::notes_sheet::NOTES_SETUP_NOTE)
+    /// The gate's hint for the sheet: names the active backend's specific
+    /// refusal reason (local SLM missing/RAM/runtime, or remote endpoint setup).
+    pub fn notes_gate_note(&self) -> Option<&str> {
+        if self.polish_configured {
+            return None;
+        }
+        match self.polish_gate_reason.as_deref() {
+            Some(reason) if reason != super::polish::POLISH_SETUP_NOTE => Some(reason),
+            _ => Some(crate::notes_sheet::NOTES_SETUP_NOTE),
+        }
+    }
+
+    /// M17.4: seeks playback and focuses the nearest transcript segment when a
+    /// clickable `[mm:ss]` / `[hh:mm:ss]` note citation is clicked.
+    pub fn seek_to_citation(&mut self, ms: u32) -> Vec<Effect> {
+        if let Some(editor) = self.editor.as_mut() {
+            if let Some(seg) = editor
+                .transcript
+                .segments
+                .iter()
+                .min_by_key(|s| (s.start_ms - i64::from(ms)).abs())
+            {
+                editor.caret = Some((seg.idx, 0));
+            }
+        }
+        let effects = self.seek_playback(ms);
+        if !effects.is_empty() {
+            return effects;
+        }
+        vec![Effect::Playback {
+            source: None,
+            command: suramak_playback::Command::Seek { ms },
+        }]
     }
 
     /// Whether the selected preset has a result (`Export`/`Copy` enabled).
@@ -387,6 +416,18 @@ fn contents(
             effects.extend(state.start_notes());
         }
         if state.notes.phase.is_running() {
+            let cancel = controls::button(
+                ui,
+                tokens,
+                motion,
+                "notes-cancel",
+                "Cancel",
+                Tier::Tertiary,
+                true,
+            );
+            if cancel.clicked() {
+                effects.push(Effect::CancelNotes);
+            }
             ui.label(
                 egui::RichText::new("Writing notes…")
                     .size(12.0)
@@ -434,15 +475,53 @@ fn contents(
         .id_salt("notes-body")
         .max_height(190.0)
         .show(ui, |ui| {
+            let mut clicked_ms: Option<u32> = None;
             for line in crate::notes_sheet::note_lines(&note.body_md) {
-                let mut text = egui::RichText::new(line.text).color(tokens.ink);
-                text = match line.level {
-                    3 => text.size(14.5).strong(),
-                    2 => text.size(14.5).strong(),
-                    1 => text.size(16.0).strong(),
-                    _ => text.size(12.5),
-                };
-                ui.label(text);
+                if line.level > 0 {
+                    let mut text = egui::RichText::new(line.text).color(tokens.ink);
+                    text = match line.level {
+                        1 => text.size(16.0).strong(),
+                        _ => text.size(14.5).strong(),
+                    };
+                    ui.label(text);
+                    continue;
+                }
+                let spans = crate::notes_sheet::note_line_spans(&line.text);
+                let has_citation = spans
+                    .iter()
+                    .any(|span| matches!(span, crate::notes_sheet::NoteSpan::Citation { .. }));
+                if !has_citation {
+                    ui.label(egui::RichText::new(line.text).size(12.5).color(tokens.ink));
+                    continue;
+                }
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    for span in spans {
+                        match span {
+                            crate::notes_sheet::NoteSpan::Text(chunk) => {
+                                ui.label(egui::RichText::new(chunk).size(12.5).color(tokens.ink));
+                            }
+                            crate::notes_sheet::NoteSpan::Citation { label, ms } => {
+                                let chip = egui::Button::new(
+                                    egui::RichText::new(&label).size(11.5).color(tokens.accent),
+                                )
+                                .fill(tokens.accent_tint)
+                                .stroke(egui::Stroke::new(tokens.stroke.hairline, tokens.hairline))
+                                .corner_radius(egui::CornerRadius::same(4));
+                                if ui
+                                    .add(chip)
+                                    .on_hover_text(format!("Seek transcript to {label}"))
+                                    .clicked()
+                                {
+                                    clicked_ms = Some(ms);
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+            if let Some(ms) = clicked_ms {
+                effects.extend(state.seek_to_citation(ms));
             }
         });
     ui.add_space(tokens.space.s);
@@ -735,11 +814,17 @@ mod tests {
         let root =
             std::env::temp_dir().join(format!("suramak-ui-notes-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&root).expect("temp root");
+        let previous_data = std::env::var_os("SURAMAK_DATA_DIR");
         let previous_xdg = std::env::var_os("XDG_DATA_HOME");
         let previous_key = std::env::var_os("SURAMAK_OPENAI_API_KEY");
+        std::env::set_var("SURAMAK_DATA_DIR", &root);
         std::env::set_var("XDG_DATA_HOME", &root);
         std::env::set_var("SURAMAK_OPENAI_API_KEY", "test-key");
         let out = f();
+        match previous_data {
+            Some(value) => std::env::set_var("SURAMAK_DATA_DIR", value),
+            None => std::env::remove_var("SURAMAK_DATA_DIR"),
+        }
         match previous_xdg {
             Some(value) => std::env::set_var("XDG_DATA_HOME", value),
             None => std::env::remove_var("XDG_DATA_HOME"),
@@ -760,6 +845,7 @@ mod tests {
                 base_url: base_url.to_string(),
                 model: "mock-model".to_string(),
                 send_audio: false,
+                ..PolishSettings::default()
             }),
             ..Settings::default()
         }
@@ -840,6 +926,32 @@ mod tests {
         run_one_preset(
             NotePreset::BilingualBrief,
             "## Ringkasan\n\n- Kirim Jumat [00:12]\n- Anggaran [13:00]\n",
+        );
+    }
+
+    #[test]
+    fn a_structured_notes_run_round_trips_with_unspecified_defaults_and_citation_seek() {
+        run_one_preset(
+            NotePreset::Structured,
+            r#"{"summary":["Discussed shipping Friday [00:12]"],"decisions":["Ship Friday [00:12]"],"action_items":[{"task":"Own migration","owner":"Budi","deadline":"","citation":"[01:05]"},{"task":"Book room","owner":"Unassigned","deadline":"N/A","citation":"[13:00]"}]}"#,
+        );
+
+        let mut state = state_with_editor(true);
+        let effects = state.seek_to_citation(65_000);
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                Effect::Playback {
+                    command: suramak_playback::Command::Seek { ms: 65_000 },
+                    ..
+                }
+            )),
+            "clicking a citation must emit a playback seek: {effects:?}"
+        );
+        assert_eq!(
+            state.editor.as_ref().and_then(|e| e.caret),
+            Some((2, 0)),
+            "citation seek focuses nearest segment"
         );
     }
 

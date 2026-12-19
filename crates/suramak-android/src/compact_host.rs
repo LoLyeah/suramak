@@ -1147,6 +1147,7 @@ impl Inner {
             base_url: polish.base_url,
             model: polish.model,
             send_audio: false,
+            ..PolishSettings::default()
         };
         let store = match Store::open(&self.dirs.db_path) {
             Ok(store) => store,

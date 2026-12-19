@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
-use crate::settings::PolishSettings;
+use crate::settings::{PolishBackendKind, PolishSettings};
 use crate::transcript::Segment;
 use crate::SuramakError;
 
@@ -255,6 +255,89 @@ pub fn chunk_wav(wav: &Pcm16Wav, segments: &[Segment], cap: usize) -> Vec<AudioC
     chunks
 }
 
+/// Unified text-completion backend shared by polish, translation, and notes
+/// (M17.2–M17.4). Implemented by both [`RemoteCompletionBackend`] (OpenAI-compatible
+/// HTTP) and [`crate::local_slm::LocalSlmRuntime`] (isolated local subprocess).
+pub trait TextCompletionBackend: Send + Sync {
+    /// Model identifier recorded in provenance (`notes.model`, `translations.model`).
+    fn model_id(&self) -> &str;
+
+    /// Nominal context window in tokens (used to tune chunking budgets).
+    fn context_tokens(&self) -> u32;
+
+    /// Runs one deterministic (`temperature = 0`) text completion with cooperative
+    /// cancellation.
+    fn complete(
+        &self,
+        system: &str,
+        user: &str,
+        max_tokens: u32,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<String, SuramakError>;
+}
+
+/// Default context window assumed for remote OpenAI-compatible endpoints when
+/// computing notes chunk budgets.
+pub const REMOTE_DEFAULT_CONTEXT_TOKENS: u32 = 32_768;
+
+/// Thin [`TextCompletionBackend`] adapter around [`OpenAiCompat`] + [`PolishSettings`].
+///
+/// Refuses construction if `cfg.backend == PolishBackendKind::LocalSlm` (zero
+/// automatic fallback between local and remote backends).
+pub struct RemoteCompletionBackend {
+    client: OpenAiCompat,
+    cfg: PolishSettings,
+    context_tokens: u32,
+}
+
+impl RemoteCompletionBackend {
+    pub fn new(cfg: PolishSettings) -> Result<Self, SuramakError> {
+        let client = OpenAiCompat::new()?;
+        Self::with_client(client, cfg)
+    }
+
+    pub fn with_client(client: OpenAiCompat, cfg: PolishSettings) -> Result<Self, SuramakError> {
+        if cfg.backend == PolishBackendKind::LocalSlm {
+            return Err(SuramakError::Polish(
+                "local SLM backend is selected; refusing to fall back to remote endpoint"
+                    .to_string(),
+            ));
+        }
+        Ok(Self {
+            client,
+            cfg,
+            context_tokens: REMOTE_DEFAULT_CONTEXT_TOKENS,
+        })
+    }
+}
+
+impl TextCompletionBackend for RemoteCompletionBackend {
+    fn model_id(&self) -> &str {
+        &self.cfg.model
+    }
+
+    fn context_tokens(&self) -> u32 {
+        self.context_tokens
+    }
+
+    fn complete(
+        &self,
+        system: &str,
+        user: &str,
+        _max_tokens: u32,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<String, SuramakError> {
+        if cancel() {
+            return Err(SuramakError::Cancelled);
+        }
+        let reply = self.client.complete_markdown(system, user, &self.cfg)?;
+        if cancel() {
+            return Err(SuramakError::Cancelled);
+        }
+        Ok(reply)
+    }
+}
+
 /// Trait for polish backends.
 pub trait PolishBackend {
     fn polish(
@@ -381,6 +464,12 @@ impl OpenAiCompat {
         user: &str,
         cfg: &PolishSettings,
     ) -> Result<String, SuramakError> {
+        if cfg.backend == PolishBackendKind::LocalSlm {
+            return Err(SuramakError::Polish(
+                "local SLM backend is selected; refusing to fall back to remote endpoint"
+                    .to_string(),
+            ));
+        }
         let api_key = crate::keychain::get_api_key()?;
         let url = Self::completions_url(cfg);
         let body = serde_json::json!({
@@ -521,6 +610,12 @@ impl PolishBackend for OpenAiCompat {
         segments: &[Segment],
         cfg: &PolishSettings,
     ) -> Result<Vec<Segment>, SuramakError> {
+        if cfg.backend == PolishBackendKind::LocalSlm {
+            return Err(SuramakError::Polish(
+                "local SLM backend is selected; refusing to fall back to remote endpoint"
+                    .to_string(),
+            ));
+        }
         let api_key = crate::keychain::get_api_key()?;
         let url = Self::completions_url(cfg);
         self.text_only(&url, &api_key, segments, cfg)
@@ -532,6 +627,12 @@ impl PolishBackend for OpenAiCompat {
         cfg: &PolishSettings,
         audio: AudioRequest,
     ) -> Result<PolishOutcome, SuramakError> {
+        if cfg.backend == PolishBackendKind::LocalSlm {
+            return Err(SuramakError::Polish(
+                "local SLM backend is selected; refusing to fall back to remote endpoint"
+                    .to_string(),
+            ));
+        }
         let api_key = crate::keychain::get_api_key()?;
         let url = Self::completions_url(cfg);
         match audio {
@@ -566,6 +667,21 @@ fn prepare_recording(path: &Path) -> Result<Pcm16Wav, String> {
     Ok(Pcm16Wav::from_f32_16k_mono(&samples))
 }
 
+/// Serializes `segments` into the exact JSON user payload expected by
+/// [`SYSTEM_PROMPT`] and [`parse_and_validate`].
+pub fn build_segments_payload(segments: &[Segment]) -> Result<String, SuramakError> {
+    let payload = PolishPayload {
+        segments: segments
+            .iter()
+            .map(|s| PolishSegment {
+                id: s.idx,
+                text: s.text.clone(),
+            })
+            .collect(),
+    };
+    Ok(serde_json::to_string(&payload)?)
+}
+
 /// The exact JSON body of one polish request (M11: `audio` adds the recording
 /// as an OpenAI-compatible `input_audio` content part — base64 WAV, format
 /// `"wav"`).
@@ -577,16 +693,7 @@ pub fn build_body(
     cfg: &PolishSettings,
     audio: Option<&AudioChunk>,
 ) -> Result<serde_json::Value, SuramakError> {
-    let payload = PolishPayload {
-        segments: segments
-            .iter()
-            .map(|s| PolishSegment {
-                id: s.idx,
-                text: s.text.clone(),
-            })
-            .collect(),
-    };
-    let user_content = serde_json::to_string(&payload)?;
+    let user_content = build_segments_payload(segments)?;
 
     let messages = match audio {
         None => serde_json::json!([

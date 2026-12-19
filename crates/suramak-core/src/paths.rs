@@ -9,15 +9,37 @@ fn project_dirs() -> Result<ProjectDirs, SuramakError> {
 
 /// Returns the application data directory (platform-specific).
 ///
-/// On Android the directory is supplied by the shell (the `crate::android`
-/// seam); `directories::ProjectDirs` has no Android backend, so without the
-/// seam this would always fail there.
+/// If `SURAMAK_DATA_DIR` is set and non-empty, it takes precedence on every
+/// platform (allowing hermetic tests and portable installs without touching
+/// `%LOCALAPPDATA%\Suramak`).
+///
+/// On Android, if `SURAMAK_DATA_DIR` is unset, the directory is supplied by
+/// the shell (the `crate::android` seam); `directories::ProjectDirs` has no
+/// Android backend, so without the seam this would always fail there.
 pub fn data_dir() -> Result<PathBuf, SuramakError> {
+    if let Some(dir) = env_dir_override(std::env::var_os("SURAMAK_DATA_DIR").as_deref()) {
+        return Ok(dir);
+    }
     #[cfg(target_os = "android")]
     if let Some(dir) = crate::android::data_dir_override() {
         return Ok(dir);
     }
     platform_data_dir()
+}
+
+fn env_dir_override(value: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    let raw = value?;
+    if raw.is_empty() {
+        return None;
+    }
+    if let Some(s) = raw.to_str() {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        return Some(PathBuf::from(trimmed));
+    }
+    Some(PathBuf::from(raw))
 }
 
 /// The desktop data directory for the target platform.
@@ -60,6 +82,11 @@ pub fn models_dir() -> Result<PathBuf, SuramakError> {
     Ok(data_dir()?.join("models"))
 }
 
+/// Returns the local SLM models directory (`data_dir/models/slm/`).
+pub fn slm_models_dir() -> Result<PathBuf, SuramakError> {
+    Ok(models_dir()?.join("slm"))
+}
+
 /// Returns the audio recordings directory (`data_dir/audio/`).
 pub fn audio_dir() -> Result<PathBuf, SuramakError> {
     Ok(data_dir()?.join("audio"))
@@ -93,9 +120,74 @@ pub fn ensure_dirs() -> Result<PathBuf, SuramakError> {
     Ok(dir)
 }
 
+/// Returns `true` if `path` appears to live inside a OneDrive-managed folder on Windows.
+///
+/// Detects `%OneDrive%`, `%OneDriveConsumer%`, and `%OneDriveCommercial%` root
+/// prefixes as well as `OneDrive` (or `OneDrive - …`) path components
+/// case-insensitively on Windows. Always returns `false` off Windows.
+pub fn is_onedrive_managed(path: &std::path::Path) -> bool {
+    #[cfg(windows)]
+    {
+        let roots = [
+            std::env::var_os("OneDrive"),
+            std::env::var_os("OneDriveConsumer"),
+            std::env::var_os("OneDriveCommercial"),
+        ];
+        let root_refs: Vec<&std::ffi::OsStr> = roots.iter().flatten().map(AsRef::as_ref).collect();
+        is_onedrive_managed_with_roots(path, &root_refs)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn is_onedrive_managed_with_roots(
+    path: &std::path::Path,
+    roots: &[&std::ffi::OsStr],
+) -> bool {
+    let path_segs = normalized_windows_segments(path);
+    if path_segs.is_empty() {
+        return false;
+    }
+    for root in roots {
+        if root.is_empty() {
+            continue;
+        }
+        let root_segs = normalized_windows_segments(std::path::Path::new(root));
+        if !root_segs.is_empty() && path_segs.starts_with(&root_segs) {
+            return true;
+        }
+    }
+    path_segs
+        .iter()
+        .any(|seg| seg == "onedrive" || seg.starts_with("onedrive - "))
+}
+
+#[cfg(any(windows, test))]
+fn normalized_windows_segments(path: &std::path::Path) -> Vec<String> {
+    let raw = path.to_string_lossy();
+    if raw.trim().is_empty() {
+        return Vec::new();
+    }
+    let stripped = raw
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| raw.strip_prefix(r"\\?\"))
+        .unwrap_or(&raw);
+    stripped
+        .split(['\\', '/'])
+        .filter(|seg| !seg.is_empty() && *seg != ".")
+        .map(|seg| seg.to_lowercase())
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// M14b: the Windows rule is `<LOCALAPPDATA>\Suramak` — one component, no
     /// `\data` tail (the shape `ProjectDirs` would have produced), and every
@@ -150,10 +242,12 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn the_resolved_paths_are_local_and_never_roaming() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let local = std::env::var_os("LOCALAPPDATA").expect("%LOCALAPPDATA% in a Windows logon");
         let data = data_dir().expect("data dir resolves");
         assert_eq!(data, PathBuf::from(&local).join("Suramak"));
         assert_eq!(models_dir().unwrap(), data.join("models"));
+        assert_eq!(slm_models_dir().unwrap(), data.join("models").join("slm"));
         assert_eq!(audio_dir().unwrap(), data.join("audio"));
         assert_eq!(recordings_dir().unwrap(), data.join("recordings"));
         assert_eq!(db_path().unwrap(), data.join("suramak.db"));
@@ -163,5 +257,101 @@ mod tests {
             !text.contains("Roaming") && !text.contains(r"\suramak\Suramak"),
             "not the ProjectDirs roaming shape: {text}"
         );
+    }
+
+    #[test]
+    fn suramak_data_dir_override_controls_data_and_db_paths() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        struct EnvGuard(Option<std::ffi::OsString>);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(prev) => std::env::set_var("SURAMAK_DATA_DIR", prev),
+                    None => std::env::remove_var("SURAMAK_DATA_DIR"),
+                }
+            }
+        }
+        let _guard = EnvGuard(std::env::var_os("SURAMAK_DATA_DIR"));
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        std::env::set_var("SURAMAK_DATA_DIR", temp.path());
+        assert_eq!(data_dir().unwrap(), temp.path());
+        assert_eq!(db_path().unwrap(), temp.path().join("suramak.db"));
+        assert_eq!(settings_path().unwrap(), temp.path().join("settings.toml"));
+        assert_eq!(models_dir().unwrap(), temp.path().join("models"));
+
+        // Empty or whitespace-only override falls back to platform default.
+        assert_eq!(env_dir_override(None), None);
+        assert_eq!(env_dir_override(Some(std::ffi::OsStr::new(""))), None);
+        assert_eq!(env_dir_override(Some(std::ffi::OsStr::new("   "))), None);
+    }
+
+    #[test]
+    fn onedrive_detection_matches_env_prefixes_and_components_case_insensitively() {
+        let consumer = std::ffi::OsStr::new(r"C:\Users\Dzikrī\OneDrive");
+        let commercial = std::ffi::OsStr::new(r"D:\SyncRoot\Corp");
+        let roots = [consumer, commercial];
+
+        assert!(is_onedrive_managed_with_roots(
+            std::path::Path::new(r"c:\users\dzikrī\onedrive\Documents\Suramak\suramak.db"),
+            &roots
+        ));
+        assert!(is_onedrive_managed_with_roots(
+            std::path::Path::new(r"\\?\C:\Users\Dzikrī\OneDrive\Suramak"),
+            &roots
+        ));
+        assert!(is_onedrive_managed_with_roots(
+            std::path::Path::new(r"d:/syncroot/corp/Suramak/suramak.db"),
+            &roots
+        ));
+        assert!(is_onedrive_managed_with_roots(
+            std::path::Path::new(r"E:\Other\OneDrive\Suramak"),
+            &[]
+        ));
+        assert!(is_onedrive_managed_with_roots(
+            std::path::Path::new(r"C:\Users\owner\OneDrive - Contoso\Suramak"),
+            &[]
+        ));
+
+        // Non-OneDrive paths and lookalike names must not false-positive.
+        assert!(!is_onedrive_managed_with_roots(
+            std::path::Path::new(r"C:\Users\Dzikrī\OneDriveBackup\Suramak"),
+            &roots
+        ));
+        assert!(!is_onedrive_managed_with_roots(
+            std::path::Path::new(r"C:\Users\Dzikrī\AppData\Local\Suramak\suramak.db"),
+            &roots
+        ));
+        assert!(!is_onedrive_managed_with_roots(
+            std::path::Path::new(""),
+            &roots
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn is_onedrive_managed_checks_live_windows_env_and_local_app_data() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        struct OneDriveGuard(Option<std::ffi::OsString>);
+        impl Drop for OneDriveGuard {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(prev) => std::env::set_var("OneDriveCommercial", prev),
+                    None => std::env::remove_var("OneDriveCommercial"),
+                }
+            }
+        }
+        let _guard = OneDriveGuard(std::env::var_os("OneDriveCommercial"));
+        std::env::set_var("OneDriveCommercial", r"D:\WorkSync\Acme");
+
+        assert!(is_onedrive_managed(std::path::Path::new(
+            r"d:\worksync\acme\Suramak\suramak.db"
+        )));
+        assert!(is_onedrive_managed(std::path::Path::new(
+            r"C:\Users\owner\OneDrive\Suramak"
+        )));
+        assert!(!is_onedrive_managed(std::path::Path::new(
+            r"C:\Users\owner\AppData\Local\Suramak\suramak.db"
+        )));
     }
 }

@@ -77,15 +77,19 @@ objc2-app-kit = { version = "0.3", features = [
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-# M14b (D2): `CreateMutexW` / `CreateEventW` / `OpenEventW` / `SetEvent` /
-# `WaitForSingleObject` (single instance + activation), the process-token SID
-# read (`OpenProcessToken` + `GetTokenInformation(TokenUser)`) and
-# `AllowSetForegroundWindow`. Same major as `suramak-glass`'s DWM bindings, so the
-# workspace resolves one `windows` crate.
+# M14b (D2) + M14f + M16.3: single-instance mutex/event, taskbar progress
+# (`ITaskbarList3`), AUMID, `FlashWindowEx`, non-activating HUD panel, clipboard,
+# and `SendInput` Ctrl+V paste.
+raw-window-handle = { workspace = true }
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
     "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
 

@@ -89,4 +89,7 @@ dependencies {
     // GameActivity extends AppCompatActivity, so an AppCompat theme (and the
     // Insets class its native code looks up) must be on the classpath.
     implementation("androidx.appcompat:appcompat:1.7.0")
+    // M18.4: host JVM unit tests for tile state mapping, tap debounce, and
+    // shared notification/tile intent constants.
+    testImplementation("junit:junit:4.13.2")
 }

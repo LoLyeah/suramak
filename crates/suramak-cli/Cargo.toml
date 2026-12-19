@@ -19,6 +19,16 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 serde_json = { workspace = true }
 
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+# M14e: enable cpal capture on macOS/Windows by default so `devices` and
+# `doctor` microphone checks work out of the box.
+suramak-asr = { path = "../suramak-asr", features = ["capture"] }
+
+[target.'cfg(windows)'.build-dependencies]
+# M14e: compiles `packaging/windows/suramak-cli.rc` (VERSIONINFO + application
+# manifest) into suramak-cli.exe.
+embed-resource = "3"
+
 [features]
 # Forwards to suramak-asr's microphone-capture feature (used by `devices`).
 capture = ["suramak-asr/capture"]
@@ -29,3 +39,6 @@ parakeet = ["suramak-asr/parakeet"]
 # feature). OFF by default; macOS 26+ builds only (the `speech` crate is a Swift
 # bridge). `transcribe --fast` / `settings.asr.fast_engine` drive it.
 speech-transcriber = ["suramak-asr/speech-transcriber"]
+
+[dev-dependencies]
+tempfile = "3"

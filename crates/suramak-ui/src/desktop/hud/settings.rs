@@ -15,14 +15,15 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use suramak_core::paths;
-use suramak_taps::hotkey::{reserved_by_app, reserved_by_system, HotkeyChord, DEFAULT_HOTKEY};
+use suramak_taps::hotkey::{
+    default_hotkey_for, reserved_by_app_for, reserved_by_system_for, HotkeyChord, HotkeyPlatform,
+};
 
 /// What the result card's primary action is.
 ///
-/// Insert is **always** gated by the macOS Accessibility permission: without it
-/// Copy is the primary action regardless of this preference (the card says so
-/// and offers the System Settings deep-link). The preference only decides what
-/// happens automatically when the permission is granted.
+/// Insert is gated by the macOS Accessibility permission on macOS and uses
+/// `SendInput` `Ctrl+V` on Windows; on unsupported platforms Copy stays
+/// primary regardless of this preference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum InsertionPreference {
@@ -30,9 +31,8 @@ pub enum InsertionPreference {
     /// keystroke is ever posted without a click.
     #[default]
     CopyPrimary,
-    /// Dictation flow: on a result, write the clipboard and press ⌘V into the
-    /// app the user was in — but only when Accessibility is granted. With the
-    /// permission missing the result quietly falls back to Copy-primary.
+    /// Dictation flow: on a result, write the clipboard and press the OS paste
+    /// shortcut into the app the user was in (gated by Accessibility on macOS).
     InsertPrimary,
 }
 
@@ -49,16 +49,33 @@ impl InsertionPreference {
         }
     }
 
-    pub fn caption(self) -> &'static str {
-        match self {
-            InsertionPreference::CopyPrimary => {
+    pub fn caption_for(self, platform: HotkeyPlatform) -> &'static str {
+        match (self, platform) {
+            (InsertionPreference::CopyPrimary, HotkeyPlatform::MacOs) => {
                 "Copy is the primary action. Insert is offered when Accessibility is granted."
             }
-            InsertionPreference::InsertPrimary => {
+            (InsertionPreference::InsertPrimary, HotkeyPlatform::MacOs) => {
                 "With Accessibility granted, a finished dictation is copied and pasted into the app \
                  you were in. Without the permission, Copy stays primary — nothing is typed."
             }
+            (InsertionPreference::CopyPrimary, HotkeyPlatform::Windows) => {
+                "Copy is the primary action. Insert copies and sends Ctrl+V when you click it."
+            }
+            (InsertionPreference::InsertPrimary, HotkeyPlatform::Windows) => {
+                "A finished dictation is copied and pasted (Ctrl+V) into the app you were in. \
+                 Elevated windows block synthetic paste — Copy always works."
+            }
+            (InsertionPreference::CopyPrimary, HotkeyPlatform::Linux) => {
+                "Copy is the primary action on Linux."
+            }
+            (InsertionPreference::InsertPrimary, HotkeyPlatform::Linux) => {
+                "Automatic paste is unavailable on Linux — Copy stays primary and nothing is typed."
+            }
         }
+    }
+
+    pub fn caption(self) -> &'static str {
+        self.caption_for(HotkeyPlatform::current())
     }
 }
 
@@ -69,10 +86,11 @@ pub struct HudSettings {
     /// The global hotkey and the floating HUD are opt-in. Off: no registration,
     /// no window, no capture entry point beyond the existing floating pill.
     pub enabled: bool,
-    /// The chord in the Settings grammar (`cmd+shift+space`). Parsed by
-    /// `suramak_taps::hotkey`; an unparsable value degrades to the default.
+    /// The chord in the Settings grammar (`cmd+shift+space` on macOS,
+    /// `ctrl+shift+space` on Windows/Linux). Parsed by `suramak_taps::hotkey`;
+    /// an unparsable value degrades to the platform default.
     pub chord: String,
-    /// What a result does when Accessibility is granted.
+    /// What a result does when automatic insertion is available.
     pub insertion: InsertionPreference,
 }
 
@@ -80,17 +98,23 @@ impl Default for HudSettings {
     fn default() -> Self {
         Self {
             enabled: false,
-            chord: DEFAULT_HOTKEY.canonical(),
+            chord: Self::default_chord().canonical(),
             insertion: InsertionPreference::default(),
         }
     }
 }
 
 impl HudSettings {
-    /// The persisted chord, or the shipped default when the stored string is
+    /// The shipped default chord for the current OS (`⌘⇧Space` on macOS,
+    /// `Ctrl+Shift+Space` on Windows and Linux).
+    pub fn default_chord() -> HotkeyChord {
+        default_hotkey_for(HotkeyPlatform::current())
+    }
+
+    /// The persisted chord, or the platform default when the stored string is
     /// invalid (the caller shows [`Self::sanitize_note`]'s reason).
     pub fn chord(&self) -> HotkeyChord {
-        HotkeyChord::parse(&self.chord).unwrap_or(DEFAULT_HOTKEY)
+        HotkeyChord::parse(&self.chord).unwrap_or_else(|_| Self::default_chord())
     }
 
     /// Stores a parsed chord in its canonical Settings spelling.
@@ -98,33 +122,39 @@ impl HudSettings {
         self.chord = chord.canonical();
     }
 
-    /// Parses `text` and checks the two reservation tables. The error is the
-    /// exact message the Settings field shows (no generic "invalid").
-    pub fn parse_chord(text: &str) -> Result<HotkeyChord, String> {
+    /// Parses `text` and checks the two reservation tables for `platform`.
+    /// The error is the exact message the Settings field shows.
+    pub fn parse_chord_for(text: &str, platform: HotkeyPlatform) -> Result<HotkeyChord, String> {
         let chord = HotkeyChord::parse(text).map_err(|err| err.to_string())?;
-        if let Some(owner) = reserved_by_system(&chord) {
+        if let Some(owner) = reserved_by_system_for(&chord, platform) {
             return Err(format!(
                 "{} is reserved by the system — {owner}. Choose another chord.",
-                chord.label()
+                chord.label_for(platform)
             ));
         }
-        if let Some(owner) = reserved_by_app(&chord) {
+        if let Some(owner) = reserved_by_app_for(&chord, platform) {
             return Err(format!(
                 "{} is used by {owner}. Choose another chord.",
-                chord.label()
+                chord.label_for(platform)
             ));
         }
         Ok(chord)
     }
 
+    /// Parses `text` and checks the two reservation tables for the current OS.
+    pub fn parse_chord(text: &str) -> Result<HotkeyChord, String> {
+        Self::parse_chord_for(text, HotkeyPlatform::current())
+    }
+
     /// The registration-time check for a chord that passed [`Self::parse_chord`]
     /// (the platform can still refuse it as already registered).
     pub fn sanitize_note(&self) -> Option<String> {
-        match Self::parse_chord(&self.chord) {
+        let platform = HotkeyPlatform::current();
+        match Self::parse_chord_for(&self.chord, platform) {
             Ok(_) => None,
             Err(note) => Some(format!(
                 "the saved hotkey is unusable ({note}) — the default {} is in effect",
-                DEFAULT_HOTKEY.label()
+                Self::default_chord().label_for(platform)
             )),
         }
     }
@@ -151,6 +181,7 @@ impl HudSettings {
                 Ok(()) => (settings, None),
                 Err(note) => {
                     let defaults = Self::default();
+                    let platform = HotkeyPlatform::current();
                     // Keep the enable/insertion choices; only the chord is
                     // repaired, so an older file with a bad chord still honors
                     // an explicit "enabled".
@@ -159,7 +190,7 @@ impl HudSettings {
                         settings,
                         Some(format!(
                             "the saved hotkey is unusable ({note}) — the default {} is in effect",
-                            DEFAULT_HOTKEY.label()
+                            Self::default_chord().label_for(platform)
                         )),
                     )
                 }
@@ -181,7 +212,7 @@ impl HudSettings {
                 Ok(())
             }
             Err(note) => {
-                self.chord = DEFAULT_HOTKEY.canonical();
+                self.chord = Self::default_chord().canonical();
                 Err(note)
             }
         }
@@ -195,7 +226,7 @@ impl HudSettings {
         }
         let temp = path.with_extension(format!("toml.tmp{}", std::process::id()));
         std::fs::write(&temp, text).map_err(|err| format!("cannot write {temp:?}: {err}"))?;
-        std::fs::rename(&temp, path).map_err(|err| {
+        suramak_core::fs_util::rename_with_retry(&temp, path).map_err(|err| {
             let _ = std::fs::remove_file(&temp);
             format!("cannot replace {}: {err}", path.display())
         })
@@ -229,16 +260,21 @@ pub fn needs_canonicalization(text: &str) -> bool {
     matches!(HotkeyChord::parse(text), Ok(chord) if chord.canonical() != text)
 }
 
-/// A readable list of the *avoided* system chords for the Settings caption.
-/// The default is chosen to avoid every entry (the workorder asks for the
-/// avoided list to be documented in the UI, not only the report).
+/// A readable list of the *avoided* macOS system chords for the Settings caption.
 pub const AVOIDED_SYSTEM_CHORDS: &[(&str, &str)] = &[
     ("⌘Space", "Spotlight"),
     ("⌃⌘Space", "Emoji & Symbols"),
     ("⌘⇧Q", "Log Out"),
 ];
 
-/// The common app shortcuts that are shown as an advisory when chosen.
+/// A readable list of the *avoided* Windows system chords for the Settings caption.
+pub const AVOIDED_SYSTEM_CHORDS_WINDOWS: &[(&str, &str)] = &[
+    ("Win+L", "Lock Screen"),
+    ("Win+Space", "Input Switcher"),
+    ("Win+Shift+S", "Snipping Tool"),
+];
+
+/// The common macOS app shortcuts that are shown as an advisory when chosen.
 pub const AVOIDED_APP_CHORDS: &[(&str, &str)] = &[
     ("⌘⇧R", "Safari Reader / Chrome hard reload"),
     ("⌘⇧S", "Save As"),
@@ -246,9 +282,46 @@ pub const AVOIDED_APP_CHORDS: &[(&str, &str)] = &[
     ("⌘⇧T", "Reopen Tab"),
 ];
 
+/// The common Windows/Linux app shortcuts shown as an advisory when chosen.
+pub const AVOIDED_APP_CHORDS_DESKTOP: &[(&str, &str)] = &[
+    ("Ctrl+Shift+R", "Browser hard reload"),
+    ("Ctrl+Shift+V", "Paste without formatting"),
+    ("Ctrl+Shift+T", "Reopen Tab"),
+];
+
+/// Platform-aware avoided system chords for the Settings caption.
+pub fn avoided_system_chords_for(
+    platform: HotkeyPlatform,
+) -> &'static [(&'static str, &'static str)] {
+    match platform {
+        HotkeyPlatform::MacOs => AVOIDED_SYSTEM_CHORDS,
+        HotkeyPlatform::Windows => AVOIDED_SYSTEM_CHORDS_WINDOWS,
+        HotkeyPlatform::Linux => &[],
+    }
+}
+
+/// Avoided system chords for the current OS.
+pub fn avoided_system_chords() -> &'static [(&'static str, &'static str)] {
+    avoided_system_chords_for(HotkeyPlatform::current())
+}
+
+/// Platform-aware advisory app chords for the Settings caption.
+pub fn avoided_app_chords_for(platform: HotkeyPlatform) -> &'static [(&'static str, &'static str)] {
+    match platform {
+        HotkeyPlatform::MacOs => AVOIDED_APP_CHORDS,
+        HotkeyPlatform::Windows | HotkeyPlatform::Linux => AVOIDED_APP_CHORDS_DESKTOP,
+    }
+}
+
+/// Advisory app chords for the current OS.
+pub fn avoided_app_chords() -> &'static [(&'static str, &'static str)] {
+    avoided_app_chords_for(HotkeyPlatform::current())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use suramak_taps::hotkey::{advisory_collision_for, DEFAULT_HOTKEY};
 
     fn temp_path(tag: &str) -> PathBuf {
         std::env::temp_dir().join(format!(
@@ -264,9 +337,10 @@ mod tests {
     #[test]
     fn defaults_are_opt_in_and_use_the_calm_copy_flow() {
         let settings = HudSettings::default();
+        let expected = HudSettings::default_chord();
         assert!(!settings.enabled, "the global hotkey must be opt-in");
-        assert_eq!(settings.chord, "cmd+shift+space");
-        assert_eq!(settings.chord(), DEFAULT_HOTKEY);
+        assert_eq!(settings.chord, expected.canonical());
+        assert_eq!(settings.chord(), expected);
         assert_eq!(settings.insertion, InsertionPreference::CopyPrimary);
         assert_eq!(settings.sanitize_note(), None);
         assert_eq!(settings, HudSettings::default());
@@ -291,7 +365,7 @@ mod tests {
     fn older_or_partial_files_take_the_defaults() {
         let parsed: HudSettings = toml::from_str("enabled = true\n").expect("partial file");
         assert!(parsed.enabled);
-        assert_eq!(parsed.chord, DEFAULT_HOTKEY.canonical());
+        assert_eq!(parsed.chord, HudSettings::default_chord().canonical());
         assert_eq!(parsed.insertion, InsertionPreference::CopyPrimary);
     }
 
@@ -306,24 +380,38 @@ mod tests {
 
     #[test]
     fn system_and_app_reserved_chords_are_refused_with_the_owner_named() {
-        let err = HudSettings::parse_chord("cmd+space").expect_err("Spotlight");
+        let err = HudSettings::parse_chord_for("cmd+space", HotkeyPlatform::MacOs)
+            .expect_err("Spotlight");
         assert!(err.contains("reserved by the system"), "{err}");
         assert!(err.contains("Spotlight"), "{err}");
-        let err = HudSettings::parse_chord("cmd+q").expect_err("app quit");
+        let err =
+            HudSettings::parse_chord_for("cmd+q", HotkeyPlatform::MacOs).expect_err("app quit");
+        assert!(err.contains("Suramak's Quit"), "{err}");
+
+        let err =
+            HudSettings::parse_chord_for("cmd+l", HotkeyPlatform::Windows).expect_err("Win+L");
+        assert!(err.contains("reserved by the system"), "{err}");
+        assert!(err.contains("Win+L"), "{err}");
+        let err =
+            HudSettings::parse_chord_for("ctrl+q", HotkeyPlatform::Windows).expect_err("Ctrl+Q");
         assert!(err.contains("Suramak's Quit"), "{err}");
     }
 
     #[test]
     fn an_unusable_stored_chord_degrades_to_the_default_and_keeps_the_other_choices() {
+        let blocked = match HotkeyPlatform::current() {
+            HotkeyPlatform::MacOs | HotkeyPlatform::Windows => "cmd+space",
+            HotkeyPlatform::Linux => "ctrl+q",
+        };
         let mut settings = HudSettings {
             enabled: true,
-            chord: "cmd+space".to_string(),
+            chord: blocked.to_string(),
             ..HudSettings::default()
         };
         let note = settings.validate().expect_err("reserved");
-        assert!(note.contains("Spotlight"), "{note}");
+        assert!(!note.is_empty());
         assert!(settings.enabled, "the enabling choice is kept");
-        assert_eq!(settings.chord, DEFAULT_HOTKEY.canonical());
+        assert_eq!(settings.chord, HudSettings::default_chord().canonical());
         assert_eq!(settings.sanitize_note(), None);
     }
 
@@ -370,7 +458,7 @@ mod tests {
         .expect("writes");
         let (settings, note) = HudSettings::load_from(&path);
         assert!(settings.enabled);
-        assert_eq!(settings.chord, DEFAULT_HOTKEY.canonical());
+        assert_eq!(settings.chord, HudSettings::default_chord().canonical());
         assert!(note.as_deref().unwrap_or_default().contains("unusable"));
         let _ = std::fs::remove_file(&path);
     }
@@ -384,13 +472,25 @@ mod tests {
 
     #[test]
     fn the_avoided_lists_cover_the_default_and_the_advertised_alternative() {
-        let default = DEFAULT_HOTKEY.label();
-        for (chord, _) in AVOIDED_SYSTEM_CHORDS {
-            assert_ne!(*chord, default);
+        let mac_default = DEFAULT_HOTKEY.label_for(HotkeyPlatform::MacOs);
+        for (chord, _) in avoided_system_chords_for(HotkeyPlatform::MacOs) {
+            assert_ne!(*chord, mac_default);
         }
-        // The workorder's alternative default is the one the advisory names.
-        let reader = HotkeyChord::parse("cmd+shift+r").unwrap();
-        assert!(suramak_taps::hotkey::advisory_collision(&reader).is_some());
-        assert!(AVOIDED_APP_CHORDS.iter().any(|(chord, _)| *chord == "⌘⇧R"));
+        let mac_reader = HotkeyChord::parse("cmd+shift+r").unwrap();
+        assert!(advisory_collision_for(&mac_reader, HotkeyPlatform::MacOs).is_some());
+        assert!(avoided_app_chords_for(HotkeyPlatform::MacOs)
+            .iter()
+            .any(|(chord, _)| *chord == "⌘⇧R"));
+
+        let win_default =
+            default_hotkey_for(HotkeyPlatform::Windows).label_for(HotkeyPlatform::Windows);
+        for (chord, _) in avoided_system_chords_for(HotkeyPlatform::Windows) {
+            assert_ne!(*chord, win_default);
+        }
+        let win_reload = HotkeyChord::parse("ctrl+shift+r").unwrap();
+        assert!(advisory_collision_for(&win_reload, HotkeyPlatform::Windows).is_some());
+        assert!(avoided_app_chords_for(HotkeyPlatform::Windows)
+            .iter()
+            .any(|(chord, _)| *chord == "Ctrl+Shift+R"));
     }
 }

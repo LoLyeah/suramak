@@ -23,6 +23,7 @@ set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 
 mkdir -p tests/ui-compact/shots
+export SURAMAK_UPDATE_SHOTS=1
 xvfb-run -a --server-args="-screen 0 1400x2800x24" \
   cargo test -p suramak-ui --test ui_compact -- --nocapture
 

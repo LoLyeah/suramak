@@ -52,6 +52,9 @@ pub(crate) mod instance;
 /// M14b (D2): the Windows named-mutex guard; the unix `flock` path is `instance`.
 #[cfg(windows)]
 pub(crate) mod instance_windows;
+/// M14f: Windows taskbar progress (`ITaskbarList3`), AUMID, and unfocused flash.
+#[cfg(windows)]
+pub(crate) mod notify_windows;
 pub(crate) mod pending_transcription;
 /// M14b: "reveal in folder" (`explorer /select,`). Compiled on every target so
 /// the host build type-checks the whole call path; the spawn is `cfg(windows)`
@@ -150,6 +153,8 @@ fn write_smoke_file(path: &str, content: &str) -> std::io::Result<()> {
 
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     init_tracing();
+    #[cfg(windows)]
+    notify_windows::set_app_user_model_id();
     let smoke = Smoke::from_env();
     // One Suramak at a time (skipped in smoke modes — transient runs).
     acquire_instance_lock(smoke.is_none());
@@ -182,12 +187,13 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// The card's chrome: the Accessibility gate, the insertion preference and the
-/// chord label its hints show (M16B).
+/// chord label its hints show (M16B / M16.3).
 fn hud_chrome(app: &app::AppState, settings: &hud::HudSettings) -> hud::HudChrome {
+    let platform = suramak_taps::hotkey::HotkeyPlatform::current();
     hud::HudChrome::new(
         app.hud_accessibility,
         settings.insertion,
-        settings.chord().label(),
+        settings.chord().label_for(platform),
     )
 }
 
@@ -283,6 +289,131 @@ fn acquire_instance_lock(active: bool) {
     }
 }
 
+/// Maximum active log file size before rotating `suramak.log` → `suramak.log.1`.
+#[cfg(windows)]
+const MAX_LOG_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Bounded, rotating log file used on Windows (where `windows_subsystem = "windows"`
+/// has no console) and unit-tested cross-platform.
+#[cfg(any(windows, test))]
+struct BoundedLogFile {
+    path: std::path::PathBuf,
+    file: std::fs::File,
+    bytes: u64,
+    max_bytes: u64,
+}
+
+#[cfg(any(windows, test))]
+impl BoundedLogFile {
+    fn open_at(path: std::path::PathBuf, max_bytes: u64) -> std::io::Result<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)?;
+        let bytes = file.metadata().map(|meta| meta.len()).unwrap_or(0);
+        Ok(Self {
+            path,
+            file,
+            bytes,
+            max_bytes: max_bytes.max(1),
+        })
+    }
+
+    fn rotate_if_needed(&mut self, incoming: usize) -> std::io::Result<()> {
+        if self.bytes > 0 && self.bytes.saturating_add(incoming as u64) > self.max_bytes {
+            let rotated = self.path.with_extension("log.1");
+            // Drop/sync handle before renaming so Windows permits the rename.
+            let placeholder = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(false)
+                .open(self.path.with_extension("log.tmp"))?;
+            let old = std::mem::replace(&mut self.file, placeholder);
+            drop(old);
+            let _ = std::fs::remove_file(self.path.with_extension("log.tmp"));
+            if suramak_core::fs_util::rename_with_retry(&self.path, &rotated).is_err() {
+                let _ = std::fs::remove_file(&rotated);
+                let _ = suramak_core::fs_util::rename_with_retry(&self.path, &rotated);
+            }
+            self.file = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&self.path)?;
+            self.bytes = 0;
+        }
+        Ok(())
+    }
+
+    fn write_bytes(&mut self, buf: &[u8]) {
+        use std::io::Write;
+        if self.rotate_if_needed(buf.len()).is_err() {
+            return;
+        }
+        if let Ok(written) = self.file.write(buf) {
+            self.bytes = self.bytes.saturating_add(written as u64);
+        }
+    }
+}
+
+#[cfg(windows)]
+#[derive(Clone)]
+struct WindowsLogMakeWriter {
+    file: std::sync::Arc<std::sync::Mutex<Option<BoundedLogFile>>>,
+}
+
+#[cfg(windows)]
+impl WindowsLogMakeWriter {
+    fn new(path: Option<PathBuf>) -> Self {
+        let state = path.and_then(|p| BoundedLogFile::open_at(p, MAX_LOG_BYTES).ok());
+        Self {
+            file: std::sync::Arc::new(std::sync::Mutex::new(state)),
+        }
+    }
+}
+
+#[cfg(windows)]
+struct WindowsLogGuard {
+    file: std::sync::Arc<std::sync::Mutex<Option<BoundedLogFile>>>,
+}
+
+#[cfg(windows)]
+impl std::io::Write for WindowsLogGuard {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let _ = std::io::Write::write_all(&mut std::io::stderr(), buf);
+        if let Ok(mut guard) = self.file.lock() {
+            if let Some(sink) = guard.as_mut() {
+                sink.write_bytes(buf);
+            }
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let _ = std::io::Write::flush(&mut std::io::stderr());
+        if let Ok(mut guard) = self.file.lock() {
+            if let Some(sink) = guard.as_mut() {
+                let _ = std::io::Write::flush(&mut sink.file);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for WindowsLogMakeWriter {
+    type Writer = WindowsLogGuard;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        WindowsLogGuard {
+            file: std::sync::Arc::clone(&self.file),
+        }
+    }
+}
+
 fn init_tracing() {
     // Our crate at info, everything else quiet unless RUST_LOG says otherwise.
     // NOTE: the binary target is `suramak` (the package is suramak-ui), so the
@@ -290,7 +421,19 @@ fn init_tracing() {
     // target and silently disabled every log line (found + fixed in M4).
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("suramak=info"));
-    let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+    #[cfg(windows)]
+    {
+        let log_path = paths::data_dir().ok().map(|dir| dir.join("suramak.log"));
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_ansi(false)
+            .with_writer(WindowsLogMakeWriter::new(log_path))
+            .try_init();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+    }
 }
 
 /// `SURAMAK_SMOKE_SECS=N` → run for N seconds, then write the smoke file and exit 0.
@@ -399,6 +542,9 @@ struct App {
     /// M16B: HUD actions produced while pumping (transcript arrived, job
     /// failed); executed by the loop after the pump.
     pending_hud_actions: Vec<hud::HudAction>,
+    /// M14f: Windows taskbar progress + unfocused completion flash.
+    #[cfg(windows)]
+    taskbar: Option<notify_windows::TaskbarNotifier>,
 }
 
 impl App {
@@ -438,6 +584,8 @@ impl App {
             hud_due: None,
             hud_accessibility_poll: None,
             pending_hud_actions: Vec::new(),
+            #[cfg(windows)]
+            taskbar: None,
         }
     }
 
@@ -687,7 +835,7 @@ impl App {
             ),
             None => return,
         };
-        let supported = cfg!(target_os = "macos");
+        let supported = cfg!(any(target_os = "macos", target_os = "windows"));
         let want_window = visible || (supported && enabled);
         if want_window && self.hud_window.is_none() {
             match hud::window::HudWindow::new(
@@ -751,16 +899,17 @@ impl App {
                 let _ = proxy.send_event(UserEvent::Hotkey);
             }
         });
+        let label = chord.label_for(suramak_taps::hotkey::HotkeyPlatform::current());
         match register_hotkey(chord, handler) {
             Ok(registration) => {
-                tracing::info!(chord = %chord.label(), "compact HUD hotkey registered");
+                tracing::info!(chord = %label, "compact HUD hotkey registered");
                 self.hotkey = Some(registration);
                 if let Some(shell) = self.shell.as_mut() {
                     shell.app.on_hud_registration(Ok(()));
                 }
             }
             Err(err) => {
-                tracing::warn!(chord = %chord.label(), error = %err, "compact HUD hotkey refused");
+                tracing::warn!(chord = %label, error = %err, "compact HUD hotkey refused");
                 if let Some(shell) = self.shell.as_mut() {
                     shell.app.on_hud_registration(Err(err.to_string()));
                 }
@@ -988,6 +1137,10 @@ impl App {
         // this keeps the smoke exit path orderly).
         self.hotkey = None;
         self.hud_window = None;
+        #[cfg(windows)]
+        {
+            self.taskbar = None;
+        }
         let Some(runtime) = self.runtime.as_mut() else {
             return;
         };
@@ -1756,6 +1909,10 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                 }
 
+                #[cfg(windows)]
+                {
+                    self.taskbar = Some(notify_windows::TaskbarNotifier::new(&shell.window));
+                }
                 shell.window.request_redraw();
                 self.shell = Some(shell);
                 self.runtime = Some(runtime);
@@ -1817,6 +1974,13 @@ impl ApplicationHandler<UserEvent> for App {
                     shell.resize(size);
                 }
                 self.redraw();
+            }
+            WindowEvent::Focused(focused) => {
+                #[cfg(windows)]
+                if let Some(taskbar) = self.taskbar.as_mut() {
+                    taskbar.on_focus(focused);
+                }
+                let _ = focused;
             }
             WindowEvent::RedrawRequested => self.redraw(),
             // Drag-and-drop import works on every platform (PLAN §6 M2).
@@ -1939,6 +2103,10 @@ impl ApplicationHandler<UserEvent> for App {
         self.sync_hud(event_loop);
 
         let smoke_active = self.smoke.as_ref().is_some_and(|smoke| !smoke.finished);
+        #[cfg(windows)]
+        if let (Some(taskbar), Some(shell)) = (self.taskbar.as_mut(), self.shell.as_ref()) {
+            taskbar.sync_job(&shell.window, &shell.app, Instant::now(), smoke_active);
+        }
         let snapshot = self
             .smoke
             .as_ref()
@@ -2065,5 +2233,25 @@ mod tests {
         assert_eq!(app.exit_code(), 0);
         app.failed = true;
         assert_eq!(app.exit_code(), 1);
+    }
+
+    #[test]
+    fn bounded_log_file_rotates_past_limit() {
+        let dir = std::env::temp_dir().join(format!("suramak-log-test-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let path = dir.join("suramak.log");
+        let rotated = dir.join("suramak.log.1");
+        let mut sink = BoundedLogFile::open_at(path.clone(), 16).expect("open log");
+        sink.write_bytes(b"0123456789");
+        assert_eq!(std::fs::read(&path).unwrap(), b"0123456789");
+        assert!(!rotated.exists());
+
+        // Writing past 16 bytes rotates the old file to `.log.1` and truncates active log.
+        sink.write_bytes(b"abcdefghij");
+        assert_eq!(std::fs::read(&rotated).unwrap(), b"0123456789");
+        assert_eq!(std::fs::read(&path).unwrap(), b"abcdefghij");
+
+        drop(sink);
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

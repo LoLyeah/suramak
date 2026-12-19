@@ -201,6 +201,7 @@ fn a_three_part_session_renders_whole_meeting_notes_and_one_markdown() {
                 base_url: url,
                 model: "mock-model".to_string(),
                 send_audio: false,
+                ..PolishSettings::default()
             },
         )
         .expect("the mock answers")

@@ -45,7 +45,10 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::settings::PolishSettings;
+use crate::local_slm::strip_thinking_blocks;
+use crate::models::SlmModelInfo;
+use crate::polish::TextCompletionBackend;
+use crate::settings::{PolishBackendKind, PolishSettings};
 use crate::transcript::Segment;
 use crate::SuramakError;
 
@@ -408,6 +411,12 @@ impl BatchSender for OpenAiCompatTranslate {
         cfg: &PolishSettings,
         target: TargetLanguage,
     ) -> Result<String, String> {
+        if cfg.backend == PolishBackendKind::LocalSlm {
+            return Err(
+                "local SLM backend is selected; refusing to fall back to remote endpoint"
+                    .to_string(),
+            );
+        }
         let body = build_body(segments, cfg, target).map_err(|err| err.to_string())?;
         let response = self
             .http
@@ -422,6 +431,76 @@ impl BatchSender for OpenAiCompatTranslate {
             return Err(format!("HTTP {status}: {}", excerpt(&text)));
         }
         content_of(&text)
+    }
+}
+
+/// M17.3: enforces the bilingual evaluation quality gate and explicit opt-in
+/// toggle before allowing local translation.
+///
+/// Failed or unpassed evaluation leaves local translation unavailable rather
+/// than silently falling back to a remote endpoint.
+pub fn check_local_translation_gate(
+    cfg: &PolishSettings,
+    model: &SlmModelInfo,
+) -> Result<(), String> {
+    if !model.translation_gate_passed {
+        return Err(format!(
+            "local translation is unavailable for '{}': bilingual evaluation gate has not \
+             passed (no automatic fallback to remote endpoint)",
+            model.id
+        ));
+    }
+    if !cfg.local_translation_enabled {
+        return Err(
+            "local translation is disabled in settings (opt-in required; no automatic \
+             fallback to remote endpoint)"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// M17.3: [`BatchSender`] over a local [`TextCompletionBackend`], gated on
+/// [`check_local_translation_gate`] before every batch.
+pub struct LocalBatchSender<'a> {
+    backend: &'a dyn TextCompletionBackend,
+    model: &'a SlmModelInfo,
+}
+
+impl<'a> LocalBatchSender<'a> {
+    pub fn new(backend: &'a dyn TextCompletionBackend, model: &'a SlmModelInfo) -> Self {
+        Self { backend, model }
+    }
+}
+
+impl BatchSender for LocalBatchSender<'_> {
+    fn send(
+        &self,
+        segments: &[Segment],
+        cfg: &PolishSettings,
+        target: TargetLanguage,
+    ) -> Result<String, String> {
+        check_local_translation_gate(cfg, self.model)?;
+        let payload = TranslatePayload {
+            target_language: target.code().to_string(),
+            segments: segments
+                .iter()
+                .map(|segment| TranslateSegment {
+                    id: segment.idx,
+                    text: segment.text.clone(),
+                })
+                .collect(),
+        };
+        let user_content = serde_json::to_string(&payload).map_err(|err| err.to_string())?;
+        let char_budget: usize = segments.iter().map(|s| s.text.chars().count()).sum();
+        let max_tokens = (char_budget / 2).clamp(256, 2048) as u32;
+        let raw = self
+            .backend
+            .complete(TRANSLATE_SYSTEM_PROMPT, &user_content, max_tokens, &|| {
+                false
+            })
+            .map_err(|err| err.to_string())?;
+        Ok(strip_thinking_blocks(&raw))
     }
 }
 
@@ -586,13 +665,20 @@ where
 
     translated.sort_by_key(|translation| translation.idx);
     failed.sort_by_key(|failure| failure.idx);
+    let model = match cfg.backend {
+        PolishBackendKind::LocalSlm => cfg
+            .local_model_id
+            .clone()
+            .unwrap_or_else(|| cfg.model.clone()),
+        PolishBackendKind::RemoteEndpoint => cfg.model.clone(),
+    };
     TranslationRun {
         translated,
         failed,
         batches_total: total,
         batches_done: done,
         cancelled: was_cancelled,
-        model: cfg.model.clone(),
+        model,
         target,
         translated_at,
     }
@@ -638,6 +724,7 @@ mod tests {
             base_url: "http://localhost:9/v1".to_string(),
             model: "mock-model".to_string(),
             send_audio: false,
+            ..PolishSettings::default()
         }
     }
 
@@ -1043,5 +1130,111 @@ mod tests {
         assert!(record.provenance_line().contains("mock-model"));
         assert!(record.provenance_line().contains("from segment 0"));
         assert!(!record.translated_at.is_empty());
+    }
+
+    // ---- M17.3: gated local translation -------------------------------------
+
+    struct MockLocalBackend {
+        calls: std::sync::atomic::AtomicUsize,
+        reply: String,
+    }
+
+    impl TextCompletionBackend for MockLocalBackend {
+        fn model_id(&self) -> &str {
+            "eval-passed-slm"
+        }
+
+        fn context_tokens(&self) -> u32 {
+            4096
+        }
+
+        fn complete(
+            &self,
+            _system: &str,
+            _user: &str,
+            _max_tokens: u32,
+            cancel: &dyn Fn() -> bool,
+        ) -> Result<String, SuramakError> {
+            if cancel() {
+                return Err(SuramakError::Cancelled);
+            }
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(self.reply.clone())
+        }
+    }
+
+    #[test]
+    fn local_translation_gate_refuses_unpassed_pinned_models_and_disabled_opt_in() {
+        let pinned = crate::models::slm_by_id("qwen2.5-1.5b-q4").unwrap();
+        let enabled_cfg = PolishSettings {
+            backend: PolishBackendKind::LocalSlm,
+            local_model_id: Some(pinned.id.to_string()),
+            local_translation_enabled: true,
+            ..PolishSettings::default()
+        };
+        let err = check_local_translation_gate(&enabled_cfg, pinned).unwrap_err();
+        assert!(err.contains("bilingual evaluation gate"), "{err}");
+        assert!(err.contains("no automatic fallback"), "{err}");
+
+        // Even if a model passes evaluation, opt-in toggle OFF still refuses.
+        let mut passed = *pinned;
+        passed.translation_gate_passed = true;
+        let disabled_cfg = PolishSettings {
+            backend: PolishBackendKind::LocalSlm,
+            local_model_id: Some(passed.id.to_string()),
+            local_translation_enabled: false,
+            ..PolishSettings::default()
+        };
+        let err = check_local_translation_gate(&disabled_cfg, &passed).unwrap_err();
+        assert!(err.contains("disabled in settings"), "{err}");
+
+        assert!(check_local_translation_gate(&enabled_cfg, &passed).is_ok());
+    }
+
+    #[test]
+    fn local_batch_sender_enforces_gate_and_translates_when_passed_and_enabled() {
+        let pinned = crate::models::slm_by_id("qwen2.5-1.5b-q4").unwrap();
+        let backend = MockLocalBackend {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            reply: "<think>ok</think>{\"segments\":[{\"id\":0,\"text\":\"Halo dunia.\"}]}".into(),
+        };
+        let cfg = PolishSettings {
+            backend: PolishBackendKind::LocalSlm,
+            local_model_id: Some(pinned.id.to_string()),
+            local_translation_enabled: true,
+            ..PolishSettings::default()
+        };
+
+        // Unpassed model refuses without calling backend at all.
+        let gated_sender = LocalBatchSender::new(&backend, pinned);
+        let run = run_translation(
+            &[segment(0, "Hello world.")],
+            &cfg,
+            TargetLanguage::Indonesian,
+            &gated_sender,
+            || false,
+            |_| {},
+        );
+        assert_eq!(backend.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(run.translated.is_empty());
+        assert_eq!(run.failed.len(), 1);
+        assert!(run.failed[0].message.contains("bilingual evaluation gate"));
+
+        // Passed model + enabled setting succeeds and records local_model_id provenance.
+        let mut passed = *pinned;
+        passed.translation_gate_passed = true;
+        let active_sender = LocalBatchSender::new(&backend, &passed);
+        let run = run_translation(
+            &[segment(0, "Hello world.")],
+            &cfg,
+            TargetLanguage::Indonesian,
+            &active_sender,
+            || false,
+            |_| {},
+        );
+        assert_eq!(backend.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(run.is_complete());
+        assert_eq!(run.translated[0].text, "Halo dunia.");
+        assert_eq!(run.model, pinned.id);
     }
 }

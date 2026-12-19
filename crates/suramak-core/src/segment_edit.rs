@@ -66,6 +66,10 @@ pub const MAX_MERGE_ROWS: u32 = 256;
 /// witness).
 pub const UNDO_DEPTH: usize = 20;
 
+/// Minimum duration of any segment after a boundary adjustment (40 ms = one 25 fps
+/// frame [`ASS_ONE_FRAME_MS`], M16.7).
+pub const MIN_SEGMENT_DURATION_MS: i64 = ASS_ONE_FRAME_MS;
+
 /// One segment row exactly as the store holds it (`idx`, span, current text,
 /// the first stored/inference text, and the derived marker).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -133,6 +137,9 @@ pub enum EditError {
     NotContiguous,
     /// The merge range runs past the end of the transcript.
     OutOfRange,
+    /// A segment boundary adjustment violated time-span, duration, neighbor, or
+    /// audio-length invariants (M16.7).
+    InvalidBoundary { reason: String },
 }
 
 impl fmt::Display for EditError {
@@ -157,6 +164,7 @@ impl fmt::Display for EditError {
             ),
             EditError::NotContiguous => write!(f, "only adjacent segments can be merged"),
             EditError::OutOfRange => write!(f, "the merge range runs past the transcript"),
+            EditError::InvalidBoundary { reason } => f.write_str(reason),
         }
     }
 }
@@ -382,6 +390,84 @@ pub fn merge_rows(
     renumber(out).ok_or(EditError::OutOfRange)
 }
 
+/// Adjusts the time boundaries `[start_ms, end_ms)` of segment `idx` (M16.7).
+///
+/// Enforces:
+/// - `start_ms >= 0` and `end_ms - start_ms >= MIN_SEGMENT_DURATION_MS` (40 ms);
+/// - non-overlapping neighbors (`start_ms >= prev.end_ms`, `end_ms <= next.start_ms`);
+/// - `end_ms <= audio_ms` when `audio_ms` is known (`Some`).
+///
+/// Text and `source_text` provenance are untouched; `derived` is marked
+/// `"boundary"` when previously empty.
+pub fn adjust_boundary_rows(
+    rows: &[SegmentRow],
+    idx: u32,
+    start_ms: i64,
+    end_ms: i64,
+    audio_ms: Option<i64>,
+) -> Result<Vec<SegmentRow>, EditError> {
+    let position = rows
+        .iter()
+        .position(|row| row.idx == idx)
+        .ok_or(EditError::NotFound(idx))?;
+
+    if start_ms < 0 {
+        return Err(EditError::InvalidBoundary {
+            reason: format!("segment start {start_ms} ms cannot be negative"),
+        });
+    }
+    if end_ms <= start_ms {
+        return Err(EditError::InvalidBoundary {
+            reason: format!("segment end {end_ms} ms must be after start {start_ms} ms"),
+        });
+    }
+    if end_ms - start_ms < MIN_SEGMENT_DURATION_MS {
+        return Err(EditError::InvalidBoundary {
+            reason: format!(
+                "segment duration {} ms is shorter than minimum {MIN_SEGMENT_DURATION_MS} ms",
+                end_ms - start_ms
+            ),
+        });
+    }
+    if let Some(max_ms) = audio_ms {
+        if end_ms > max_ms {
+            return Err(EditError::InvalidBoundary {
+                reason: format!("segment end {end_ms} ms exceeds audio duration {max_ms} ms"),
+            });
+        }
+    }
+    if position > 0 {
+        let prev = &rows[position - 1];
+        if start_ms < prev.end_ms {
+            return Err(EditError::InvalidBoundary {
+                reason: format!(
+                    "segment start {start_ms} ms overlaps previous segment ending at {} ms",
+                    prev.end_ms
+                ),
+            });
+        }
+    }
+    if position + 1 < rows.len() {
+        let next = &rows[position + 1];
+        if end_ms > next.start_ms {
+            return Err(EditError::InvalidBoundary {
+                reason: format!(
+                    "segment end {end_ms} ms overlaps next segment starting at {} ms",
+                    next.start_ms
+                ),
+            });
+        }
+    }
+
+    let mut out = rows.to_vec();
+    out[position].start_ms = start_ms;
+    out[position].end_ms = end_ms;
+    if out[position].derived.is_empty() {
+        out[position].derived = "boundary".to_string();
+    }
+    Ok(out)
+}
+
 /// Combines the parts' translations for a merge (M15.8).
 ///
 /// The joined derived line is **new text** from parts that each carried their
@@ -469,6 +555,7 @@ impl SegmentSnapshot {
 pub enum EditKind {
     Split,
     Merge,
+    AdjustBoundary,
 }
 
 impl fmt::Display for EditKind {
@@ -476,6 +563,7 @@ impl fmt::Display for EditKind {
         match self {
             EditKind::Split => write!(f, "split"),
             EditKind::Merge => write!(f, "merge"),
+            EditKind::AdjustBoundary => write!(f, "boundary"),
         }
     }
 }
@@ -879,5 +967,56 @@ mod tests {
         history.clear();
         assert!(!history.can_undo() && !history.can_redo());
         assert_eq!(history.depth(), 0);
+    }
+
+    #[test]
+    fn adjust_boundary_rows_validates_duration_neighbors_and_audio_bounds() {
+        let base = vec![
+            SegmentRow::new(0, 100, 1_000, "first"),
+            SegmentRow::new(1, 1_200, 2_000, "second"),
+            SegmentRow::new(2, 2_200, 3_000, "third"),
+        ];
+
+        // Valid adjustment inside neighbor gap & audio bounds.
+        let updated = adjust_boundary_rows(&base, 1, 1_000, 2_200, Some(3_500)).unwrap();
+        assert_eq!(updated[1].start_ms, 1_000);
+        assert_eq!(updated[1].end_ms, 2_200);
+        assert_eq!(updated[1].text, "second");
+        assert_eq!(updated[1].source_text.as_deref(), Some("second"));
+        assert_eq!(updated[1].derived, "boundary");
+
+        // Unknown idx.
+        assert_eq!(
+            adjust_boundary_rows(&base, 9, 1_000, 2_000, None),
+            Err(EditError::NotFound(9))
+        );
+        // Negative start.
+        assert!(matches!(
+            adjust_boundary_rows(&base, 0, -10, 500, None),
+            Err(EditError::InvalidBoundary { .. })
+        ));
+        // End <= start or below minimum 40 ms duration.
+        assert!(matches!(
+            adjust_boundary_rows(&base, 1, 1_500, 1_500, None),
+            Err(EditError::InvalidBoundary { .. })
+        ));
+        assert!(matches!(
+            adjust_boundary_rows(&base, 1, 1_500, 1_500 + MIN_SEGMENT_DURATION_MS - 1, None),
+            Err(EditError::InvalidBoundary { .. })
+        ));
+        // Overlaps previous or next neighbor.
+        assert!(matches!(
+            adjust_boundary_rows(&base, 1, 999, 2_000, None),
+            Err(EditError::InvalidBoundary { .. })
+        ));
+        assert!(matches!(
+            adjust_boundary_rows(&base, 1, 1_200, 2_201, None),
+            Err(EditError::InvalidBoundary { .. })
+        ));
+        // Exceeds audio duration.
+        assert!(matches!(
+            adjust_boundary_rows(&base, 2, 2_200, 3_200, Some(3_000)),
+            Err(EditError::InvalidBoundary { .. })
+        ));
     }
 }

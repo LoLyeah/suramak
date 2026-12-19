@@ -6,7 +6,7 @@
 //! applies it (toml write + keychain on macOS/Windows).
 
 use suramak_core::settings::{
-    Appearance, EngineSetting, LangMode, PolishSettings, RecordSource, Settings,
+    Appearance, EngineSetting, LangMode, PolishBackendKind, PolishSettings, RecordSource, Settings,
 };
 
 /// Language selector values offered in the UI (PLAN-NOTES §4 — Indonesian needs a
@@ -60,6 +60,34 @@ pub fn confirm_pulse(age: std::time::Duration) -> f32 {
 
 /// Placeholder base URL shown (not persisted until typed).
 pub const DEFAULT_POLISH_BASE_URL: &str = "https://api.openai.com/v1";
+
+/// 3-way Polish backend choice shown in Settings (M17.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PolishBackendChoice {
+    /// Disabled (`settings.polish = None`).
+    #[default]
+    Off,
+    /// Explicitly configured OpenAI-compatible HTTP endpoint.
+    RemoteEndpoint,
+    /// Optional local offline SLM subprocess (never falls back to remote).
+    LocalSlm,
+}
+
+impl PolishBackendChoice {
+    pub const ALL: [PolishBackendChoice; 3] = [
+        PolishBackendChoice::Off,
+        PolishBackendChoice::RemoteEndpoint,
+        PolishBackendChoice::LocalSlm,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            PolishBackendChoice::Off => "Off",
+            PolishBackendChoice::RemoteEndpoint => "OpenAI-compatible endpoint",
+            PolishBackendChoice::LocalSlm => "Local model (offline)",
+        }
+    }
+}
 
 /// Whether the OS keychain is available in this build (macOS/Windows).
 pub fn api_key_supported() -> bool {
@@ -121,12 +149,19 @@ pub struct SettingsForm {
     /// record pipeline reads at start; ≥1 entry is required to save
     /// ([`SettingsForm::sources_problem`]).
     pub sources: Vec<RecordSource>,
+    /// M17.2: explicit 3-way backend choice (`Off` / `RemoteEndpoint` / `LocalSlm`).
+    pub polish_backend: PolishBackendChoice,
     pub polish_base_url: String,
     pub polish_model: String,
     /// M11: "Send the recording too (audio-aware polish)" — persisted as
     /// `settings.polish.send_audio`, **OFF by default**. On: the recording
     /// itself is uploaded to the configured endpoint alongside the transcript.
     pub polish_send_audio: bool,
+    /// M17.2: selected pinned local SLM model id (`SLM_MODELS`).
+    pub polish_local_model_id: String,
+    /// M17.3: opt-in local translation flag (default OFF; also gated by model's
+    /// `translation_gate_passed`).
+    pub polish_local_translation_enabled: bool,
     /// M12: "Automatic updates" — persisted as `settings.updates.auto_check`,
     /// **ON by default**. On: the macOS app checks for new versions in the
     /// background; the updater (when compiled in) follows this value at boot
@@ -189,6 +224,13 @@ impl SettingsForm {
             keep_audio: settings.storage.keep_audio,
             appearance: settings.ui.appearance,
             sources,
+            polish_backend: match &settings.polish {
+                None => PolishBackendChoice::Off,
+                Some(polish) if polish.backend == PolishBackendKind::LocalSlm => {
+                    PolishBackendChoice::LocalSlm
+                }
+                Some(_) => PolishBackendChoice::RemoteEndpoint,
+            },
             polish_base_url: settings
                 .polish
                 .as_ref()
@@ -203,6 +245,15 @@ impl SettingsForm {
                 .polish
                 .as_ref()
                 .is_some_and(|polish| polish.send_audio),
+            polish_local_model_id: settings
+                .polish
+                .as_ref()
+                .and_then(|polish| polish.local_model_id.clone())
+                .unwrap_or_default(),
+            polish_local_translation_enabled: settings
+                .polish
+                .as_ref()
+                .is_some_and(|polish| polish.local_translation_enabled),
             updates_auto_check: settings.updates.auto_check,
             watch_enabled: settings.watch.enabled,
             watch_folder: settings.watch.folder.clone(),
@@ -372,14 +423,38 @@ impl SettingsForm {
         }
         let base = self.polish_base_url.trim();
         let model = self.polish_model.trim();
-        settings.polish = if base.is_empty() && model.is_empty() {
-            None
-        } else {
-            Some(PolishSettings {
+        let local_id = {
+            let trimmed = self.polish_local_model_id.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        };
+        settings.polish = match self.polish_backend {
+            PolishBackendChoice::Off => None,
+            PolishBackendChoice::RemoteEndpoint => {
+                if base.is_empty() && model.is_empty() {
+                    None
+                } else {
+                    Some(PolishSettings {
+                        base_url: base.to_string(),
+                        model: model.to_string(),
+                        send_audio: self.polish_send_audio,
+                        backend: PolishBackendKind::RemoteEndpoint,
+                        local_model_id: local_id,
+                        local_translation_enabled: self.polish_local_translation_enabled,
+                    })
+                }
+            }
+            PolishBackendChoice::LocalSlm => Some(PolishSettings {
                 base_url: base.to_string(),
                 model: model.to_string(),
-                send_audio: self.polish_send_audio,
-            })
+                send_audio: false,
+                backend: PolishBackendKind::LocalSlm,
+                local_model_id: local_id.or_else(|| {
+                    suramak_core::models::SLM_MODELS
+                        .first()
+                        .map(|m| m.id.to_string())
+                }),
+                local_translation_enabled: self.polish_local_translation_enabled,
+            }),
         };
         settings.updates.auto_check = self.updates_auto_check;
         settings.watch.enabled = self.watch_enabled;
@@ -424,6 +499,7 @@ mod tests {
             base_url: "http://localhost:11434/v1".to_string(),
             model: "llama3".to_string(),
             send_audio: false,
+            ..PolishSettings::default()
         });
         settings.ui.glass = GlassMode::Never;
 
@@ -527,6 +603,7 @@ mod tests {
                 base_url: "http://localhost:11434/v1".to_string(),
                 model: "llama3".to_string(),
                 send_audio: false,
+                ..PolishSettings::default()
             }),
             ..Settings::default()
         };
@@ -714,6 +791,7 @@ mod tests {
                 base_url: "http://x/v1".to_string(),
                 model: "m".to_string(),
                 send_audio: false,
+                ..PolishSettings::default()
             }),
             ..Settings::default()
         };
@@ -730,6 +808,32 @@ mod tests {
             settings.polish.as_ref().unwrap().base_url,
             "http://localhost:8080/v1"
         );
+    }
+
+    #[test]
+    fn polish_backend_choice_roundtrips_off_remote_and_local_slm() {
+        let mut settings = Settings::default();
+        let mut form = SettingsForm::from_settings(&settings);
+        assert_eq!(form.polish_backend, PolishBackendChoice::Off);
+
+        form.polish_backend = PolishBackendChoice::LocalSlm;
+        form.polish_local_model_id = "qwen3-1.7b-q4".to_string();
+        form.apply(&mut settings);
+        let polish = settings.polish.as_ref().expect("local polish saved");
+        assert_eq!(polish.backend, PolishBackendKind::LocalSlm);
+        assert_eq!(polish.local_model_id.as_deref(), Some("qwen3-1.7b-q4"));
+        assert!(!polish.send_audio);
+        assert!(!polish.local_translation_enabled);
+
+        let form_reloaded = SettingsForm::from_settings(&settings);
+        assert_eq!(form_reloaded.polish_backend, PolishBackendChoice::LocalSlm);
+        assert_eq!(form_reloaded.polish_local_model_id, "qwen3-1.7b-q4");
+
+        // Switching to Off clears settings.polish completely.
+        let mut off_form = form_reloaded;
+        off_form.polish_backend = PolishBackendChoice::Off;
+        off_form.apply(&mut settings);
+        assert!(settings.polish.is_none());
     }
 
     #[test]

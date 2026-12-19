@@ -102,7 +102,7 @@ fn windows_resources() {
     // on **every** target — a version bump that forgets the resource file fails
     // the Linux and macOS jobs too, not only the Windows one.
     let version = std::env::var("CARGO_PKG_VERSION").expect("cargo sets it");
-    check_version_matches(&rc, &version);
+    check_version_matches(&rc, &packaging.join("suramak.manifest"), &version);
 
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
@@ -113,12 +113,12 @@ fn windows_resources() {
         .unwrap_or_else(|err| panic!("M14b: cannot embed the Windows resources: {err}"));
 }
 
-/// Asserts that `suramak.rc` states the same version as Cargo.
+/// Asserts that `suramak.rc` and `suramak.manifest` state the same version as Cargo.
 ///
-/// Checked: `FILEVERSION a,b,c,0` (the numeric form Windows compares) and the
-/// `"FileVersion"` / `"ProductVersion"` strings. A mismatch names the lines to
-/// edit.
-fn check_version_matches(rc: &std::path::Path, version: &str) {
+/// Checked: `FILEVERSION a,b,c,0` (the numeric form Windows compares), the
+/// `"FileVersion"` / `"ProductVersion"` strings, and `suramak.manifest`'s
+/// `version="a.b.c.0"` attribute. A mismatch names the file and value to edit.
+fn check_version_matches(rc: &std::path::Path, manifest: &std::path::Path, version: &str) {
     let text = std::fs::read_to_string(rc)
         .unwrap_or_else(|err| panic!("M14b: cannot read {}: {err}", rc.display()));
     // RC ignores runs of whitespace and the file aligns its columns, so compare a
@@ -146,4 +146,13 @@ fn check_version_matches(rc: &std::path::Path, version: &str) {
              (CARGO_PKG_VERSION = {version}). Update the VERSIONINFO block."
         );
     }
+
+    let manifest_text = std::fs::read_to_string(manifest)
+        .unwrap_or_else(|err| panic!("M14b: cannot read {}: {err}", manifest.display()));
+    let manifest_needle = format!("version=\"{major}.{minor}.{patch}.0\"");
+    assert!(
+        manifest_text.contains(&manifest_needle),
+        "M14b: packaging/windows/suramak.manifest is out of date — expected {manifest_needle:?} \
+         (CARGO_PKG_VERSION = {version}). Update <assemblyIdentity>."
+    );
 }

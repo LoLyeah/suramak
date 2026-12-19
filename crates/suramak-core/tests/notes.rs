@@ -62,6 +62,7 @@ fn cfg_for(base_url: &str) -> PolishSettings {
         base_url: base_url.to_string(),
         model: "mock-model".to_string(),
         send_audio: false,
+        ..PolishSettings::default()
     }
 }
 
@@ -141,14 +142,20 @@ where
     (format!("http://{addr}/v1"), seen)
 }
 
-/// The user message's JSON payload.
+/// The user message's JSON payload inside the `<transcript_data>` fence.
 fn payload(request: &str) -> serde_json::Value {
     let at = request.find("\r\n\r\n").expect("headers") + 4;
     let body: serde_json::Value = serde_json::from_str(request[at..].trim_end()).expect("JSON");
     let content = body["messages"][1]["content"]
         .as_str()
         .expect("a string user content");
-    serde_json::from_str(content).expect("the payload JSON")
+    let inner = content
+        .strip_prefix(suramak_core::notes::TRANSCRIPT_DATA_OPEN)
+        .expect("prompt-injection open fence")
+        .strip_suffix(suramak_core::notes::TRANSCRIPT_DATA_CLOSE)
+        .expect("prompt-injection close fence")
+        .trim();
+    serde_json::from_str(inner).expect("the payload JSON")
 }
 
 /// A reply with one real citation and one fabricated one.
@@ -247,7 +254,7 @@ fn action_items_request_carries_the_segments_and_strips_a_fabricated_time() {
             prompt.contains("action item"),
             "the Action items prompt ran"
         );
-        assert!(prompt.contains("Unassigned"));
+        assert!(prompt.contains(suramak_core::notes::UNSPECIFIED));
         assert_eq!(payload(&seen[0])["segments"].as_array().unwrap().len(), 3);
     });
 }

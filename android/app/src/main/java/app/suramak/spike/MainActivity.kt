@@ -184,6 +184,14 @@ class MainActivity : GameActivity() {
     private var pendingVoiceNote: PendingVoiceNote? = null
 
     /**
+     * M18.4 — a foreground record request (such as from the Quick Settings
+     * tile's `startActivityAndCollapse`) that arrived before window focus
+     * settled; flushed once on the next `onWindowFocusChanged(true)` and
+     * cleared on `onStop()`.
+     */
+    private var pendingRecordStart = false
+
+    /**
      * M13g2 — the export the picker is currently placing. Set before the
      * `ACTION_CREATE_DOCUMENT` chooser opens; consumed by its result.
      */
@@ -524,6 +532,7 @@ class MainActivity : GameActivity() {
     }
 
     override fun onStop() {
+        pendingRecordStart = false
         logToRust("onStop")
         logSettle("onStop")
         // M24A: the watcher keeps scanning for a bounded 30 s window, then
@@ -1040,11 +1049,11 @@ class MainActivity : GameActivity() {
      */
     private fun startRecordingFromForeground() {
         if (!hasWindowFocus()) {
-            Toast.makeText(this, getString(R.string.mic_foreground_required), Toast.LENGTH_LONG)
-                .show()
-            logToRust("mic: start refused — the Activity does not have window focus")
+            pendingRecordStart = true
+            logToRust("mic: deferring start until the Activity receives window focus")
             return
         }
+        pendingRecordStart = false
         val model = ModelChoice.forJob(this, "auto")
         if (model == null) {
             Toast.makeText(this, getString(R.string.transcribe_no_model_body), Toast.LENGTH_LONG)
@@ -1126,6 +1135,10 @@ class MainActivity : GameActivity() {
         if (hasFocus) {
             root?.let { ViewCompat.requestApplyInsets(it) }
             pushCurrentInsets()
+            if (pendingRecordStart) {
+                pendingRecordStart = false
+                recordFromCompact()
+            }
         }
     }
 

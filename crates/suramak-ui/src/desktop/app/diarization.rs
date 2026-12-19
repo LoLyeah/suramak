@@ -40,6 +40,14 @@ pub struct RenameDraft {
     pub error: Option<String>,
 }
 
+/// M18.1: inline picker opened from a speaker badge to link it to a directory person.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkPicker {
+    pub speaker_id: u32,
+    pub new_name: String,
+    pub error: Option<String>,
+}
+
 impl RenameDraft {
     pub fn new(speaker: &Speaker) -> Self {
         Self {
@@ -86,6 +94,8 @@ pub struct DiarizationState {
     /// The speaker-count choice: `0` = Auto, `2..=6` explicit.
     pub count: u8,
     pub rename: Option<RenameDraft>,
+    /// M18.1: explicit "Link to person…" picker state for one speaker.
+    pub link_picker: Option<LinkPicker>,
     /// The delete affordance's in-place confirm.
     pub confirm_delete: bool,
     /// The last operational message (a store refusal, a missing audio path).
@@ -103,6 +113,7 @@ impl Default for DiarizationState {
             job: JobState::Idle,
             count: 0,
             rename: None,
+            link_picker: None,
             confirm_delete: false,
             note: None,
         }
@@ -127,7 +138,7 @@ impl DiarizationState {
                 self.note = Some((err, true));
             }
         }
-        // A rename draft for a speaker that no longer exists must not linger.
+        // A rename draft or link picker for a speaker that no longer exists must not linger.
         if let (Some(draft), Some(view)) = (&self.rename, &self.view) {
             if !view
                 .speakers
@@ -135,6 +146,15 @@ impl DiarizationState {
                 .any(|speaker| speaker.speaker_id == draft.speaker_id)
             {
                 self.rename = None;
+            }
+        }
+        if let (Some(picker), Some(view)) = (&self.link_picker, &self.view) {
+            if !view
+                .speakers
+                .iter()
+                .any(|speaker| speaker.speaker_id == picker.speaker_id)
+            {
+                self.link_picker = None;
             }
         }
     }
@@ -241,6 +261,29 @@ impl DiarizationState {
         };
         self.rename = Some(RenameDraft::new(&speaker));
         true
+    }
+
+    /// M18.1: opens the explicit "Link to person…" picker for `speaker_id`.
+    pub fn begin_link(&mut self, speaker_id: u32) -> bool {
+        let Some(speaker) = self.speaker(speaker_id).cloned() else {
+            return false;
+        };
+        let suggested = if speaker.has_default_label() {
+            String::new()
+        } else {
+            speaker.label.clone()
+        };
+        self.link_picker = Some(LinkPicker {
+            speaker_id,
+            new_name: suggested,
+            error: None,
+        });
+        true
+    }
+
+    /// Closes the link picker without making any link.
+    pub fn cancel_link(&mut self) {
+        self.link_picker = None;
     }
 
     /// Applies the runner's lane status to the visible state.

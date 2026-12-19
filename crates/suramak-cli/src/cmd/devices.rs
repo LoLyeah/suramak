@@ -21,9 +21,19 @@ pub fn run() -> Result<()> {
                     }
                 }
             }
-            println!(
-                "(system audio taps: `System audio` in the app's Settings, macOS builds only)"
-            );
+            if capture::system_audio_available() && capture::app_audio_available() {
+                println!(
+                    "(system audio & per-app capture: available via `System audio` / \
+                     `Only an app…` in Settings)"
+                );
+            } else if capture::system_audio_available() {
+                println!(
+                    "(system audio capture: available via `System audio` in Settings; \
+                     per-app capture is macOS-only)"
+                );
+            } else {
+                println!("(system audio capture: not supported on this platform)");
+            }
             Ok(())
         }
         Err(AsrError::CaptureUnsupported) => {

@@ -26,7 +26,7 @@ pub enum ModelsCmd {
     List,
     /// Download a model from HuggingFace and verify its pinned sha256
     Download {
-        /// Model id: tiny, base, small, turbo-q5-0, turbo-q8-0, turbo, parakeet
+        /// Model id: whisper (tiny..turbo), parakeet, or local SLM (qwen2.5-1.5b-q4, qwen3-1.7b-q4, qwen2.5-3b-q4)
         id: String,
         /// Also download + extract the official Core ML encoder package (ANE tier)
         #[arg(long)]
@@ -34,7 +34,7 @@ pub enum ModelsCmd {
     },
     /// Delete an installed model file (and its Core ML encoder package when unshared)
     Remove {
-        /// Model id: tiny, base, small, turbo-q5-0, turbo-q8-0, turbo, parakeet
+        /// Model id: whisper (tiny..turbo), parakeet, or local SLM
         id: String,
     },
 }
@@ -108,6 +108,33 @@ fn list() -> Result<()> {
         parakeet.dir_name,
         parakeet.languages.join(", ")
     );
+
+    // M17.2: Pinned optional local SLM GGUFs.
+    let slm_dir = paths::slm_models_dir()?;
+    println!();
+    println!("Local Polish models (optional, Apache-2.0):");
+    println!("  slm dir: {}", slm_dir.display());
+    println!(
+        "  {:<18} {:>10} {:>10} {:<10} {:<10} ROLE",
+        "ID", "SIZE", "MIN RAM", "LICENSE", "INSTALLED"
+    );
+    for slm in models::SLM_MODELS {
+        let state = match models::slm_file_state(&slm_dir, slm) {
+            models::ModelFileState::Verified => "yes",
+            models::ModelFileState::Partial => "partial",
+            models::ModelFileState::WrongSize => "corrupt",
+            models::ModelFileState::Absent => "-",
+        };
+        println!(
+            "  {:<18} {:>10} {:>10} {:<10} {:<10} {}",
+            slm.id,
+            human_size(slm.size_bytes),
+            human_size(slm.min_ram_bytes),
+            slm.license,
+            state,
+            slm.role
+        );
+    }
     Ok(())
 }
 
@@ -117,6 +144,12 @@ fn download_model(id: &str, with_encoder: bool) -> Result<()> {
             println!("{id}: `--encoder` applies to whisper models only (ignored)");
         }
         return download_parakeet();
+    }
+    if let Some(slm) = models::slm_by_id(id) {
+        if with_encoder {
+            println!("{id}: `--encoder` applies to whisper models only (ignored)");
+        }
+        return download_slm(slm);
     }
     let info = find_model(id)?;
     paths::ensure_dirs()?;
@@ -221,6 +254,43 @@ fn download_parakeet() -> Result<()> {
     Ok(())
 }
 
+/// Downloads a pinned optional local SLM GGUF into `slm_models_dir()` (M17.2).
+fn download_slm(slm: &'static models::SlmModelInfo) -> Result<()> {
+    paths::ensure_dirs()?;
+    let slm_dir = paths::slm_models_dir()?;
+    let dest = models::slm_path(&slm_dir, slm);
+    if models::slm_file_state(&slm_dir, slm) == models::ModelFileState::Verified
+        && download::verify_sha256(&dest, slm.sha256).is_ok()
+    {
+        println!(
+            "{} already installed (sha256 {}… verified): {}",
+            slm.id,
+            &slm.sha256[..12],
+            dest.display()
+        );
+        return Ok(());
+    }
+
+    let mirror = std::env::var("SURAMAK_HF_MIRROR").is_ok();
+    let url = models::slm_url(slm, mirror);
+    println!(
+        "downloading {} ({}, {})",
+        slm.id,
+        human_size(slm.size_bytes),
+        slm.license
+    );
+    println!("  from {url}");
+    println!("  to   {}", dest.display());
+    let path = models::download_slm_with_progress(slm, &slm_dir, mirror, &mut |_, _| true)?;
+    println!(
+        "{} downloaded, sha256 verified ({}): {}",
+        slm.id,
+        human_size(slm.size_bytes),
+        path.display()
+    );
+    Ok(())
+}
+
 /// Downloads + extracts the Core ML encoder package for `info` (idempotent).
 fn download_encoder(info: &'static models::ModelInfo, models_dir: &Path) -> Result<()> {
     let package = info.encoder.ok_or_else(|| {
@@ -276,6 +346,9 @@ fn download_encoder(info: &'static models::ModelInfo, models_dir: &Path) -> Resu
 fn remove(id: &str) -> Result<()> {
     if models::find_parakeet(id).is_some() {
         return remove_parakeet();
+    }
+    if let Some(slm) = models::slm_by_id(id) {
+        return remove_slm(slm);
     }
     let info = find_model(id)?;
     let models_dir = paths::models_dir()?;
@@ -341,7 +414,29 @@ fn remove_parakeet() -> Result<()> {
     Ok(())
 }
 
+/// Removes an installed optional local SLM GGUF and any `.part` file (M17.2).
+fn remove_slm(slm: &'static models::SlmModelInfo) -> Result<()> {
+    let slm_dir = paths::slm_models_dir()?;
+    let dest = models::slm_path(&slm_dir, slm);
+    let removed = models::remove_slm_files(&slm_dir, slm)?;
+    if removed == 0 {
+        println!("{} is not installed ({})", slm.id, dest.display());
+    } else {
+        println!("removed {} ({} file(s))", dest.display(), removed);
+    }
+    Ok(())
+}
+
 fn find_model(id: &str) -> Result<&'static models::ModelInfo> {
-    models::find_model(id)
-        .ok_or_else(|| anyhow::anyhow!("unknown model '{id}' (available: {})", model_ids()))
+    let slm_ids = models::SLM_MODELS
+        .iter()
+        .map(|m| m.id)
+        .collect::<Vec<_>>()
+        .join(", ");
+    models::find_model(id).ok_or_else(|| {
+        anyhow::anyhow!(
+            "unknown model '{id}' (whisper: {}; local SLM: {slm_ids})",
+            model_ids()
+        )
+    })
 }

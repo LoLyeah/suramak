@@ -3,6 +3,7 @@ package app.suramak.mic
 import android.Manifest
 import android.app.ActivityManager
 import android.app.Service
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -17,6 +18,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.service.quicksettings.TileService
 import android.util.Log
 import app.suramak.spike.R
 import app.suramak.transcribe.ModelChoice
@@ -213,6 +215,7 @@ class RecordingService : Service() {
         active = true
         running = true
         startedDevice = reply.optString("input_device")
+        requestTileRefresh()
         startTicker()
         return START_NOT_STICKY
     }
@@ -230,6 +233,7 @@ class RecordingService : Service() {
         active = false
         val reply = MicBridge.stop(reason)
         running = false
+        requestTileRefresh()
         cleanup()
         stopForeground(STOP_FOREGROUND_REMOVE)
         postOutcome(reply, reason)
@@ -241,6 +245,7 @@ class RecordingService : Service() {
         if (!active) return
         active = false
         running = false
+        requestTileRefresh()
         cleanup()
         stopForeground(STOP_FOREGROUND_REMOVE)
         val reason = status.optJSONObject("last_stop")?.optString("reason")
@@ -492,11 +497,24 @@ class RecordingService : Service() {
         }
     }
 
+    /** Asks SystemUI to re-bind the Quick Settings tile when capture state changes. */
+    private fun requestTileRefresh() {
+        try {
+            TileService.requestListeningState(
+                this,
+                ComponentName(this, SuramakTileService::class.java),
+            )
+        } catch (t: Throwable) {
+            Log.d(TAG, "could not refresh quick settings tile", t)
+        }
+    }
+
     companion object {
         private const val TAG = "SuramakMic"
-        private const val ACTION_START = "app.suramak.mic.START"
-        private const val ACTION_STOP = "app.suramak.mic.STOP"
-        private const val EXTRA_FOREGROUND = "app.suramak.mic.FOREGROUND"
+        const val ACTION_START = "app.suramak.mic.START"
+        const val ACTION_STOP = "app.suramak.mic.STOP"
+        const val ACTION_OPEN = "app.suramak.mic.OPEN"
+        const val EXTRA_FOREGROUND = "app.suramak.mic.FOREGROUND"
         private const val TICK_MS = 1_000L
         private const val WAKE_TAG = "suramak:mic"
         private const val MAX_WAKE_MS = 2 * 60 * 60 * 1000L
@@ -535,12 +553,14 @@ class RecordingService : Service() {
             }
         }
 
+        /** Builds the shared Stop service intent used by notifications and the QS tile. */
+        fun stopIntent(context: Context): Intent =
+            Intent(context, RecordingService::class.java).setAction(ACTION_STOP)
+
         /** The notification/button Stop: a normal service command. */
         fun stop(context: Context) {
             try {
-                context.startService(
-                    Intent(context, RecordingService::class.java).setAction(ACTION_STOP),
-                )
+                context.startService(stopIntent(context))
             } catch (t: Throwable) {
                 Log.e(TAG, "could not tell the recording service to stop", t)
             }

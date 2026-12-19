@@ -88,9 +88,104 @@ pub fn run() -> Result<()> {
         println!("  (none — run `suramak-cli models download tiny`)");
     }
 
+    #[cfg(windows)]
+    print_windows_checks(&data);
+
     print_engines(&models_dir);
+    print_local_polish();
     println!("ok");
     Ok(())
+}
+
+/// M17.2: optional local SLM models directory, installed GGUFs, and runtime binary.
+fn print_local_polish() {
+    println!("local polish:");
+    match paths::slm_models_dir() {
+        Ok(slm_dir) => {
+            println!("  slm dir:    {}", slm_dir.display());
+            let mut installed = 0usize;
+            for slm in models::SLM_MODELS {
+                let path = models::slm_path(&slm_dir, slm);
+                match models::slm_file_state(&slm_dir, slm) {
+                    models::ModelFileState::Verified => {
+                        installed += 1;
+                        println!(
+                            "  - {} ({}, id {}, size ok)",
+                            path.display(),
+                            human_size(slm.size_bytes),
+                            slm.id
+                        );
+                    }
+                    models::ModelFileState::Partial => {
+                        println!(
+                            "  - {} (id {}, PARTIAL — resume with `suramak-cli models download {}`)",
+                            path.display(),
+                            slm.id,
+                            slm.id
+                        );
+                    }
+                    models::ModelFileState::WrongSize => {
+                        println!(
+                            "  - {} (id {}, SIZE MISMATCH — re-download with `suramak-cli models download {}`)",
+                            path.display(),
+                            slm.id,
+                            slm.id
+                        );
+                    }
+                    models::ModelFileState::Absent => {}
+                }
+            }
+            if installed == 0 {
+                println!(
+                    "  models:     (none — optional; run `suramak-cli models download qwen2.5-1.5b-q4`)"
+                );
+            }
+        }
+        Err(err) => println!("  slm dir:    unavailable ({err})"),
+    }
+    match suramak_core::local_slm::discover_runtime_binary() {
+        Some(bin) => println!("  runtime:    found at {}", bin.display()),
+        None => println!(
+            "  runtime:    not installed — set SURAMAK_SLM_BIN or place llama-cli/suramak-slm next to suramak"
+        ),
+    }
+}
+
+#[cfg(windows)]
+fn print_windows_checks(data_dir: &std::path::Path) {
+    if paths::is_onedrive_managed(data_dir) {
+        println!(
+            "  WARNING:    database/data directory is under OneDrive ({}) — SQLite locks and \
+             large model files should stay on a local non-synced path (e.g. %LOCALAPPDATA%\\Suramak \
+             or SURAMAK_DATA_DIR)",
+            data_dir.display()
+        );
+    }
+    match suramak_asr::capture::list_input_devices_detailed() {
+        Ok(devices) if devices.is_empty() => {
+            println!(
+                "  microphone: no capture devices detected — connect a microphone and allow \
+                 desktop app access in Windows Settings (ms-settings:privacy-microphone)"
+            );
+        }
+        Ok(devices) => {
+            println!("  microphone: {} capture device(s) detected", devices.len());
+        }
+        Err(suramak_asr::AsrError::CaptureUnsupported) => {
+            println!("  microphone: capture support not compiled into this build");
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            if msg.contains("ms-settings:privacy-microphone") {
+                println!("  microphone: {msg}");
+            } else {
+                println!(
+                    "  microphone: {msg} — check Windows microphone privacy settings \
+                     (ms-settings:privacy-microphone)"
+                );
+            }
+        }
+    }
 }
 
 /// The engine stack: compiled whisper.cpp backends, the Core ML tier, encoder
@@ -137,6 +232,15 @@ fn print_engines(models_dir: &std::path::Path) {
         }
     );
 
+    #[cfg(target_os = "macos")]
+    print_encoder_pairing(models_dir);
+
+    print_parakeet(models_dir);
+    print_speech_transcriber();
+}
+
+#[cfg(target_os = "macos")]
+fn print_encoder_pairing(models_dir: &std::path::Path) {
     println!("  encoder pairing:");
     let mut paired_any = false;
     let mut known_dirs: Vec<String> = Vec::new();
@@ -193,9 +297,6 @@ fn print_engines(models_dir: &std::path::Path) {
             println!("    - {orphan}: unpaired (no installed model looks for this directory)");
         }
     }
-
-    print_parakeet(models_dir);
-    print_speech_transcriber();
 }
 
 /// The "Fast engine (experimental)" setting (OFF when settings are missing).

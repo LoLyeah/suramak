@@ -20,8 +20,12 @@
 //! endpoint errors — the **whole run fails**, the transcript is left exactly as
 //! it was and the raw backend/reply error is shown. There is no partial apply.
 
+use std::path::Path;
+
+use suramak_core::local_slm::check_ram_fit;
+use suramak_core::models::{slm_by_id, slm_file_state, ModelFileState, SlmModelInfo};
 use suramak_core::polish::{AudioRequest, PolishOutcome};
-use suramak_core::settings::Settings;
+use suramak_core::settings::{PolishBackendKind, Settings};
 use suramak_core::transcript::Transcript;
 
 use super::{AppState, Effect};
@@ -53,6 +57,12 @@ pub fn polish_config(settings: &Settings, key_present: bool) -> Result<PolishCon
     let Some(polish) = &settings.polish else {
         return Err(POLISH_SETUP_NOTE.to_string());
     };
+    if polish.backend == PolishBackendKind::LocalSlm {
+        return Err(
+            "local polish backend is selected — refusing to contact a remote endpoint (no automatic fallback)"
+                .to_string(),
+        );
+    }
     let base_url = polish.base_url.trim();
     if base_url.is_empty() {
         return Err(POLISH_SETUP_NOTE.to_string());
@@ -73,6 +83,84 @@ or set SURAMAK_OPENAI_API_KEY on Linux"
             model.to_string()
         },
     })
+}
+
+/// M17.2: validates local SLM readiness when `PolishBackendKind::LocalSlm` is
+/// selected. Never inspects remote `base_url` or API key (zero fallback).
+pub fn local_polish_gate(
+    settings: &Settings,
+    slm_dir: &Path,
+    host_ram_bytes: u64,
+    runtime_available: bool,
+) -> Result<&'static SlmModelInfo, String> {
+    let Some(polish) = &settings.polish else {
+        return Err(POLISH_SETUP_NOTE.to_string());
+    };
+    if polish.backend != PolishBackendKind::LocalSlm {
+        return Err("local polish backend is not selected in Settings".to_string());
+    }
+    let model_id = polish
+        .local_model_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| {
+            "no local polish model selected — choose and download one in Settings or Models"
+                .to_string()
+        })?;
+    let model = slm_by_id(model_id).ok_or_else(|| {
+        format!("unknown local polish model '{model_id}' — select a pinned model in Settings")
+    })?;
+    match slm_file_state(slm_dir, model) {
+        ModelFileState::Verified => {}
+        ModelFileState::Absent => {
+            return Err(format!(
+                "local model '{}' is not downloaded yet — install it in Models (no remote fallback)",
+                model.display_name
+            ));
+        }
+        ModelFileState::Partial => {
+            return Err(format!(
+                "local model '{}' download is incomplete — resume it in Models",
+                model.display_name
+            ));
+        }
+        ModelFileState::WrongSize => {
+            return Err(format!(
+                "local model '{}' on disk has an unexpected size — remove and re-download it in Models",
+                model.display_name
+            ));
+        }
+    }
+    check_ram_fit(model, host_ram_bytes).map_err(|err| err.to_string())?;
+    if !runtime_available {
+        return Err(
+            "local SLM runtime binary not found — set SURAMAK_SLM_BIN or place suramak-slm / \
+             llama-cli next to suramak (no automatic remote fallback)"
+                .to_string(),
+        );
+    }
+    Ok(model)
+}
+
+/// M17.2: unified polish gate resolving whichever backend is explicitly chosen
+/// in `settings.polish` — never falling back between local and remote.
+pub fn polish_gate(
+    settings: &Settings,
+    key_present: bool,
+    slm_dir: &Path,
+    host_ram_bytes: u64,
+    runtime_available: bool,
+) -> Result<(), String> {
+    let Some(polish) = &settings.polish else {
+        return Err(POLISH_SETUP_NOTE.to_string());
+    };
+    match polish.backend {
+        PolishBackendKind::RemoteEndpoint => polish_config(settings, key_present).map(|_| ()),
+        PolishBackendKind::LocalSlm => {
+            local_polish_gate(settings, slm_dir, host_ram_bytes, runtime_available).map(|_| ())
+        }
+    }
 }
 
 /// M11: the note when audio-aware polish is on but the transcript has no audio
@@ -410,6 +498,7 @@ mod tests {
                 base_url: base_url.to_string(),
                 model: model.to_string(),
                 send_audio: false,
+                ..PolishSettings::default()
             }),
             ..Settings::default()
         }
@@ -427,6 +516,7 @@ mod tests {
                 base_url: "   ".to_string(),
                 model: "m".to_string(),
                 send_audio: false,
+                ..PolishSettings::default()
             }),
             ..Settings::default()
         };
@@ -435,6 +525,38 @@ mod tests {
         let settings = settings_with_polish("http://localhost:9/v1", "m");
         let err = polish_config(&settings, false).unwrap_err();
         assert!(err.contains("API key"), "unexpected: {err}");
+    }
+
+    #[test]
+    fn polish_gate_enforces_zero_fallback_between_local_and_remote() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("suramak-polish-gate-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&temp_dir);
+
+        // Local selected with valid remote URL + key present: MUST refuse when
+        // local model is absent, never falling back to remote.
+        let local_settings = Settings {
+            polish: Some(PolishSettings {
+                base_url: "https://api.openai.com/v1".to_string(),
+                model: "gpt-4o-mini".to_string(),
+                send_audio: false,
+                backend: PolishBackendKind::LocalSlm,
+                local_model_id: Some("qwen2.5-1.5b-q4".to_string()),
+                local_translation_enabled: false,
+            }),
+            ..Settings::default()
+        };
+        assert!(polish_config(&local_settings, true).is_err());
+        let err = polish_gate(&local_settings, true, &temp_dir, 16_000_000_000, true).unwrap_err();
+        assert!(err.contains("not downloaded"), "unexpected: {err}");
+
+        // Remote selected without API key: MUST refuse even if runtime & RAM are fine.
+        let remote_settings = settings_with_polish("https://api.openai.com/v1", "gpt-4o-mini");
+        let err =
+            polish_gate(&remote_settings, false, &temp_dir, 16_000_000_000, true).unwrap_err();
+        assert!(err.contains("API key"), "unexpected: {err}");
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
     #[test]
@@ -901,11 +1023,17 @@ mod tests {
         let root =
             std::env::temp_dir().join(format!("suramak-ui-polish-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&root).expect("temp root");
+        let previous_data = std::env::var_os("SURAMAK_DATA_DIR");
         let previous_xdg = std::env::var_os("XDG_DATA_HOME");
         let previous_key = std::env::var_os("SURAMAK_OPENAI_API_KEY");
+        std::env::set_var("SURAMAK_DATA_DIR", &root);
         std::env::set_var("XDG_DATA_HOME", &root);
         std::env::set_var("SURAMAK_OPENAI_API_KEY", "test-key");
         let out = f(&root);
+        match previous_data {
+            Some(value) => std::env::set_var("SURAMAK_DATA_DIR", value),
+            None => std::env::remove_var("SURAMAK_DATA_DIR"),
+        }
         match previous_xdg {
             Some(value) => std::env::set_var("XDG_DATA_HOME", value),
             None => std::env::remove_var("XDG_DATA_HOME"),

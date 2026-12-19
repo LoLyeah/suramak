@@ -39,6 +39,34 @@ fn pick_save_dest(_suggested: &str) -> Option<PathBuf> {
     None
 }
 
+/// macOS/Windows: native save dialog (rfd) for a PNG quote card, defaulting to
+/// `~/Pictures/Suramak/` (or `~/Pictures/` when the subfolder does not yet exist).
+/// Linux: `None` — the path field is the destination affordance there.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn pick_quote_card_dest(suggested: &std::path::Path) -> Option<PathBuf> {
+    let mut dialog = rfd::FileDialog::new()
+        .set_title("Save quote card (PNG)")
+        .add_filter("PNG image", &["png"]);
+    if let Some(name) = suggested.file_name().and_then(|n| n.to_str()) {
+        dialog = dialog.set_file_name(name);
+    }
+    if let Some(parent) = suggested.parent().filter(|p| p.is_dir()) {
+        dialog = dialog.set_directory(parent);
+    } else if let Some(parent) = suggested
+        .parent()
+        .and_then(|p| p.parent())
+        .filter(|p| p.is_dir())
+    {
+        dialog = dialog.set_directory(parent);
+    }
+    dialog.save_file()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn pick_quote_card_dest(_suggested: &std::path::Path) -> Option<PathBuf> {
+    None
+}
+
 /// Whether this build offers the native save dialog.
 const HAS_NATIVE_DIALOG: bool = cfg!(any(target_os = "macos", target_os = "windows"));
 
@@ -86,9 +114,15 @@ pub fn sheet(
                 .show(ui, |ui| {
                     ui.set_min_width(SHEET_WIDTH - tokens.space.l * 2.0);
                     ui.set_max_width(SHEET_WIDTH - tokens.space.l * 2.0);
-                    ui.vertical(|ui| {
-                        contents(ui, tokens, motion, state, effects);
-                    });
+                    let max_h = (ctx.content_rect().height() - 120.0).max(260.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("suramak-export-sheet-scroll")
+                        .max_height(max_h)
+                        .show(ui, |ui| {
+                            ui.vertical(|ui| {
+                                contents(ui, tokens, motion, state, effects);
+                            });
+                        });
                 });
         });
 
@@ -251,6 +285,167 @@ fn contents(
                 .color(tokens.ink_soft),
             );
         }
+    }
+
+    ui.add_space(tokens.space.m);
+    ui.separator();
+    ui.add_space(tokens.space.s);
+    quote_card_section(ui, tokens, motion, state, effects);
+}
+
+/// Emits [`Effect::SaveQuoteCard`] once the user confirms saving a quote card.
+/// Pure helper so unit tests verify confirmation vs cancellation directly.
+fn confirm_quote_card_save(state: &mut AppState, effects: &mut Vec<Effect>) -> bool {
+    let Some(transcript_id) = state.editor.as_ref().map(|e| e.transcript.id) else {
+        return false;
+    };
+    if state.quote_card.saving || state.quote_card.dest.as_os_str().is_empty() {
+        return false;
+    }
+    state.quote_card.saving = true;
+    state.quote_card.status = None;
+    effects.push(Effect::SaveQuoteCard {
+        transcript_id,
+        segment_idx: state.quote_card.segment_idx,
+        include_speakers: state.quote_card.include_speakers,
+        dark_theme: state.quote_card.dark_theme,
+        dest: state.quote_card.dest.clone(),
+    });
+    true
+}
+
+/// M18.2: local quote-card PNG export (1200 px wide, auto height).
+/// Nothing is written until the user clicks "Save PNG"; cancelling the save
+/// dialog writes nothing and never leaves a spinner running.
+fn quote_card_section(
+    ui: &mut egui::Ui,
+    tokens: &Tokens,
+    motion: &Motion,
+    state: &mut AppState,
+    effects: &mut Vec<Effect>,
+) {
+    ui.label(
+        egui::RichText::new("Quote card (PNG)")
+            .font(egui::FontId::new(15.0, crate::theme::serif_family()))
+            .color(tokens.ink),
+    );
+    let target_desc = match state.quote_card.segment_idx {
+        Some(idx) => format!("Segment {} · 1200 px wide, auto height", idx + 1),
+        None => "Active segment · 1200 px wide, auto height".to_string(),
+    };
+    ui.label(
+        egui::RichText::new(target_desc)
+            .size(11.0)
+            .color(tokens.ink_soft),
+    );
+    ui.add_space(tokens.space.xs);
+
+    let speaker_toggle = ui.checkbox(
+        &mut state.quote_card.include_speakers,
+        "Include speaker attribution",
+    );
+    if speaker_toggle.changed() {
+        state.quote_card.status = None;
+    }
+
+    ui.add_space(tokens.space.xs);
+    let mut dark = state.quote_card.dark_theme;
+    let theme_options = [(false, "Light"), (true, "Dark")];
+    if controls::segmented(
+        ui,
+        tokens,
+        motion,
+        "quote-card-theme",
+        &mut dark,
+        &theme_options,
+    ) {
+        state.quote_card.dark_theme = dark;
+        state.quote_card.status = None;
+    }
+
+    ui.add_space(tokens.space.s);
+    ui.label(
+        egui::RichText::new("Image destination")
+            .size(12.0)
+            .color(tokens.ink_soft),
+    );
+    ui.add_space(tokens.space.xs);
+    let mut dest_str = state.quote_card.dest.to_string_lossy().into_owned();
+    let width = ui.available_width();
+    let edit = ui.add_sized(
+        [width, 24.0],
+        egui::TextEdit::singleline(&mut dest_str)
+            .hint_text("quote-card.png")
+            .text_color(tokens.ink),
+    );
+    if edit.changed() {
+        state.quote_card.dest = PathBuf::from(dest_str);
+        state.quote_card.status = None;
+    }
+
+    ui.add_space(tokens.space.s);
+    ui.horizontal(|ui| {
+        if HAS_NATIVE_DIALOG {
+            let save_as = controls::button(
+                ui,
+                tokens,
+                motion,
+                "quote-card-save-as",
+                "Save as…",
+                Tier::Secondary,
+                !state.quote_card.saving,
+            );
+            if save_as.clicked() {
+                if let Some(path) = pick_quote_card_dest(&state.quote_card.dest) {
+                    state.quote_card.dest = path;
+                    state.quote_card.status = None;
+                }
+            }
+            ui.add_space(tokens.space.s);
+        }
+        let can_save = state.editor.is_some()
+            && !state.quote_card.saving
+            && !state.quote_card.dest.as_os_str().is_empty();
+        let save_btn = controls::button(
+            ui,
+            tokens,
+            motion,
+            "quote-card-save",
+            if state.quote_card.saving {
+                "Saving…"
+            } else {
+                "Save PNG"
+            },
+            Tier::Primary,
+            can_save,
+        );
+        if save_btn.clicked() {
+            confirm_quote_card_save(state, effects);
+        }
+    });
+
+    ui.add_space(tokens.space.xs);
+    if state.quote_card.saving {
+        ui.label(
+            egui::RichText::new("Rendering quote card locally…")
+                .size(11.0)
+                .color(tokens.ink_soft),
+        );
+    } else if let Some(status) = &state.quote_card.status {
+        let color = if status.starts_with("Failed") {
+            tokens.record_red_text
+        } else {
+            tokens.ink_soft
+        };
+        ui.label(egui::RichText::new(status).size(11.0).color(color));
+    } else {
+        ui.label(
+            egui::RichText::new(
+                "Local PNG only — nothing is uploaded or written until you confirm Save PNG.",
+            )
+            .size(11.0)
+            .color(tokens.ink_soft),
+        );
     }
 }
 
@@ -637,5 +832,70 @@ mod tests {
         );
         // And it settles exactly at 1.
         assert_eq!(frame(&ctx, 5.0, true), 1.0);
+    }
+
+    #[test]
+    fn quote_card_section_emits_effect_only_on_explicit_confirm() {
+        let mut state = AppState::new();
+        let mut effects = Vec::new();
+        // Without an open transcript, confirmation is a no-op and leaves saving false.
+        assert!(!confirm_quote_card_save(&mut state, &mut effects));
+        assert!(!state.quote_card.saving);
+        assert!(effects.is_empty());
+
+        let transcript = suramak_core::transcript::Transcript::new(
+            "Rapat Tim".to_string(),
+            suramak_core::transcript::Source::File {
+                name: "rapat.wav".to_string(),
+            },
+            "small".to_string(),
+            Some("id".to_string()),
+            None,
+            vec![suramak_core::transcript::Segment {
+                idx: 0,
+                start_ms: 0,
+                end_ms: 4_000,
+                text: "Halo semua.".to_string(),
+            }],
+        );
+        let transcript_id = transcript.id;
+        state.editor = Some(super::super::Editor::open(transcript));
+        state.quote_card.segment_idx = Some(0);
+        state.quote_card.include_speakers = true;
+        state.quote_card.dark_theme = false;
+        state.quote_card.dest = PathBuf::from("rapat-quote.png");
+
+        // Rendering passively (e.g. user opens sheet or cancels Save as…) emits nothing.
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        let tokens = crate::theme::tokens(crate::theme::AppTheme::Light);
+        let motion = Motion::new(true);
+        state.export.open = true;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            sheet(
+                ctx,
+                &tokens,
+                &motion,
+                &mut state,
+                &mut effects,
+                Rect::from_min_size(pos2(20.0, 20.0), egui::vec2(100.0, 28.0)),
+            );
+        });
+        assert!(effects.is_empty());
+        assert!(!state.quote_card.saving);
+
+        // Explicit confirmation emits one SaveQuoteCard effect with exact options.
+        assert!(confirm_quote_card_save(&mut state, &mut effects));
+        assert!(state.quote_card.saving);
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::SaveQuoteCard {
+                transcript_id: id,
+                segment_idx: Some(0),
+                include_speakers: true,
+                dark_theme: false,
+                dest,
+            }] if *id == transcript_id && dest == &PathBuf::from("rapat-quote.png")
+        ));
     }
 }

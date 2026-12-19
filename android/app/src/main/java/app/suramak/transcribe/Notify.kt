@@ -38,9 +38,9 @@ object Notify {
 
     const val ACTION_CANCEL = "app.suramak.transcribe.CANCEL"
     const val ACTION_OPEN_TRANSCRIPT = "app.suramak.transcribe.OPEN_TRANSCRIPT"
-    const val ACTION_STOP_RECORDING = "app.suramak.mic.STOP"
+    const val ACTION_STOP_RECORDING = RecordingService.ACTION_STOP
     const val ACTION_QUIT = "app.suramak.ui.QUIT"
-    const val ACTION_OPEN_RECORDING = "app.suramak.mic.OPEN"
+    const val ACTION_OPEN_RECORDING = RecordingService.ACTION_OPEN
     const val EXTRA_KEY = "app.suramak.transcribe.KEY"
     const val EXTRA_TRANSCRIPT_ID = "app.suramak.transcribe.TRANSCRIPT_ID"
     /** M22B: the page the voice-note notification is showing (0-based). */
@@ -211,7 +211,7 @@ object Notify {
         val stop = PendingIntent.getService(
             context,
             RECORDING_ID,
-            Intent(context, RecordingService::class.java).setAction(ACTION_STOP_RECORDING),
+            RecordingService.stopIntent(context),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
         builder.addAction(

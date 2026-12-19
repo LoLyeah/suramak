@@ -152,7 +152,7 @@ pub fn download_with_progress_checked(
         return Err(err);
     }
 
-    std::fs::rename(&part_path, dest)?;
+    crate::fs_util::rename_with_retry(&part_path, dest)?;
     info!("download complete: {}", dest.display());
     Ok(())
 }
@@ -575,10 +575,10 @@ pub fn extract_zip(zip_path: &Path, dest_dir: &Path) -> Result<(), SuramakError>
     match extract_entries(&mut archive, &prefix, &tmp, MAX_EXTRACTED_BYTES) {
         Ok((files, skipped)) => {
             debug!("extracted {files} files (skipped {skipped} foreign entries)");
-            if dest_dir.exists() {
-                std::fs::remove_dir_all(dest_dir)?;
+            if let Err(err) = crate::fs_util::replace_dir_atomic(&tmp, dest_dir) {
+                let _ = std::fs::remove_dir_all(&tmp);
+                return Err(err.into());
             }
-            std::fs::rename(&tmp, dest_dir)?;
             Ok(())
         }
         Err(err) => {

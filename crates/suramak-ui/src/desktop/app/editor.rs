@@ -24,8 +24,7 @@ use std::time::Instant;
 use egui::{pos2, vec2, Align2, CornerRadius, FontFamily, FontId, Rect, Stroke, StrokeKind, Vec2};
 
 use suramak_core::diagnostics::{diagnose, Level, SubtitleLimits};
-use suramak_playback::segment_index_at;
-use suramak_playback::Peaks;
+use suramak_playback::{segment_index_at, PeakPyramid, Peaks};
 
 use super::speakers;
 use crate::app::controls::{self, Tier};
@@ -34,7 +33,9 @@ use crate::theme::{self, Tokens};
 
 use super::polish::{PolishState, POLISH_SETUP_NOTE};
 use super::views::{pane_caption, PANE_PAD_X};
-use super::{count_noun, export, format_transport, notes, AppState, Effect};
+use super::{
+    count_noun, export, format_transport, notes, AppState, BoundaryDrag, BoundarySide, Effect,
+};
 
 /// The deck band's height (workorder §3: ~96 px).
 pub const DECK_HEIGHT: f32 = 96.0;
@@ -321,17 +322,27 @@ fn deck_band(
         motion::BASE,
     );
     let hint = state.playback.hint().map(str::to_string);
-    let peaks = state.strip_peaks();
+    let peaks = state.strip_peaks().cloned();
+    let pyramid = state.strip_pyramid().cloned();
     let transcript_id = state.editor.as_ref().map(|editor| editor.transcript.id);
+    let segments_snapshot = state
+        .editor
+        .as_ref()
+        .map(|editor| editor.transcript.segments.clone())
+        .unwrap_or_default();
+    let zoom = state.waveform_zoom;
+    let mut drag = state.boundary_drag;
     let mut seek_ms: Option<u32> = None;
+    let mut commit_boundary: Option<(u32, i64, i64)> = None;
     ui.scope_builder(egui::UiBuilder::new().max_rect(deck.waveform), |ui| {
-        let (rect, response) = ui.allocate_exact_size(deck.waveform.size(), egui::Sense::click());
+        let (rect, response) =
+            ui.allocate_exact_size(deck.waveform.size(), egui::Sense::click_and_drag());
         let can_seek = hint.is_none() && total_ms > 0;
         response.widget_info(|| {
             egui::WidgetInfo::labeled(
                 egui::WidgetType::Other,
                 can_seek,
-                "Waveform — click to seek",
+                "Waveform — click to seek, drag segment boundaries to adjust",
             )
         });
         if response.has_focus() {
@@ -342,9 +353,60 @@ fn deck_band(
                 StrokeKind::Outside,
             );
         }
+        let bars_rect = rect.shrink2(vec2(2.0, 2.0));
+        let hovered_hit = if total_ms > 0 {
+            response.hover_pos().and_then(|pos| {
+                find_boundary_hit(bars_rect, pos.x, &segments_snapshot, total_ms, zoom)
+            })
+        } else {
+            None
+        };
+        let drag_cancel = drag.is_some()
+            && (ui.input(|i| i.key_pressed(egui::Key::Escape)) || response.secondary_clicked());
+        if drag_cancel {
+            drag = None;
+        } else if response.drag_started_by(egui::PointerButton::Primary) && total_ms > 0 {
+            if let Some(pos) = response.interact_pointer_pos() {
+                if let Some((idx, side, start_ms, end_ms)) =
+                    find_boundary_hit(bars_rect, pos.x, &segments_snapshot, total_ms, zoom)
+                {
+                    drag = Some(BoundaryDrag {
+                        idx,
+                        side,
+                        preview_start_ms: start_ms,
+                        preview_end_ms: end_ms,
+                    });
+                }
+            }
+        }
+        if let Some(active_drag) = &mut drag {
+            if response.dragged_by(egui::PointerButton::Primary) && total_ms > 0 {
+                if let Some(pos) = response.interact_pointer_pos() {
+                    let target_ms = i64::from(waveform_ms_at_zoom(rect, pos.x, total_ms, zoom));
+                    if let Some((clamped_s, clamped_e)) = AppState::clamp_boundary_drag(
+                        &segments_snapshot,
+                        active_drag.idx,
+                        active_drag.side,
+                        target_ms,
+                        Some(i64::from(total_ms)),
+                    ) {
+                        active_drag.preview_start_ms = clamped_s;
+                        active_drag.preview_end_ms = clamped_e;
+                    }
+                }
+            }
+            if response.drag_stopped() {
+                commit_boundary = Some((
+                    active_drag.idx,
+                    active_drag.preview_start_ms,
+                    active_drag.preview_end_ms,
+                ));
+                drag = None;
+            }
+        }
         // M9b motion: the real peaks fade in once, on their first paint (base
         // token; a snap under Reduce Motion). No growth animation.
-        let peaks_fade = match (transcript_id, peaks) {
+        let peaks_fade = match (transcript_id, peaks.as_ref()) {
             (Some(id), Some(_)) => motion.arrive(
                 ui.ctx(),
                 egui::Id::new(("suramak-peaks-fade", id)),
@@ -359,18 +421,29 @@ fn deck_band(
             total_ms,
             drawn_ms,
             hint.as_deref(),
-            peaks,
+            peaks.as_ref(),
+            pyramid.as_ref(),
+            zoom,
+            &segments_snapshot,
+            drag,
+            hovered_hit.map(|(idx, side, _, _)| (idx, side)),
             peaks_fade,
         );
-        if response.hovered() && can_seek {
+        if drag.is_some() || hovered_hit.is_some() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        } else if response.hovered() && can_seek {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
-        if response.clicked() && can_seek {
+        if response.clicked() && can_seek && drag.is_none() && commit_boundary.is_none() {
             if let Some(pointer) = response.interact_pointer_pos() {
-                seek_ms = Some(waveform_ms_at(rect, pointer.x, total_ms));
+                seek_ms = Some(waveform_ms_at_zoom(rect, pointer.x, total_ms, zoom));
             }
         }
     });
+    state.boundary_drag = drag;
+    if let Some((idx, start_ms, end_ms)) = commit_boundary {
+        effects.extend(state.adjust_segment_boundary(idx, start_ms, end_ms));
+    }
     if let Some(ms) = seek_ms {
         effects.extend(state.seek_playback(ms));
     }
@@ -441,17 +514,33 @@ fn waveform_strip(
     drawn_ms: f32,
     unavailable: Option<&str>,
     peaks: Option<&Peaks>,
+    pyramid: Option<&PeakPyramid>,
+    zoom: (f32, f32),
+    segments: &[suramak_core::transcript::Segment],
+    drag: Option<BoundaryDrag>,
+    hovered_edge: Option<(u32, BoundarySide)>,
     peaks_fade: f32,
 ) {
     let painter = ui.painter();
     let bars = strip.shrink2(vec2(2.0, 2.0));
     let center_y = bars.center().y;
+    let z0 = zoom.0.clamp(0.0, 0.99);
+    let z1 = zoom.1.clamp(z0 + 0.01, 1.0);
 
     let max_half = (bars.height() * 0.5 - 3.0).max(3.0);
     let bar_width = 2.0;
     let pitch = 5.0;
 
-    match peaks {
+    let active_peaks = pyramid
+        .map(|p| {
+            let view_start = (z0 * total_ms as f32).round() as u32;
+            let view_end = (z1 * total_ms as f32).round() as u32;
+            let px_width = bars.width().max(1.0) as usize;
+            p.level_for_span(view_start, view_end, total_ms, px_width)
+        })
+        .or(peaks);
+
+    match active_peaks {
         Some(peaks) => {
             painter.hline(
                 bars.x_range(),
@@ -463,8 +552,10 @@ fn waveform_strip(
             while x + bar_width <= bars.right() {
                 // Each bar draws the envelope over the time span it covers (the
                 // normalized min/max of every bucket it touches).
-                let t0 = (x - bars.left()) / bars.width().max(1.0);
-                let t1 = (x + bar_width - bars.left()) / bars.width().max(1.0);
+                let local0 = (x - bars.left()) / bars.width().max(1.0);
+                let local1 = (x + bar_width - bars.left()) / bars.width().max(1.0);
+                let t0 = z0 + local0 * (z1 - z0);
+                let t1 = z0 + local1 * (z1 - z0);
                 let (min, max) = peaks.range(t0, t1);
                 if min != 0.0 || max != 0.0 {
                     let top = center_y - max.clamp(0.0, 1.0) * max_half;
@@ -504,6 +595,32 @@ fn waveform_strip(
         }
     }
 
+    // M16.7: subtle segment boundary ticks + live drag highlight.
+    if total_ms > 0 {
+        for seg in segments {
+            let (s_ms, e_ms) = match drag {
+                Some(d) if d.idx == seg.idx => (d.preview_start_ms, d.preview_end_ms),
+                _ => (seg.start_ms, seg.end_ms),
+            };
+            for (side, ms) in [(BoundarySide::Start, s_ms), (BoundarySide::End, e_ms)] {
+                let t = (ms as f32 / total_ms as f32).clamp(0.0, 1.0);
+                if t < z0 || t > z1 {
+                    continue;
+                }
+                let local_t = (t - z0) / (z1 - z0);
+                let x = waveform_axis_x(bars, local_t);
+                let active = drag.is_some_and(|d| d.idx == seg.idx && d.side == side)
+                    || hovered_edge == Some((seg.idx, side));
+                let stroke = if active {
+                    Stroke::new(2.0_f32, tokens.accent)
+                } else {
+                    Stroke::new(1.0_f32, tokens.hairline.gamma_multiply(0.6))
+                };
+                painter.vline(x, bars.y_range(), stroke);
+            }
+        }
+    }
+
     if let Some(hint) = unavailable {
         // M8 unavailable state: no playhead, the reason in words.
         painter.text(
@@ -518,16 +635,19 @@ fn waveform_strip(
 
     if total_ms > 0 {
         let t = (drawn_ms / total_ms as f32).clamp(0.0, 1.0);
-        let x = waveform_axis_x(bars, t);
-        painter.rect_filled(
-            Rect::from_min_max(
-                pos2(x - 1.0, bars.top() - 1.0),
-                pos2(x + 1.0, bars.bottom() + 1.0),
-            ),
-            CornerRadius::same(1),
-            tokens.accent,
-        );
-        painter.circle_filled(pos2(x, bars.top() - 1.0), 2.5, tokens.accent);
+        if t >= z0 && t <= z1 {
+            let local_t = (t - z0) / (z1 - z0);
+            let x = waveform_axis_x(bars, local_t);
+            painter.rect_filled(
+                Rect::from_min_max(
+                    pos2(x - 1.0, bars.top() - 1.0),
+                    pos2(x + 1.0, bars.bottom() + 1.0),
+                ),
+                CornerRadius::same(1),
+                tokens.accent,
+            );
+            painter.circle_filled(pos2(x, bars.top() - 1.0), 2.5, tokens.accent);
+        }
     }
 }
 
@@ -538,10 +658,53 @@ fn waveform_axis_x(bars: Rect, t: f32) -> f32 {
 }
 
 /// A click position on the strip → milliseconds (the inverse of the axis).
+#[cfg(test)]
 fn waveform_ms_at(strip: Rect, x: f32, total_ms: u32) -> u32 {
+    waveform_ms_at_zoom(strip, x, total_ms, (0.0, 1.0))
+}
+
+/// Click position → milliseconds within a zoomed `(z0, z1)` window (M16.7).
+fn waveform_ms_at_zoom(strip: Rect, x: f32, total_ms: u32, zoom: (f32, f32)) -> u32 {
     let bars = strip.shrink2(vec2(2.0, 2.0));
-    let t = ((x - bars.left()) / bars.width().max(1.0)).clamp(0.0, 1.0);
+    let z0 = zoom.0.clamp(0.0, 0.99);
+    let z1 = zoom.1.clamp(z0 + 0.01, 1.0);
+    let local_t = ((x - bars.left()) / bars.width().max(1.0)).clamp(0.0, 1.0);
+    let t = z0 + local_t * (z1 - z0);
     (t * total_ms as f32).round() as u32
+}
+
+/// Finds the nearest segment boundary edge within `6 px` of `x` on `bars`.
+fn find_boundary_hit(
+    bars: Rect,
+    x: f32,
+    segments: &[suramak_core::transcript::Segment],
+    total_ms: u32,
+    zoom: (f32, f32),
+) -> Option<(u32, BoundarySide, i64, i64)> {
+    if total_ms == 0 || segments.is_empty() {
+        return None;
+    }
+    let z0 = zoom.0.clamp(0.0, 0.99);
+    let z1 = zoom.1.clamp(z0 + 0.01, 1.0);
+    let mut best: Option<(f32, u32, BoundarySide, i64, i64)> = None;
+    for seg in segments {
+        for (side, ms) in [
+            (BoundarySide::Start, seg.start_ms),
+            (BoundarySide::End, seg.end_ms),
+        ] {
+            let t = (ms as f32 / total_ms as f32).clamp(0.0, 1.0);
+            if t < z0 || t > z1 {
+                continue;
+            }
+            let local_t = (t - z0) / (z1 - z0);
+            let edge_x = waveform_axis_x(bars, local_t);
+            let dist = (edge_x - x).abs();
+            if dist <= 6.0 && best.is_none_or(|(d, _, _, _, _)| dist < d) {
+                best = Some((dist, seg.idx, side, seg.start_ms, seg.end_ms));
+            }
+        }
+    }
+    best.map(|(_, idx, side, s, e)| (idx, side, s, e))
 }
 
 /// The follow-scroll's scroll animation (M9d item 3): the transcript's
@@ -798,10 +961,22 @@ fn polish_actions(
     effects: &mut Vec<Effect>,
 ) {
     enum Bar {
-        Idle { show_setup_note: bool },
-        Running { segments: usize },
-        Review { rows: usize, notes: Option<String> },
-        Failed { can: bool, message: String },
+        Idle {
+            show_setup_note: bool,
+        },
+        Running {
+            segments: usize,
+            local: bool,
+        },
+        Review {
+            rows: usize,
+            notes: Vec<String>,
+            warnings: Vec<String>,
+        },
+        Failed {
+            can: bool,
+            message: String,
+        },
     }
     let bar = match &state.polish {
         PolishState::Idle => Bar::Idle {
@@ -809,10 +984,16 @@ fn polish_actions(
         },
         PolishState::Running(run) => Bar::Running {
             segments: run.originals.len(),
+            local: state.is_local_polish_active(),
         },
         PolishState::Review(review) => Bar::Review {
             rows: review.rows.len(),
-            notes: review.notes_line(),
+            notes: if state.polish_warnings.is_empty() {
+                review.notes_line().into_iter().collect()
+            } else {
+                review.notes.clone()
+            },
+            warnings: state.polish_warnings.clone(),
         },
         PolishState::Failed { message } => Bar::Failed {
             can: state.can_polish(),
@@ -822,27 +1003,50 @@ fn polish_actions(
     match bar {
         Bar::Idle { show_setup_note } => {
             if show_setup_note {
+                let note = state
+                    .polish_gate_reason
+                    .as_deref()
+                    .unwrap_or(POLISH_SETUP_NOTE);
                 ui.horizontal(|ui| {
                     ui.add_space(PANE_PAD_X - 8.0);
-                    pane_caption(ui, POLISH_SETUP_NOTE, tokens, false);
+                    pane_caption(ui, note, tokens, false);
                 });
             }
         }
-        Bar::Running { segments } => {
+        Bar::Running { segments, local } => {
             ui.horizontal(|ui| {
                 ui.add_space(PANE_PAD_X - 8.0);
-                pane_caption(
+                let cancel = controls::button(
                     ui,
-                    &format!(
+                    tokens,
+                    motion,
+                    "polish-cancel",
+                    "Cancel",
+                    Tier::Tertiary,
+                    true,
+                );
+                if cancel.clicked() {
+                    effects.push(Effect::CancelPolish);
+                }
+                let caption = if local {
+                    format!(
+                        "polishing {} with local model — the review opens here when finished",
+                        super::count_noun(segments, "segment")
+                    )
+                } else {
+                    format!(
                         "polishing {} — the review opens here when the endpoint answers",
                         super::count_noun(segments, "segment")
-                    ),
-                    tokens,
-                    false,
-                );
+                    )
+                };
+                pane_caption(ui, &caption, tokens, false);
             });
         }
-        Bar::Review { rows, notes } => {
+        Bar::Review {
+            rows,
+            notes,
+            warnings,
+        } => {
             ui.horizontal(|ui| {
                 ui.add_space(PANE_PAD_X - 8.0);
                 let accept = controls::button(
@@ -855,6 +1059,7 @@ fn polish_actions(
                     true,
                 );
                 if accept.clicked() {
+                    state.polish_warnings.clear();
                     effects.extend(state.accept_polish());
                 }
                 let discard = controls::button(
@@ -867,21 +1072,32 @@ fn polish_actions(
                     true,
                 );
                 if discard.clicked() {
+                    state.polish_warnings.clear();
                     state.discard_polish();
                 }
-                // M11: the run's degradation notes (missing recording,
-                // rejected audio) ride the same caption as every polish
-                // message.
+                // M11: non-warning degradation notes ride the inline caption;
+                // M17.3 fidelity warnings render prominently below.
                 let mut caption = format!(
                     "reviewing {} — original | tidied; Accept replaces the transcript text",
                     super::count_noun(rows, "segment")
                 );
-                if let Some(notes) = &notes {
+                let non_warning_notes: Vec<&str> = notes
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|note| !warnings.iter().any(|w| w == note))
+                    .collect();
+                if !non_warning_notes.is_empty() {
                     caption.push_str(" · ");
-                    caption.push_str(notes);
+                    caption.push_str(&non_warning_notes.join(" · "));
                 }
                 pane_caption(ui, &caption, tokens, false);
             });
+            for warning in &warnings {
+                ui.horizontal(|ui| {
+                    ui.add_space(PANE_PAD_X - 8.0);
+                    pane_caption(ui, &format!("Warning: {warning}"), tokens, true);
+                });
+            }
         }
         Bar::Failed { can, message } => {
             ui.horizontal(|ui| {
@@ -1094,12 +1310,16 @@ fn transcript_rows(
     });
     let mut badge_click: Option<u32> = None;
     let mut badge_color_click: Option<u32> = None;
+    let mut badge_link_click: Option<u32> = None;
+    let mut badge_unlink_click: Option<u32> = None;
     let mut rename_commit = false;
     let mut rename_cancel = false;
     let mut speaker_action = SpeakerAction::None;
+    let mut people_effects: Vec<Effect> = Vec::new();
     // The status row reads a clone: inside the scroll closure the editor borrow
     // is live, so `state.diarization` itself is not reachable there.
     let state_speaker_view = state.diarization.clone();
+    let people_count = state.people.len();
 
     let mut seek_to: Option<u32> = None;
     // M15.3: the caret of whichever row has focus this frame, and the row
@@ -1153,7 +1373,15 @@ fn transcript_rows(
                 motion,
                 &state_speaker_view,
                 has_audio,
+                people_count,
+                state.people_open,
             );
+            // M18.1: inline "Link to person…" picker and "People" directory
+            // panel render while `state.editor` is not yet borrowed mutably.
+            people_effects.extend(link_picker_panel(ui, tokens, motion, state));
+            if state.people_open {
+                people_effects.extend(people_directory_panel(ui, tokens, motion, state));
+            }
             let Some(editor) = &mut state.editor else {
                 return;
             };
@@ -1225,6 +1453,33 @@ fn transcript_rows(
                                 }
                                 if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
                                     rename_cancel = true;
+                                }
+                                let is_linked = state_speaker_view
+                                    .speaker(speaker.primary)
+                                    .is_some_and(|s| s.person_id.is_some());
+                                if controls::button(
+                                    ui,
+                                    tokens,
+                                    motion,
+                                    ("speaker-link", *idx),
+                                    if is_linked { "Unlink" } else { "Link…" },
+                                    Tier::Tertiary,
+                                    true,
+                                )
+                                .on_hover_text(if is_linked {
+                                    "Unlink from the directory person and revert to the pre-link label"
+                                } else {
+                                    "Link to person… — You decide who this is — Suramak never guesses"
+                                })
+                                .clicked()
+                                {
+                                    rename_commit = false;
+                                    rename_cancel = true;
+                                    if is_linked {
+                                        badge_unlink_click = Some(speaker.primary);
+                                    } else {
+                                        badge_link_click = Some(speaker.primary);
+                                    }
                                 }
                                 ui.add_space(speakers::SLOT_GAP);
                             }
@@ -1390,6 +1645,20 @@ fn transcript_rows(
                         .clicked()
                         {
                             row_action = Some(RowAction::Merge(*idx));
+                        }
+                        if controls::button(
+                            ui,
+                            tokens,
+                            motion,
+                            ("row-quote-card", *idx),
+                            "Quote card",
+                            Tier::Tertiary,
+                            true,
+                        )
+                        .on_hover_text("Share this segment as a Deck-styled PNG quote card")
+                        .clicked()
+                        {
+                            row_action = Some(RowAction::QuoteCard(*idx));
                         }
                     }
                     content_rect = response.rect;
@@ -1657,8 +1926,15 @@ fn transcript_rows(
     // split command reads. Both are applied here, after the scroll closure's
     // editor borrow ended.
     // M16I: the speaker row/badge actions, applied now that the borrow ended.
+    effects.extend(people_effects);
     if let Some(speaker_id) = badge_click {
         state.diarization.begin_rename(speaker_id);
+    }
+    if let Some(speaker_id) = badge_link_click {
+        state.diarization.begin_link(speaker_id);
+    }
+    if let Some(speaker_id) = badge_unlink_click {
+        effects.extend(state.unlink_speaker(speaker_id));
     }
     if let Some(speaker_id) = badge_color_click {
         // Right-click cycles the slot colour: a manual edit, persisted in one
@@ -1687,6 +1963,12 @@ fn transcript_rows(
         SpeakerAction::Stop => effects.extend(state.cancel_diarization()),
         SpeakerAction::Delete => effects.extend(state.delete_diarization()),
         SpeakerAction::CycleCount => state.cycle_speaker_count(),
+        SpeakerAction::TogglePeople => {
+            state.people_open = !state.people_open;
+            if state.people_open {
+                effects.push(Effect::LoadPeople);
+            }
+        }
     }
     if let Some((idx, text)) = edited_out {
         state.edit_segment(idx, text, Instant::now());
@@ -1706,6 +1988,7 @@ fn transcript_rows(
     match row_action {
         Some(RowAction::Split(idx)) => effects.extend(state.split_segment(idx)),
         Some(RowAction::Merge(idx)) => effects.extend(state.merge_with_next(idx)),
+        Some(RowAction::QuoteCard(idx)) => state.open_quote_card(idx),
         None => {}
     }
     if let Some(ms) = seek_to {
@@ -1719,9 +2002,10 @@ fn transcript_rows(
 enum RowAction {
     Split(u32),
     Merge(u32),
+    QuoteCard(u32),
 }
 
-/// The speaker status row's one action for this frame (M16I).
+/// The speaker status row's one action for this frame (M16I/M18.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SpeakerAction {
     None,
@@ -1729,6 +2013,7 @@ enum SpeakerAction {
     Stop,
     Delete,
     CycleCount,
+    TogglePeople,
 }
 
 /// The one speaker line at the top of the transcript: the run's status and
@@ -1744,19 +2029,43 @@ fn speaker_status_row(
     motion: &Motion,
     diarization: &crate::app::diarization::DiarizationState,
     has_audio: bool,
+    people_count: usize,
+    people_open: bool,
 ) -> SpeakerAction {
     let mut action = SpeakerAction::None;
     let ready = diarization.availability.is_ready();
     let running = diarization.is_running();
     let has_run = diarization.has_run();
-    // Nothing to say and nothing to offer: no line at all (a transcript on a
-    // build without the feature never gets a dead control, but it does get the
-    // honest reason once — see the unavailable branch below).
+    let people_label = if people_count > 0 {
+        format!("People · {people_count}")
+    } else {
+        "People".to_string()
+    };
+    // Nothing to say and nothing to offer: show the honest reason + People toggle.
     if !has_run && !running && !ready && diarization.note.is_none() {
         ui.horizontal(|ui| {
             ui.add_space(PANE_PAD_X - 8.0);
             if let Some((line, _)) = diarization.status_line() {
                 pane_caption(ui, &line, tokens, false);
+            }
+            ui.add_space(tokens.space.xs);
+            if controls::button(
+                ui,
+                tokens,
+                motion,
+                "speakers-people",
+                &people_label,
+                Tier::Tertiary,
+                true,
+            )
+            .on_hover_text(if people_open {
+                "Close the manual speaker directory"
+            } else {
+                "Open the manual speaker directory — You decide who this is — Suramak never guesses"
+            })
+            .clicked()
+            {
+                action = SpeakerAction::TogglePeople;
             }
         });
         return action;
@@ -1767,6 +2076,25 @@ fn speaker_status_row(
             pane_caption(ui, &line, tokens, error);
         } else if !has_run {
             pane_caption(ui, "Speakers · no labels yet", tokens, false);
+        }
+        ui.add_space(tokens.space.xs);
+        if controls::button(
+            ui,
+            tokens,
+            motion,
+            "speakers-people",
+            &people_label,
+            Tier::Tertiary,
+            true,
+        )
+        .on_hover_text(if people_open {
+            "Close the manual speaker directory"
+        } else {
+            "Open the manual speaker directory — You decide who this is — Suramak never guesses"
+        })
+        .clicked()
+        {
+            action = SpeakerAction::TogglePeople;
         }
         if !ready {
             return;
@@ -1856,6 +2184,269 @@ fn speaker_status_row(
         }
     });
     action
+}
+
+/// M18.1: inline "Link to person…" picker opened from a speaker badge.
+fn link_picker_panel(
+    ui: &mut egui::Ui,
+    tokens: &Tokens,
+    motion: &Motion,
+    state: &mut AppState,
+) -> Vec<Effect> {
+    let Some(picker) = state.diarization.link_picker.clone() else {
+        return Vec::new();
+    };
+    let Some(transcript_id) = state.editor.as_ref().map(|e| e.transcript.id) else {
+        return Vec::new();
+    };
+    let mut effects = Vec::new();
+    let mut close = false;
+    let mut link_existing = None;
+    let mut create_and_link = None;
+    let mut new_name = picker.new_name;
+    let current_label = state.diarization.label(picker.speaker_id);
+    let people = state.people.clone();
+
+    ui.horizontal(|ui| {
+        ui.add_space(PANE_PAD_X - 8.0);
+        ui.vertical(|ui| {
+            pane_caption(
+                ui,
+                &format!(
+                    "Link {current_label} to person — You decide who this is — Suramak never guesses"
+                ),
+                tokens,
+                false,
+            );
+            if let Some(err) = &picker.error {
+                pane_caption(ui, err, tokens, true);
+            }
+            if !people.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    for person in &people {
+                        if controls::button(
+                            ui,
+                            tokens,
+                            motion,
+                            ("link-person-pick", person.id),
+                            &person.display_name,
+                            Tier::Secondary,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            link_existing = Some(person.id);
+                        }
+                    }
+                });
+            }
+            ui.horizontal(|ui| {
+                let edit = egui::TextEdit::singleline(&mut new_name)
+                    .id_salt("link-person-new-name")
+                    .desired_width(180.0)
+                    .hint_text("New person name");
+                let resp = ui.add(edit);
+                let enter =
+                    resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if enter
+                    || controls::button(
+                        ui,
+                        tokens,
+                        motion,
+                        "link-person-create",
+                        "Create & link",
+                        Tier::Primary,
+                        !new_name.trim().is_empty(),
+                    )
+                    .clicked()
+                {
+                    create_and_link = Some(new_name.clone());
+                }
+                if controls::button(
+                    ui,
+                    tokens,
+                    motion,
+                    "link-person-cancel",
+                    "Cancel",
+                    Tier::Tertiary,
+                    true,
+                )
+                .clicked()
+                {
+                    close = true;
+                }
+            });
+        });
+    });
+
+    if let Some(p) = state.diarization.link_picker.as_mut() {
+        p.new_name = new_name;
+    }
+    if close {
+        state.diarization.cancel_link();
+    } else if let Some(person_id) = link_existing {
+        effects.extend(state.link_speaker_to_person(picker.speaker_id, person_id));
+    } else if let Some(name) = create_and_link {
+        effects.extend(state.create_person(name, None, Some((transcript_id, picker.speaker_id))));
+    }
+    effects
+}
+
+/// M18.1: manual speaker directory panel (list, create, rename, delete).
+fn people_directory_panel(
+    ui: &mut egui::Ui,
+    tokens: &Tokens,
+    motion: &Motion,
+    state: &mut AppState,
+) -> Vec<Effect> {
+    let mut effects = Vec::new();
+    let people = state.people.clone();
+    let mut rename_start: Option<(suramak_core::Uuid, String)> = None;
+    let mut rename_commit: Option<(suramak_core::Uuid, String)> = None;
+    let mut rename_cancel = false;
+    let mut delete_id = None;
+    let mut create_name = None;
+
+    ui.horizontal(|ui| {
+        ui.add_space(PANE_PAD_X - 8.0);
+        ui.vertical(|ui| {
+            pane_caption(
+                ui,
+                "People directory — You decide who this is — Suramak never guesses",
+                tokens,
+                false,
+            );
+            if let Some(err) = &state.people_error {
+                pane_caption(ui, err, tokens, true);
+            }
+            if people.is_empty() {
+                pane_caption(ui, "No people in directory yet.", tokens, false);
+            }
+            for person in &people {
+                ui.horizontal(|ui| {
+                    let editing = state
+                        .people_rename
+                        .as_ref()
+                        .is_some_and(|(rid, _)| *rid == person.id);
+                    if editing {
+                        if let Some((_, draft)) = state.people_rename.as_mut() {
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(draft)
+                                    .id_salt(("people-rename", person.id))
+                                    .desired_width(160.0),
+                            );
+                            if (resp.lost_focus()
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                                || controls::button(
+                                    ui,
+                                    tokens,
+                                    motion,
+                                    ("people-rename-save", person.id),
+                                    "Save",
+                                    Tier::Secondary,
+                                    !draft.trim().is_empty(),
+                                )
+                                .clicked()
+                            {
+                                rename_commit = Some((person.id, draft.clone()));
+                            }
+                            if controls::button(
+                                ui,
+                                tokens,
+                                motion,
+                                ("people-rename-cancel", person.id),
+                                "Cancel",
+                                Tier::Tertiary,
+                                true,
+                            )
+                            .clicked()
+                            {
+                                rename_cancel = true;
+                            }
+                        }
+                    } else {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} · {}",
+                                person.display_name,
+                                count_noun(person.linked_count, "linked speaker")
+                            ))
+                            .font(FontId::new(12.5, FontFamily::Proportional))
+                            .color(tokens.ink),
+                        );
+                        if controls::button(
+                            ui,
+                            tokens,
+                            motion,
+                            ("people-rename-btn", person.id),
+                            "Rename",
+                            Tier::Tertiary,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            rename_start = Some((person.id, person.display_name.clone()));
+                        }
+                        if controls::button(
+                            ui,
+                            tokens,
+                            motion,
+                            ("people-delete-btn", person.id),
+                            "Delete",
+                            Tier::Tertiary,
+                            true,
+                        )
+                        .on_hover_text(
+                            "Delete person, unlink across transcripts, and revert labels to pre-link names",
+                        )
+                        .clicked()
+                        {
+                            delete_id = Some(person.id);
+                        }
+                    }
+                });
+            }
+            ui.horizontal(|ui| {
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut state.people_new_name)
+                        .id_salt("people-add-input")
+                        .desired_width(180.0)
+                        .hint_text("Add person name"),
+                );
+                let enter =
+                    resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if enter
+                    || controls::button(
+                        ui,
+                        tokens,
+                        motion,
+                        "people-add-btn",
+                        "Add person",
+                        Tier::Secondary,
+                        !state.people_new_name.trim().is_empty(),
+                    )
+                    .clicked()
+                {
+                    create_name = Some(state.people_new_name.clone());
+                }
+            });
+        });
+    });
+
+    if rename_cancel {
+        state.people_rename = None;
+    } else if let Some((id, name)) = rename_commit {
+        effects.extend(state.rename_person(id, name));
+    } else if let Some(start) = rename_start {
+        state.people_rename = Some(start);
+    }
+    if let Some(id) = delete_id {
+        effects.extend(state.delete_person(id));
+    }
+    if let Some(name) = create_name {
+        effects.extend(state.create_person(name, None, None));
+    }
+    effects
 }
 
 /// The byte offset of the caret inside a focused row's text edit.
@@ -2471,7 +3062,7 @@ mod tests {
             .filter_map(|(_, node)| node.label().map(str::to_string))
             .collect();
         for expected in [
-            "Waveform — click to seek",
+            "Waveform — click to seek, drag segment boundaries to adjust",
             "Skip to start",
             "Play",
             "Export…",
@@ -2563,8 +3154,11 @@ mod tests {
     /// `tests/ui-desktop/shots/` (the phone suite's sibling).
     #[test]
     fn the_desktop_shots_show_the_badges_and_the_lane() {
-        let out_dir =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/ui-desktop/shots");
+        let out_dir = if std::env::var("SURAMAK_UPDATE_SHOTS").as_deref() == Ok("1") {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/ui-desktop/shots")
+        } else {
+            std::env::temp_dir().join(format!("suramak-test-shots-{}", std::process::id()))
+        };
         for (theme, name) in [
             (crate::theme::AppTheme::Light, "editor-speakers-light"),
             (crate::theme::AppTheme::Dark, "editor-speakers-dark"),
@@ -2815,5 +3409,35 @@ mod tests {
         // A read for some other transcript must not land in this editor.
         state.on_word_alignment_loaded(uuid::Uuid::new_v4(), Default::default());
         assert!(!state.editor.as_ref().unwrap().words.is_empty());
+    }
+
+    #[test]
+    fn waveform_boundary_hit_detects_segment_edges_and_zoom_maps_axis() {
+        let strip = Rect::from_min_size(pos2(0.0, 0.0), vec2(204.0, 40.0));
+        let bars = strip.shrink2(vec2(2.0, 2.0)); // left=2, width=200
+        let segs = vec![
+            suramak_core::transcript::Segment {
+                idx: 0,
+                start_ms: 0,
+                end_ms: 5_000,
+                text: "a".to_string(),
+            },
+            suramak_core::transcript::Segment {
+                idx: 1,
+                start_ms: 6_000,
+                end_ms: 10_000,
+                text: "b".to_string(),
+            },
+        ];
+
+        // 50% of 10_000 ms is x = 2 + 100 = 102 -> hits segment 0 End.
+        let hit = find_boundary_hit(bars, 103.0, &segs, 10_000, (0.0, 1.0)).expect("edge hit");
+        assert_eq!((hit.0, hit.1), (0, BoundarySide::End));
+
+        // Midpoint of segment 0 (x = 52) is far from any edge.
+        assert!(find_boundary_hit(bars, 52.0, &segs, 10_000, (0.0, 1.0)).is_none());
+
+        // Zoomed to 0.5..1.0: strip center (x = 102) maps to 7_500 ms.
+        assert_eq!(waveform_ms_at_zoom(strip, 102.0, 10_000, (0.5, 1.0)), 7_500);
     }
 }

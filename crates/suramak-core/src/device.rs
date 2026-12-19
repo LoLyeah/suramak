@@ -398,6 +398,22 @@ pub fn model_choice_for_phone(
 pub const LANDING_EN: &str = "Choose a model for this phone. base and small are the on-device defaults; tiny is only for quick tests. On phones with 8 GB or more, small is the best default. Indonesian: avoid tiny — its Indonesian accuracy is noticeably worse; use base or small.";
 pub const LANDING_ID: &str = "Pilih model untuk ponsel ini. base dan small adalah pilihan bawaan di perangkat; tiny hanya untuk uji cepat. Di ponsel dengan RAM 8 GB atau lebih, small adalah pilihan terbaik. Untuk bahasa Indonesia, hindari tiny — akurasinya untuk bahasa Indonesia jauh lebih rendah; gunakan base atau small.";
 
+/// Probes the current host's memory into a [`DeviceProfile`].
+///
+/// Uses [`crate::limits::probe_host`] and falls back to [`DeviceProfile::default()`]
+/// if the host platform has no memory probe.
+pub fn detect() -> DeviceProfile {
+    match limits::probe_host() {
+        Ok(probe) => DeviceProfile::new(
+            probe.total_bytes,
+            probe.available_bytes.unwrap_or(probe.total_bytes),
+            probe.low_ram,
+            cfg!(target_arch = "aarch64"),
+        ),
+        Err(_) => DeviceProfile::default(),
+    }
+}
+
 /// The landing copy for a UI language (`id` → Indonesian, everything else English).
 pub fn landing_text(language: &str) -> &'static str {
     if is_indonesian(language) {

@@ -427,6 +427,41 @@ pub fn rows(models_dir: &Path, default_id: &str) -> Vec<ModelRow> {
         .collect()
 }
 
+/// Display label for one pinned local SLM file's install state (M17.2).
+pub fn slm_state_label(state: models::ModelFileState) -> &'static str {
+    match state {
+        models::ModelFileState::Verified => "installed",
+        models::ModelFileState::Partial => "partial",
+        models::ModelFileState::WrongSize => "wrong size",
+        models::ModelFileState::Absent => "missing",
+    }
+}
+
+/// Builds the pinned local Polish SLM rows from `models::SLM_MODELS` (M17.2).
+#[cfg(test)]
+pub fn slm_rows(
+    slm_dir: &Path,
+    host_ram_bytes: u64,
+    selected_id: Option<&str>,
+    loaded_id: Option<&str>,
+) -> Vec<super::SlmRowState> {
+    models::SLM_MODELS
+        .iter()
+        .map(|info| super::SlmRowState {
+            id: info.id,
+            display_name: info.display_name,
+            size_bytes: info.size_bytes,
+            min_ram_bytes: info.min_ram_bytes,
+            license: info.license,
+            role: info.role,
+            state: models::slm_file_state(slm_dir, info),
+            fits_ram: suramak_core::local_slm::check_ram_fit(info, host_ram_bytes).is_ok(),
+            selected: selected_id.is_some_and(|id| id == info.id),
+            loaded: loaded_id.is_some_and(|id| id == info.id),
+        })
+        .collect()
+}
+
 /// What deleting `id` would remove (a pure plan; [`apply_delete`] executes it).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DeletePlan {
@@ -936,5 +971,29 @@ mod tests {
         manager.progress_ease = ease;
         assert!(manager.begin_download("tiny"));
         assert_eq!(manager.progress_ease.shown(), 0.0);
+    }
+
+    #[test]
+    fn slm_rows_reports_ram_fit_selection_and_install_state() {
+        let dir = std::env::temp_dir().join(format!("suramak-slm-rows-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let rows = slm_rows(
+            &dir,
+            3_000_000_000,
+            Some("qwen2.5-1.5b-q4"),
+            Some("qwen2.5-1.5b-q4"),
+        );
+        assert_eq!(rows.len(), models::SLM_MODELS.len());
+        let small = rows.iter().find(|r| r.id == "qwen2.5-1.5b-q4").unwrap();
+        assert!(small.fits_ram);
+        assert!(small.selected);
+        assert!(small.loaded);
+        assert_eq!(slm_state_label(small.state), "missing");
+
+        let large = rows.iter().find(|r| r.id == "qwen2.5-3b-q4").unwrap();
+        assert!(!large.fits_ram);
+        assert!(!large.selected);
+        assert!(!large.loaded);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -109,7 +109,28 @@ pub struct HotkeyChord {
     pub control: bool,
 }
 
-/// The shipped default: **⌘⇧Space**. Chosen over ⌘⇧R because that chord is
+/// Desktop platform whose global-hotkey conventions apply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HotkeyPlatform {
+    MacOs,
+    Windows,
+    Linux,
+}
+
+impl HotkeyPlatform {
+    /// The platform this binary targets.
+    pub const fn current() -> Self {
+        if cfg!(target_os = "macos") {
+            Self::MacOs
+        } else if cfg!(target_os = "windows") {
+            Self::Windows
+        } else {
+            Self::Linux
+        }
+    }
+}
+
+/// The shipped macOS default: **⌘⇧Space**. Chosen over ⌘⇧R because that chord is
 /// Safari's Reader and Chrome's hard reload — a global hotkey would steal it
 /// from both (the reason is in [`advisory_collision`] and the Settings caption).
 pub const DEFAULT_HOTKEY: HotkeyChord = HotkeyChord {
@@ -119,6 +140,28 @@ pub const DEFAULT_HOTKEY: HotkeyChord = HotkeyChord {
     option: false,
     control: false,
 };
+
+/// Default global hotkey on Windows and Linux: **Ctrl+Shift+Space**.
+pub const DEFAULT_HOTKEY_DESKTOP: HotkeyChord = HotkeyChord {
+    key: HotkeyKey::Space,
+    command: false,
+    shift: true,
+    option: false,
+    control: true,
+};
+
+/// Default global hotkey for `platform`.
+pub const fn default_hotkey_for(platform: HotkeyPlatform) -> HotkeyChord {
+    match platform {
+        HotkeyPlatform::MacOs => DEFAULT_HOTKEY,
+        HotkeyPlatform::Windows | HotkeyPlatform::Linux => DEFAULT_HOTKEY_DESKTOP,
+    }
+}
+
+/// Default global hotkey for the current build target.
+pub const fn default_hotkey() -> HotkeyChord {
+    default_hotkey_for(HotkeyPlatform::current())
+}
 
 impl Default for HotkeyChord {
     fn default() -> Self {
@@ -245,7 +288,7 @@ impl HotkeyChord {
         Ok(())
     }
 
-    /// The modifier run as it is displayed (`⌘⇧`).
+    /// The modifier run in macOS glyph order (`⌘⇧`).
     pub fn modifiers_label(&self) -> String {
         let mut label = String::new();
         if self.control {
@@ -263,9 +306,45 @@ impl HotkeyChord {
         label
     }
 
+    /// Modifier prefix formatted for `platform` (`⇧⌘` on macOS, `Ctrl+Shift+`
+    /// on Windows/Linux).
+    pub fn modifiers_label_for(&self, platform: HotkeyPlatform) -> String {
+        if platform == HotkeyPlatform::MacOs {
+            return self.modifiers_label();
+        }
+        let mut parts: Vec<&'static str> = Vec::new();
+        if self.control {
+            parts.push("Ctrl");
+        }
+        if self.option {
+            parts.push("Alt");
+        }
+        if self.shift {
+            parts.push("Shift");
+        }
+        if self.command {
+            parts.push(match platform {
+                HotkeyPlatform::Windows => "Win",
+                HotkeyPlatform::Linux => "Super",
+                HotkeyPlatform::MacOs => "Cmd",
+            });
+        }
+        if parts.is_empty() {
+            String::new()
+        } else {
+            format!("{}+", parts.join("+"))
+        }
+    }
+
     /// The full displayed chord (`⌘⇧Space`).
     pub fn label(&self) -> String {
         format!("{}{}", self.modifiers_label(), self.key.label())
+    }
+
+    /// Full chord label formatted for `platform` (`⇧⌘Space` on macOS,
+    /// `Ctrl+Shift+Space` on Windows/Linux).
+    pub fn label_for(&self, platform: HotkeyPlatform) -> String {
+        format!("{}{}", self.modifiers_label_for(platform), self.key.label())
     }
 
     /// The canonical Settings spelling (`cmd+shift+space`, `cmd+shift+r`).
@@ -319,45 +398,145 @@ fn set_key(
     Ok(())
 }
 
+/// A chord the **system** owns on `platform`. Registration refuses these
+/// before touching the OS hotkey API, with the owner named so Settings can say why.
+pub fn reserved_by_system_for(
+    chord: &HotkeyChord,
+    platform: HotkeyPlatform,
+) -> Option<&'static str> {
+    use HotkeyKey::{Letter, Space};
+    match platform {
+        HotkeyPlatform::MacOs => match (
+            chord.key,
+            chord.command,
+            chord.shift,
+            chord.option,
+            chord.control,
+        ) {
+            // Spotlight.
+            (Space, true, false, false, false) => Some("Spotlight search"),
+            // Emoji & Symbols / Character Viewer.
+            (Space, true, false, false, true) => Some("Emoji & Symbols"),
+            // Log Out (the confirming variant; ⌘⌥⇧Q logs out immediately and is
+            // not expressible with this key set because it needs Q — it is).
+            (Letter('Q'), true, true, false, false) => Some("Log Out"),
+            // Force Quit is ⌘⌥Esc — Escape is not an accepted key here.
+            _ => None,
+        },
+        HotkeyPlatform::Windows => match (
+            chord.key,
+            chord.command,
+            chord.shift,
+            chord.option,
+            chord.control,
+        ) {
+            // Win+L locks the workstation; Win+D toggles desktop; Win+Space
+            // switches input language; Win+E opens Explorer; Win+R opens Run;
+            // Win+V opens clipboard history; Win+Shift+S opens Snipping Tool.
+            (Letter('L'), true, false, false, false) => Some("Windows Lock Screen (Win+L)"),
+            (Letter('D'), true, false, false, false) => Some("Windows Show Desktop (Win+D)"),
+            (Space, true, false, false, false) => Some("Windows Input Switcher (Win+Space)"),
+            (Letter('E'), true, false, false, false) => Some("Windows File Explorer (Win+E)"),
+            (Letter('R'), true, false, false, false) => Some("Windows Run (Win+R)"),
+            (Letter('V'), true, false, false, false) => Some("Windows Clipboard History (Win+V)"),
+            (Letter('S'), true, true, false, false) => Some("Windows Snipping Tool (Win+Shift+S)"),
+            _ => None,
+        },
+        HotkeyPlatform::Linux => None,
+    }
+}
+
 /// A chord the **system** owns. Registration refuses these before touching
 /// Carbon, with the owner named so Settings can say why.
 pub fn reserved_by_system(chord: &HotkeyChord) -> Option<&'static str> {
-    use HotkeyKey::{Letter, Space};
-    match (
-        chord.key,
-        chord.command,
-        chord.shift,
-        chord.option,
-        chord.control,
-    ) {
-        // Spotlight.
-        (Space, true, false, false, false) => Some("Spotlight search"),
-        // Emoji & Symbols / Character Viewer.
-        (Space, true, false, false, true) => Some("Emoji & Symbols"),
-        // Log Out (the confirming variant; ⌘⌥⇧Q logs out immediately and is
-        // not expressible with this key set because it needs Q — it is).
-        (Letter('Q'), true, true, false, false) => Some("Log Out"),
-        // Force Quit is ⌘⌥Esc — Escape is not an accepted key here.
-        _ => None,
+    reserved_by_system_for(chord, HotkeyPlatform::MacOs)
+}
+
+/// A chord **Suramak's own menu or desktop shortcuts** own on `platform`.
+/// A global hotkey on one of these would intercept Suramak's own actions everywhere.
+pub fn reserved_by_app_for(chord: &HotkeyChord, platform: HotkeyPlatform) -> Option<&'static str> {
+    use HotkeyKey::Letter;
+    match platform {
+        HotkeyPlatform::MacOs => match (
+            chord.key,
+            chord.command,
+            chord.shift,
+            chord.option,
+            chord.control,
+        ) {
+            (Letter('Q'), true, false, false, false) => Some("Suramak's Quit (⌘Q)"),
+            (Letter('W'), true, false, false, false) => Some("Suramak's Close Window (⌘W)"),
+            (Letter('H'), true, false, false, false) => Some("Suramak's Hide (⌘H)"),
+            (Letter('M'), true, false, false, false) => Some("Suramak's Minimize (⌘M)"),
+            _ => None,
+        },
+        HotkeyPlatform::Windows | HotkeyPlatform::Linux => match (
+            chord.key,
+            chord.command,
+            chord.shift,
+            chord.option,
+            chord.control,
+        ) {
+            (Letter('Q'), false, false, false, true) => Some("Suramak's Quit (Ctrl+Q)"),
+            (Letter('R'), false, false, false, true) => Some("Suramak's Record (Ctrl+R)"),
+            (Letter('E'), false, false, false, true) => Some("Suramak's Export (Ctrl+E)"),
+            (Letter('S'), false, true, false, true) => Some("Suramak's Save (Ctrl+Shift+S)"),
+            (Letter('M'), false, true, false, true) => Some("Suramak's Models (Ctrl+Shift+M)"),
+            (Letter('Z'), false, false, false, true) => Some("Suramak's Undo (Ctrl+Z)"),
+            (Letter('Z'), false, true, false, true) => Some("Suramak's Redo (Ctrl+Shift+Z)"),
+            _ => None,
+        },
     }
 }
 
 /// A chord **Suramak's own menu** owns (winit's standard macOS app menu). A
 /// global hotkey on one of these would intercept the menu shortcut everywhere.
 pub fn reserved_by_app(chord: &HotkeyChord) -> Option<&'static str> {
+    reserved_by_app_for(chord, HotkeyPlatform::MacOs)
+}
+
+/// Common **application** shortcuts on `platform` that a global chord would
+/// shadow. Not a registration refusal (another app may not even be installed):
+/// Settings shows this as an advisory next to the chord field.
+pub fn advisory_collision_for(
+    chord: &HotkeyChord,
+    platform: HotkeyPlatform,
+) -> Option<&'static str> {
     use HotkeyKey::Letter;
-    match (
-        chord.key,
-        chord.command,
-        chord.shift,
-        chord.option,
-        chord.control,
-    ) {
-        (Letter('Q'), true, false, false, false) => Some("Suramak's Quit (⌘Q)"),
-        (Letter('W'), true, false, false, false) => Some("Suramak's Close Window (⌘W)"),
-        (Letter('H'), true, false, false, false) => Some("Suramak's Hide (⌘H)"),
-        (Letter('M'), true, false, false, false) => Some("Suramak's Minimize (⌘M)"),
-        _ => None,
+    match platform {
+        HotkeyPlatform::MacOs => match (
+            chord.key,
+            chord.command,
+            chord.shift,
+            chord.option,
+            chord.control,
+        ) {
+            (Letter('R'), true, true, false, false) => {
+                Some("Safari's Reader and Chrome's hard reload (⌘⇧R)")
+            }
+            (Letter('S'), true, true, false, false) => Some("Save As (⌘⇧S) in most apps"),
+            (Letter('V'), true, true, false, false) => Some("Paste and Match Style (⌘⇧V)"),
+            (Letter('T'), true, true, false, false) => Some("Reopen Tab (⌘⇧T) in browsers"),
+            _ => None,
+        },
+        HotkeyPlatform::Windows | HotkeyPlatform::Linux => match (
+            chord.key,
+            chord.command,
+            chord.shift,
+            chord.option,
+            chord.control,
+        ) {
+            (Letter('R'), false, true, false, true) => {
+                Some("Hard reload (Ctrl+Shift+R) in browsers")
+            }
+            (Letter('V'), false, true, false, true) => {
+                Some("Paste without formatting (Ctrl+Shift+V)")
+            }
+            (Letter('T'), false, true, false, true) => {
+                Some("Reopen Tab (Ctrl+Shift+T) in browsers")
+            }
+            _ => None,
+        },
     }
 }
 
@@ -365,29 +544,17 @@ pub fn reserved_by_app(chord: &HotkeyChord) -> Option<&'static str> {
 /// registration refusal (another app may not even be installed): the Settings
 /// section shows this as an advisory next to the chord field.
 pub fn advisory_collision(chord: &HotkeyChord) -> Option<&'static str> {
-    use HotkeyKey::Letter;
-    match (
-        chord.key,
-        chord.command,
-        chord.shift,
-        chord.option,
-        chord.control,
-    ) {
-        (Letter('R'), true, true, false, false) => {
-            Some("Safari's Reader and Chrome's hard reload (⌘⇧R)")
-        }
-        (Letter('S'), true, true, false, false) => Some("Save As (⌘⇧S) in most apps"),
-        (Letter('V'), true, true, false, false) => Some("Paste and Match Style (⌘⇧V)"),
-        (Letter('T'), true, true, false, false) => Some("Reopen Tab (⌘⇧T) in browsers"),
-        _ => None,
-    }
+    advisory_collision_for(chord, HotkeyPlatform::MacOs)
 }
 
 /// Errors from chord validation and hotkey registration.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum HotkeyError {
-    /// Global hotkeys are Carbon/macOS-only; this build cannot register one.
-    #[error("global hotkeys are not supported on this platform (Carbon RegisterEventHotKey is macOS-only)")]
+    /// Global hotkeys require macOS Carbon or Windows `RegisterHotKey`; this
+    /// build cannot register one.
+    #[error(
+        "global hotkeys are not supported on this platform (requires Carbon or RegisterHotKey)"
+    )]
     Unsupported,
     /// Carbon must be called on the OS main thread with a running event loop.
     #[error("global hotkeys must be registered on the OS main thread")]
@@ -414,6 +581,9 @@ pub enum HotkeyError {
     /// A Carbon call returned a non-zero `OSStatus`.
     #[error("Carbon call {call} failed (OSStatus {status})")]
     Carbon { call: &'static str, status: i32 },
+    /// A Win32 hotkey call failed with an unexpected error code.
+    #[error("Win32 call {call} failed (code 0x{code:08x})")]
+    Win32 { call: &'static str, code: u32 },
 }
 
 /// The closure a hotkey fires. It must only post to the event loop (the M12
@@ -436,19 +606,27 @@ pub trait HotkeyBackend {
 }
 
 /// A live global hotkey. At most one chord is registered at a time; changing
-/// the chord unregisters the old one first (Carbon has no atomic replace) and
-/// restores it if the new chord is refused. Dropping the value unregisters.
+/// the chord unregisters the old one first (OS hotkey APIs have no atomic
+/// replace) and restores it if the new chord is refused. Dropping the value
+/// unregisters.
 pub struct HotkeyRegistration<B: HotkeyBackend = platform::Platform> {
     backend: B,
     handler: HotkeyHandler,
+    platform: HotkeyPlatform,
     current: Option<(HotkeyChord, B::Handle)>,
 }
 
 impl<B: HotkeyBackend> HotkeyRegistration<B> {
+    #[allow(dead_code)]
     fn with_backend(backend: B, handler: HotkeyHandler) -> Self {
+        Self::with_backend_for(backend, handler, HotkeyPlatform::MacOs)
+    }
+
+    fn with_backend_for(backend: B, handler: HotkeyHandler, platform: HotkeyPlatform) -> Self {
         Self {
             backend,
             handler,
+            platform,
             current: None,
         }
     }
@@ -464,10 +642,10 @@ impl<B: HotkeyBackend> HotkeyRegistration<B> {
     /// re-registered so a failed Settings edit never disables dictation.
     pub fn change(&mut self, chord: HotkeyChord) -> Result<(), HotkeyError> {
         chord.validate()?;
-        if let Some(owner) = reserved_by_system(&chord) {
+        if let Some(owner) = reserved_by_system_for(&chord, self.platform) {
             return Err(HotkeyError::Reserved { chord, owner });
         }
-        if let Some(owner) = reserved_by_app(&chord) {
+        if let Some(owner) = reserved_by_app_for(&chord, self.platform) {
             return Err(HotkeyError::AppReserved { chord, owner });
         }
         if self.chord() == Some(chord) {
@@ -498,7 +676,7 @@ impl<B: HotkeyBackend> HotkeyRegistration<B> {
 
     /// Unregisters. Idempotent (an empty slot is a no-op) and also run by
     /// `Drop`, so every teardown path — HUD disabled, chord changed, app quit —
-    /// releases the Carbon registration exactly once.
+    /// releases the OS hotkey registration exactly once.
     pub fn unregister(mut self) {
         self.clear();
     }
@@ -516,14 +694,19 @@ impl<B: HotkeyBackend> Drop for HotkeyRegistration<B> {
     }
 }
 
-/// Registers `chord` with the platform backend. On macOS this is Carbon; on
-/// every other platform it returns [`HotkeyError::Unsupported`] without side
-/// effects. The handler is called on the OS main thread.
+/// Registers `chord` with the platform backend (Carbon on macOS,
+/// `RegisterHotKey` on Windows). On unsupported platforms it returns
+/// [`HotkeyError::Unsupported`] without side effects. The handler may be
+/// called from a background message-pump thread on Windows.
 pub fn register_hotkey(
     chord: HotkeyChord,
     handler: HotkeyHandler,
 ) -> Result<HotkeyRegistration, HotkeyError> {
-    let mut registration = HotkeyRegistration::with_backend(platform::Platform::new(), handler);
+    let mut registration = HotkeyRegistration::with_backend_for(
+        platform::Platform::new(),
+        handler,
+        HotkeyPlatform::current(),
+    );
     registration.change(chord)?;
     Ok(registration)
 }
@@ -773,11 +956,274 @@ mod platform {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "windows")]
 mod platform {
-    //! Honest stub: the hotkey is a macOS/Carbon feature. The manager's state
-    //! machine is still compiled and tested, but a real registration cannot
-    //! exist here and says so.
+    //! Windows global hotkey backend built on `RegisterHotKey` and a dedicated
+    //! message-pump thread (`GetMessageW` -> `WM_HOTKEY`).
+    //!
+    //! Win32 binds `RegisterHotKey(None, ...)` to the calling thread's message
+    //! queue. Pumping on a dedicated worker thread avoids depending on the host
+    //! event loop's lifecycle and keeps `register` / `unregister` deterministic
+    //! in headless unit tests.
+
+    use std::collections::HashMap;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::sync::mpsc::{self, Receiver, Sender};
+    use std::thread::{self, JoinHandle};
+
+    use windows::Win32::Foundation::{ERROR_HOTKEY_ALREADY_REGISTERED, LPARAM, WPARAM};
+    use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
+        MOD_SHIFT, MOD_WIN, VK_SPACE,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetMessageW, PeekMessageW, PostThreadMessageW, MSG, PM_NOREMOVE, WM_APP, WM_HOTKEY, WM_QUIT,
+    };
+
+    use super::{HotkeyChord, HotkeyError, HotkeyHandler, HotkeyKey};
+
+    const WM_HOTKEY_CMD: u32 = WM_APP + 1;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct Handle(i32);
+
+    enum Command {
+        Register {
+            id: i32,
+            chord: HotkeyChord,
+            handler: HotkeyHandler,
+            reply: mpsc::SyncSender<Result<(), HotkeyError>>,
+        },
+        Unregister {
+            id: i32,
+            reply: mpsc::SyncSender<()>,
+        },
+    }
+
+    struct Worker {
+        thread_id: u32,
+        cmd_tx: Sender<Command>,
+        join: Option<JoinHandle<()>>,
+    }
+
+    pub struct Platform {
+        next_id: i32,
+        worker: Option<Worker>,
+    }
+
+    impl Platform {
+        pub fn new() -> Self {
+            Self {
+                next_id: 1,
+                worker: None,
+            }
+        }
+
+        fn ensure_worker(&mut self) -> Result<&Worker, HotkeyError> {
+            if self.worker.is_none() {
+                let (cmd_tx, cmd_rx) = mpsc::channel();
+                let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+                let join = thread::Builder::new()
+                    .name("suramak-hotkey".to_string())
+                    .spawn(move || pump_thread(ready_tx, cmd_rx))
+                    .map_err(|_| HotkeyError::Win32 {
+                        call: "thread::spawn",
+                        code: 0,
+                    })?;
+                let thread_id = ready_rx.recv().map_err(|_| HotkeyError::Win32 {
+                    call: "PeekMessageW",
+                    code: 0,
+                })?;
+                self.worker = Some(Worker {
+                    thread_id,
+                    cmd_tx,
+                    join: Some(join),
+                });
+            }
+            Ok(self.worker.as_ref().expect("worker initialized above"))
+        }
+    }
+
+    impl Default for Platform {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl Drop for Platform {
+        fn drop(&mut self) {
+            if let Some(mut worker) = self.worker.take() {
+                unsafe {
+                    let _ = PostThreadMessageW(worker.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
+                }
+                drop(worker.cmd_tx);
+                if let Some(join) = worker.join.take() {
+                    let _ = join.join();
+                }
+            }
+        }
+    }
+
+    impl super::HotkeyBackend for Platform {
+        type Handle = Handle;
+
+        fn register(
+            &mut self,
+            chord: HotkeyChord,
+            handler: HotkeyHandler,
+        ) -> Result<Self::Handle, HotkeyError> {
+            let id = self.next_id;
+            self.next_id = self.next_id.wrapping_add(1).max(1);
+            let worker = self.ensure_worker()?;
+            let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+            worker
+                .cmd_tx
+                .send(Command::Register {
+                    id,
+                    chord,
+                    handler,
+                    reply: reply_tx,
+                })
+                .map_err(|_| HotkeyError::Win32 {
+                    call: "cmd_tx.send",
+                    code: 0,
+                })?;
+            unsafe {
+                let _ = PostThreadMessageW(worker.thread_id, WM_HOTKEY_CMD, WPARAM(0), LPARAM(0));
+            }
+            reply_rx.recv().map_err(|_| HotkeyError::Win32 {
+                call: "RegisterHotKey",
+                code: 0,
+            })??;
+            Ok(Handle(id))
+        }
+
+        fn unregister(&mut self, handle: Self::Handle) {
+            let Some(worker) = self.worker.as_ref() else {
+                return;
+            };
+            let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+            if worker
+                .cmd_tx
+                .send(Command::Unregister {
+                    id: handle.0,
+                    reply: reply_tx,
+                })
+                .is_ok()
+            {
+                unsafe {
+                    let _ =
+                        PostThreadMessageW(worker.thread_id, WM_HOTKEY_CMD, WPARAM(0), LPARAM(0));
+                }
+                let _ = reply_rx.recv();
+            }
+        }
+    }
+
+    fn chord_to_win32(chord: HotkeyChord) -> (HOT_KEY_MODIFIERS, u32) {
+        let mut mods = MOD_NOREPEAT;
+        if chord.command {
+            mods |= MOD_WIN;
+        }
+        if chord.shift {
+            mods |= MOD_SHIFT;
+        }
+        if chord.option {
+            mods |= MOD_ALT;
+        }
+        if chord.control {
+            mods |= MOD_CONTROL;
+        }
+        let vk = match chord.key {
+            HotkeyKey::Letter(ch) => u32::from(ch.to_ascii_uppercase() as u8),
+            HotkeyKey::Space => u32::from(VK_SPACE.0),
+        };
+        (mods, vk)
+    }
+
+    fn drain_commands(cmd_rx: &Receiver<Command>, active: &mut HashMap<i32, HotkeyHandler>) {
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            match cmd {
+                Command::Register {
+                    id,
+                    chord,
+                    handler,
+                    reply,
+                } => {
+                    let (mods, vk) = chord_to_win32(chord);
+                    let result = unsafe { RegisterHotKey(None, id, mods, vk) };
+                    let mapped = match result {
+                        Ok(()) => {
+                            active.insert(id, handler);
+                            Ok(())
+                        }
+                        Err(err) => {
+                            if err.code() == ERROR_HOTKEY_ALREADY_REGISTERED.to_hresult() {
+                                Err(HotkeyError::Conflict { chord })
+                            } else {
+                                Err(HotkeyError::Win32 {
+                                    call: "RegisterHotKey",
+                                    code: err.code().0 as u32,
+                                })
+                            }
+                        }
+                    };
+                    let _ = reply.send(mapped);
+                }
+                Command::Unregister { id, reply } => {
+                    active.remove(&id);
+                    unsafe {
+                        let _ = UnregisterHotKey(None, id);
+                    }
+                    let _ = reply.send(());
+                }
+            }
+        }
+    }
+
+    fn pump_thread(ready_tx: mpsc::SyncSender<u32>, cmd_rx: Receiver<Command>) {
+        let mut msg = MSG::default();
+        // Force creation of this thread's message queue before publishing the
+        // thread ID so PostThreadMessageW cannot race startup.
+        unsafe {
+            let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+        }
+        let tid = unsafe { GetCurrentThreadId() };
+        if ready_tx.send(tid).is_err() {
+            return;
+        }
+
+        let mut active: HashMap<i32, HotkeyHandler> = HashMap::new();
+        loop {
+            drain_commands(&cmd_rx, &mut active);
+            let ret = unsafe { GetMessageW(&mut msg, None, 0, 0) };
+            if ret.0 <= 0 {
+                break;
+            }
+            if msg.message == WM_HOTKEY_CMD {
+                drain_commands(&cmd_rx, &mut active);
+            } else if msg.message == WM_HOTKEY {
+                let id = msg.wParam.0 as i32;
+                if let Some(handler) = active.get(&id).cloned() {
+                    let _ = catch_unwind(AssertUnwindSafe(|| handler()));
+                }
+            }
+        }
+
+        for id in active.keys().copied() {
+            unsafe {
+                let _ = UnregisterHotKey(None, id);
+            }
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+mod platform {
+    //! Honest stub: this target has no global hotkey backend wired yet. The
+    //! manager's state machine is still compiled and tested, and real
+    //! registration returns [`HotkeyError::Unsupported`].
 
     use super::{HotkeyChord, HotkeyError, HotkeyHandler};
 
@@ -1118,15 +1564,116 @@ mod tests {
         assert_eq!(registration.chord(), Some(chord("cmd+shift+space")));
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     #[test]
-    fn registration_reports_unsupported_off_macos() {
-        match register_hotkey(chord("cmd+shift+space"), Arc::new(|| {})) {
-            Ok(_) => panic!("no Carbon off macOS"),
+    fn registration_reports_unsupported_off_macos_and_windows() {
+        match register_hotkey(chord("ctrl+shift+space"), Arc::new(|| {})) {
+            Ok(_) => panic!("no global hotkey backend on this platform"),
             Err(err) => {
                 assert_eq!(err, HotkeyError::Unsupported);
-                assert!(err.to_string().contains("macOS"));
+                assert!(err.to_string().contains("not supported"));
             }
         }
+    }
+
+    #[test]
+    fn platform_labels_and_defaults_match_os_conventions() {
+        assert_eq!(
+            default_hotkey_for(HotkeyPlatform::MacOs).canonical(),
+            "cmd+shift+space"
+        );
+        assert_eq!(
+            default_hotkey_for(HotkeyPlatform::Windows).canonical(),
+            "shift+ctrl+space"
+        );
+        assert_eq!(
+            default_hotkey_for(HotkeyPlatform::Linux).canonical(),
+            "shift+ctrl+space"
+        );
+
+        let desktop = DEFAULT_HOTKEY_DESKTOP;
+        assert_eq!(desktop.label_for(HotkeyPlatform::MacOs), "⌃⇧Space");
+        assert_eq!(
+            desktop.label_for(HotkeyPlatform::Windows),
+            "Ctrl+Shift+Space"
+        );
+        assert_eq!(desktop.label_for(HotkeyPlatform::Linux), "Ctrl+Shift+Space");
+
+        let win_chord = chord("cmd+option+k");
+        assert_eq!(win_chord.label_for(HotkeyPlatform::MacOs), "⌥⌘K");
+        assert_eq!(win_chord.label_for(HotkeyPlatform::Windows), "Alt+Win+K");
+    }
+
+    #[test]
+    fn windows_reserved_chords_reject_before_backend_and_allow_spotlight_chord() {
+        let backend = FakeBackend::default();
+        let log = Arc::clone(&backend.log);
+        let mut reg =
+            HotkeyRegistration::with_backend_for(backend, Arc::new(|| {}), HotkeyPlatform::Windows);
+
+        // Windows shell shortcuts and Suramak desktop shortcuts are rejected.
+        for blocked in ["cmd+l", "cmd+shift+s", "ctrl+q", "ctrl+r", "ctrl+shift+m"] {
+            let err = reg.change(chord(blocked)).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    HotkeyError::Reserved { .. } | HotkeyError::AppReserved { .. }
+                ),
+                "{blocked} should be refused on Windows, got {err:?}"
+            );
+        }
+        assert!(log.lock().unwrap().is_empty());
+
+        // Advisory collisions still register on Windows, with Windows phrasing.
+        assert!(
+            advisory_collision_for(&chord("ctrl+shift+r"), HotkeyPlatform::Windows)
+                .unwrap()
+                .contains("Ctrl+Shift+R")
+        );
+        // `cmd+space` is not Spotlight on Windows (it is Win+Space input switcher).
+        assert!(
+            reserved_by_system_for(&chord("cmd+space"), HotkeyPlatform::Windows)
+                .unwrap()
+                .contains("Win+Space")
+        );
+
+        reg.change(DEFAULT_HOTKEY_DESKTOP).unwrap();
+        assert_eq!(reg.chord(), Some(DEFAULT_HOTKEY_DESKTOP));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_hotkey_registers_detects_conflict_and_unregisters() {
+        let candidates = ["ctrl+alt+shift+k", "ctrl+alt+shift+j", "ctrl+alt+shift+y"];
+        let mut chosen = None;
+        let mut first_reg = None;
+        for candidate in candidates {
+            let c = chord(candidate);
+            match register_hotkey(c, Arc::new(|| {})) {
+                Ok(reg) => {
+                    chosen = Some(c);
+                    first_reg = Some(reg);
+                    break;
+                }
+                Err(HotkeyError::Conflict { .. }) => continue,
+                Err(err) => panic!("unexpected RegisterHotKey failure for {candidate}: {err}"),
+            }
+        }
+        let target = chosen.expect("at least one test hotkey chord should be available");
+        let first = first_reg.unwrap();
+        assert_eq!(first.chord(), Some(target));
+
+        let err = match register_hotkey(target, Arc::new(|| {})) {
+            Ok(_) => panic!("duplicate registration of {target} must conflict"),
+            Err(err) => err,
+        };
+        assert_eq!(err, HotkeyError::Conflict { chord: target });
+
+        first.unregister();
+
+        let re_registered =
+            register_hotkey(target, Arc::new(|| {})).expect("unregistered chord should be free");
+        assert_eq!(re_registered.chord(), Some(target));
+        re_registered.unregister();
     }
 }

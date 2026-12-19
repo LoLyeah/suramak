@@ -183,12 +183,23 @@ pub struct SourceResolution {
     pub warning: Option<String>,
 }
 
-/// Whether system-audio taps are available in this build/OS.
+/// Whether system-audio capture is available in this build/OS.
 ///
-/// Compile-time gate: only macOS builds carry the tap code. The macOS *runtime*
-/// gate (14.2+) is enforced by `suramak-taps`, whose `start` answer is surfaced
-/// as the recording error.
+/// Compile-time gate:
+/// - macOS: CoreAudio process taps via `suramak-taps` (runtime requires macOS 14.2+).
+/// - Windows: WASAPI render-endpoint loopback via `cpal`.
+/// - Linux: ALSA `pulse` monitor source via `PULSE_SOURCE=@DEFAULT_MONITOR@`.
 pub fn system_audio_available() -> bool {
+    cfg!(any(
+        target_os = "macos",
+        target_os = "windows",
+        target_os = "linux"
+    ))
+}
+
+/// Whether per-application system-audio filtering (`CaptureInput::AppAudio`) is
+/// available in this build/OS (macOS 14.2+ CoreAudio process taps only).
+pub fn app_audio_available() -> bool {
     cfg!(target_os = "macos")
 }
 
@@ -249,14 +260,97 @@ pub fn resolve_input_source(
     }
 }
 
-/// The one error for "this build/platform has no tap support" (Addendum A
-/// wording; shared by `resolve_input_source` and the M6 per-app path).
+/// The one error for "this build/platform has no system-audio support".
 fn system_audio_unavailable_error() -> AsrError {
     AsrError::Capture(
-        "system audio capture needs macOS 14.2+ (CoreAudio process taps) — \
-         this build/platform has no tap support; pick a microphone in Settings"
+        "system audio capture is only available on desktop platforms (macOS 14.2+, Windows, \
+         or Linux) — pick a microphone in Settings"
             .to_string(),
     )
+}
+
+/// The error when per-app audio filtering is requested off macOS.
+#[cfg(feature = "capture")]
+fn app_audio_unavailable_error() -> AsrError {
+    AsrError::Capture(
+        "per-app audio capture needs macOS 14.2+ (CoreAudio process taps) — \
+         this build/platform has no per-app tap support; pick System audio or a microphone in \
+         Settings"
+            .to_string(),
+    )
+}
+
+/// Formats a Windows WASAPI `default_output_config` error into an actionable
+/// loopback message (noting cpal 0.15's 24-bit mix-format limitation).
+#[cfg(any(all(windows, feature = "capture"), test))]
+fn map_windows_loopback_config_error(device_name: &str, raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("streamconfig")
+        || lower.contains("not supported")
+        || lower.contains("format")
+        || lower.contains("24")
+    {
+        format!(
+            "cannot open Windows system-audio loopback on '{device_name}' — if the output \
+             device uses a 24-bit format in Windows Sound properties, switch it to 16-bit or \
+             32-bit float ({raw})"
+        )
+    } else {
+        map_windows_capture_error(raw)
+    }
+}
+
+/// Maps Windows WASAPI / cpal error text into clear, actionable guidance
+/// pointing to Windows microphone privacy settings when the error indicates
+/// denied access, exclusive-mode contention, or an unavailable device.
+#[cfg(any(all(windows, feature = "capture"), test))]
+fn map_windows_capture_error(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("access is denied")
+        || lower.contains("access denied")
+        || lower.contains("e_accessdenied")
+        || lower.contains("0x80070005")
+        || lower.contains("permission")
+        || lower.contains("privacy")
+        || lower.contains("unauthorized")
+    {
+        return format!(
+            "microphone access was denied — enable microphone access for desktop apps in \
+             Windows Settings (ms-settings:privacy-microphone) ({raw})"
+        );
+    }
+    if lower.contains("exclusive")
+        || lower.contains("in use")
+        || lower.contains("device_in_use")
+        || lower.contains("0x8889000a")
+        || lower.contains("0x8889000e")
+        || lower.contains("sharing violation")
+        || lower.contains("busy")
+    {
+        return format!(
+            "the microphone is in use by another app or locked in exclusive mode — close other \
+             audio apps or check Windows Settings (ms-settings:privacy-microphone) ({raw})"
+        );
+    }
+    if lower.contains("device is no longer available")
+        || lower.contains("device not available")
+        || lower.contains("unavailable")
+        || lower.contains("invalidated")
+        || lower.contains("0x88890004")
+        || lower.contains("0x8889000f")
+        || lower.contains("0x80070490")
+        || lower.contains("not connected")
+        || lower.contains("disconnected")
+        || lower.contains("unplugged")
+        || lower.contains("no such device")
+        || lower.contains("not found")
+    {
+        return format!(
+            "the microphone is unavailable or disconnected — reconnect the device and verify \
+             access in Windows Settings (ms-settings:privacy-microphone) ({raw})"
+        );
+    }
+    raw.to_string()
 }
 
 /// One input the M6 multi-source recorder opens (a generalisation of
@@ -385,8 +479,8 @@ mod imp {
     use suramak_core::settings::AudioSource;
 
     use super::{
-        resolve_input_source, system_audio_available, AudioProcessInfo, CaptureInput,
-        InputDeviceInfo, ResolvedSource, RMS_WINDOW,
+        app_audio_available, resolve_input_source, system_audio_available, AudioProcessInfo,
+        CaptureInput, InputDeviceInfo, ResolvedSource, RMS_WINDOW,
     };
     use crate::capture_rt::{ring_capacity, CaptureConsumer, ConsumerThread, RtProducer};
     use crate::whisper::AsrError;
@@ -421,6 +515,10 @@ mod imp {
         /// non-zero when the consumer thread could not keep up (a dead or
         /// hopelessly starved thread), in which case the recording is short.
         dropped: Arc<AtomicU64>,
+        /// Session start instant (used for Linux monitor RTF telemetry at stop).
+        started: std::time::Instant,
+        /// Whether this session captures Linux monitor audio (M16g §6 RTF check).
+        is_linux_monitor: bool,
     }
 
     impl Recorder {
@@ -470,10 +568,13 @@ mod imp {
                 teardown: _,
                 mut consumer,
                 dropped,
+                started,
+                is_linux_monitor,
             } = self;
             drop(stream); // stops the cpal stream (and the RT callback)
             drop(tap); // then tears down aggregate device + tap (macOS system audio)
             consumer.shutdown(); // final drain + join
+            let wall_secs = started.elapsed().as_secs_f64();
             let dropped = dropped.load(Ordering::Relaxed);
             if dropped > 0 {
                 tracing::warn!(
@@ -486,6 +587,19 @@ mod imp {
                 .lock()
                 .map(|guard| guard.clone())
                 .unwrap_or_else(|poisoned| poisoned.into_inner().clone());
+            if is_linux_monitor && wall_secs >= 1.0 && sample_rate > 0 {
+                let audio_secs = samples.len() as f64 / f64::from(sample_rate);
+                let rtf = audio_secs / wall_secs;
+                if rtf < 0.9 {
+                    tracing::warn!(
+                        device = %device_name,
+                        rtf,
+                        audio_secs,
+                        wall_secs,
+                        "Linux system-audio monitor delivered fewer frames than expected (RTF < 0.9; sink may be suspended)"
+                    );
+                }
+            }
             AudioBuffer {
                 rate: sample_rate,
                 channels: 1,
@@ -494,13 +608,22 @@ mod imp {
         }
     }
 
+    /// Converts a cpal error into [`AsrError::Capture`], applying Windows
+    /// microphone privacy/contention guidance on Windows targets.
+    fn capture_error(err: impl std::fmt::Display) -> AsrError {
+        let raw = err.to_string();
+        #[cfg(windows)]
+        let message = super::map_windows_capture_error(&raw);
+        #[cfg(not(windows))]
+        let message = raw;
+        AsrError::Capture(message)
+    }
+
     /// Lists input devices with the host's default marker (uses one enumeration).
     pub fn list_input_devices_detailed() -> Result<Vec<InputDeviceInfo>, AsrError> {
         let host = cpal::default_host();
         let default_name = host.default_input_device().and_then(|d| d.name().ok());
-        let devices = host
-            .input_devices()
-            .map_err(|e| AsrError::Capture(e.to_string()))?;
+        let devices = host.input_devices().map_err(capture_error)?;
         let mut names = Vec::new();
         for device in devices {
             let name = device
@@ -565,17 +688,99 @@ mod imp {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    static LINUX_AUDIO_OPEN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(target_os = "linux")]
+    struct PulseSourceGuard {
+        previous: Option<std::ffi::OsString>,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl PulseSourceGuard {
+        fn set(source: &str) -> Self {
+            let previous = std::env::var_os("PULSE_SOURCE");
+            std::env::set_var("PULSE_SOURCE", source);
+            Self { previous }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for PulseSourceGuard {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(val) => std::env::set_var("PULSE_SOURCE", val),
+                None => std::env::remove_var("PULSE_SOURCE"),
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn linux_monitor_device(host: &cpal::Host) -> Result<cpal::Device, AsrError> {
+        for device in host.input_devices().map_err(capture_error)? {
+            if device.name().is_ok_and(|name| name == "pulse") {
+                return Ok(device);
+            }
+        }
+        for device in host.input_devices().map_err(capture_error)? {
+            if device.name().is_ok_and(|name| name == "default") {
+                return Ok(device);
+            }
+        }
+        host.default_input_device().ok_or_else(|| {
+            AsrError::Capture(
+                "no PulseAudio/PipeWire 'pulse' or 'default' capture device found for system \
+                 audio (install libasound2-plugins or pipewire-pulse)"
+                    .to_string(),
+            )
+        })
+    }
+
+    struct OpenTarget {
+        device: cpal::Device,
+        tap: Option<suramak_taps::SystemTap>,
+        warning: Option<String>,
+        supported: Option<cpal::SupportedStreamConfig>,
+        display_name: Option<String>,
+        is_loopback: bool,
+        is_linux_monitor: bool,
+        #[cfg(target_os = "linux")]
+        pulse_guard: Option<PulseSourceGuard>,
+    }
+
+    impl OpenTarget {
+        fn mic(device: cpal::Device, warning: Option<String>) -> Self {
+            Self {
+                device,
+                tap: None,
+                warning,
+                supported: None,
+                display_name: None,
+                is_loopback: false,
+                is_linux_monitor: false,
+                #[cfg(target_os = "linux")]
+                pulse_guard: None,
+            }
+        }
+    }
+
     /// Starts one capture session (the shared body of
     /// [`start_recording_with`] and [`start_recording_multi`]).
     fn start_one(input: &CaptureInput) -> Result<Recorder, AsrError> {
+        #[cfg(target_os = "linux")]
+        let _audio_open_lock = LINUX_AUDIO_OPEN_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
         let host = cpal::default_host();
         let devices = list_input_devices_detailed()?;
 
-        // System audio keeps its tap alive for the whole session (the aggregate
-        // device disappears with it), so it is created before the stream and moved
-        // into the `Recorder` on success.
-        let (device, tap, warning) = match input {
-            CaptureInput::Default => (default_input_device(&host)?, None, None),
+        // System audio keeps its tap alive for the whole session on macOS (the
+        // aggregate device disappears with it), opens WASAPI loopback on the
+        // default render endpoint on Windows, or opens ALSA `pulse` with scoped
+        // `PULSE_SOURCE=@DEFAULT_MONITOR@` on Linux.
+        let target = match input {
+            CaptureInput::Default => OpenTarget::mic(default_input_device(&host)?, None),
             CaptureInput::Device(name) => {
                 // Addendum A's documented resolution: case-insensitive match,
                 // missing name → system default *with a warning*.
@@ -586,9 +791,9 @@ mod imp {
                 )?;
                 match resolution.source {
                     ResolvedSource::Device(canonical) => {
-                        (device_by_name(&host, &canonical)?, None, None)
+                        OpenTarget::mic(device_by_name(&host, &canonical)?, None)
                     }
-                    _ => (default_input_device(&host)?, None, resolution.warning),
+                    _ => OpenTarget::mic(default_input_device(&host)?, resolution.warning),
                 }
             }
             CaptureInput::SystemAudio => {
@@ -598,10 +803,69 @@ mod imp {
                     system_audio_available(),
                 )?;
                 debug_assert_eq!(resolution.source, ResolvedSource::SystemAudio);
-                let tap = suramak_taps::SystemTap::start(&suramak_taps::TapConfig::system_audio())
-                    .map_err(|err| AsrError::Capture(err.to_string()))?;
-                let device = device_for_tap(&host, &tap)?;
-                (device, Some(tap), None)
+                #[cfg(target_os = "macos")]
+                {
+                    let tap =
+                        suramak_taps::SystemTap::start(&suramak_taps::TapConfig::system_audio())
+                            .map_err(|err| AsrError::Capture(err.to_string()))?;
+                    let device = device_for_tap(&host, &tap)?;
+                    OpenTarget {
+                        device,
+                        tap: Some(tap),
+                        warning: None,
+                        supported: None,
+                        display_name: None,
+                        is_loopback: false,
+                        is_linux_monitor: false,
+                    }
+                }
+                #[cfg(target_os = "windows")]
+                {
+                    let device = host.default_output_device().ok_or_else(|| {
+                        AsrError::Capture(
+                            "no default audio output device for system-audio loopback — connect \
+                             speakers or headphones and retry"
+                                .to_string(),
+                        )
+                    })?;
+                    let raw_name = device
+                        .name()
+                        .unwrap_or_else(|_| "<unnamed output device>".to_string());
+                    let supported = device.default_output_config().map_err(|err| {
+                        AsrError::Capture(super::map_windows_loopback_config_error(
+                            &raw_name,
+                            &err.to_string(),
+                        ))
+                    })?;
+                    OpenTarget {
+                        device,
+                        tap: None,
+                        warning: None,
+                        supported: Some(supported),
+                        display_name: Some(format!("{raw_name} (loopback)")),
+                        is_loopback: true,
+                        is_linux_monitor: false,
+                    }
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    let device = linux_monitor_device(&host)?;
+                    let pulse_guard = Some(PulseSourceGuard::set("@DEFAULT_MONITOR@"));
+                    OpenTarget {
+                        device,
+                        tap: None,
+                        warning: None,
+                        supported: None,
+                        display_name: Some("System audio (monitor)".to_string()),
+                        is_loopback: false,
+                        is_linux_monitor: true,
+                        pulse_guard,
+                    }
+                }
+                #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+                {
+                    return Err(super::system_audio_unavailable_error());
+                }
             }
             CaptureInput::AppAudio(pids) => {
                 if pids.is_empty() {
@@ -609,24 +873,55 @@ mod imp {
                         "the app-audio source has no processes — pick at least one app".to_string(),
                     ));
                 }
-                if !system_audio_available() {
-                    return Err(super::system_audio_unavailable_error());
+                if !app_audio_available() {
+                    return Err(super::app_audio_unavailable_error());
                 }
-                let tap = suramak_taps::SystemTap::start(&suramak_taps::TapConfig::app_audio(
-                    pids.clone(),
-                ))
-                .map_err(|err| AsrError::Capture(err.to_string()))?;
-                let device = device_for_tap(&host, &tap)?;
-                (device, Some(tap), None)
+                #[cfg(target_os = "macos")]
+                {
+                    let tap = suramak_taps::SystemTap::start(&suramak_taps::TapConfig::app_audio(
+                        pids.clone(),
+                    ))
+                    .map_err(|err| AsrError::Capture(err.to_string()))?;
+                    let device = device_for_tap(&host, &tap)?;
+                    OpenTarget {
+                        device,
+                        tap: Some(tap),
+                        warning: None,
+                        supported: None,
+                        display_name: None,
+                        is_loopback: false,
+                        is_linux_monitor: false,
+                    }
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let _ = pids;
+                    return Err(super::app_audio_unavailable_error());
+                }
             }
         };
 
-        let device_name = device
-            .name()
-            .unwrap_or_else(|_| "<unnamed device>".to_string());
-        let supported = device
-            .default_input_config()
-            .map_err(|e| AsrError::Capture(e.to_string()))?;
+        let OpenTarget {
+            device,
+            tap,
+            warning,
+            supported,
+            display_name,
+            is_loopback,
+            is_linux_monitor,
+            #[cfg(target_os = "linux")]
+            pulse_guard,
+        } = target;
+
+        let device_name = display_name.unwrap_or_else(|| {
+            device
+                .name()
+                .unwrap_or_else(|_| "<unnamed device>".to_string())
+        });
+        let supported = match supported {
+            Some(config) => config,
+            None => device.default_input_config().map_err(capture_error)?,
+        };
         let sample_format = supported.sample_format();
         let config: StreamConfig = supported.into();
 
@@ -643,12 +938,24 @@ mod imp {
         // the allocation happens here, at session start, never on the RT thread.
         let (producer, consumer) = RingBuffer::new(ring_capacity(config.sample_rate.0));
         let dropped = Arc::new(AtomicU64::new(0));
-        let consumer = CaptureConsumer::new(
-            consumer,
-            Arc::clone(&samples),
-            Arc::clone(&rms_bits),
-            window,
-        );
+        let started = std::time::Instant::now();
+        let consumer = if is_loopback {
+            CaptureConsumer::new_with_gap_fill(
+                consumer,
+                Arc::clone(&samples),
+                Arc::clone(&rms_bits),
+                window,
+                config.sample_rate.0,
+                started,
+            )
+        } else {
+            CaptureConsumer::new(
+                consumer,
+                Arc::clone(&samples),
+                Arc::clone(&rms_bits),
+                window,
+            )
+        };
         let consumer = ConsumerThread::spawn(consumer).map_err(|err| {
             AsrError::Capture(format!(
                 "could not start the audio capture consumer thread: {err}"
@@ -667,10 +974,10 @@ mod imp {
                         move |data: &[f32], _| {
                             sink.write_block(data, channels);
                         },
-                        stream_error(Arc::clone(&teardown)),
+                        stream_error(Arc::clone(&teardown), is_loopback),
                         None,
                     )
-                    .map_err(|e| AsrError::Capture(e.to_string()))?
+                    .map_err(capture_error)?
             }
             cpal::SampleFormat::I16 => {
                 let mut sink = RtProducer::new(producer, Arc::clone(&dropped));
@@ -681,10 +988,10 @@ mod imp {
                         move |data: &[i16], _| {
                             sink.write_block(data, channels);
                         },
-                        stream_error(Arc::clone(&teardown)),
+                        stream_error(Arc::clone(&teardown), is_loopback),
                         None,
                     )
-                    .map_err(|e| AsrError::Capture(e.to_string()))?
+                    .map_err(capture_error)?
             }
             cpal::SampleFormat::U16 => {
                 let mut sink = RtProducer::new(producer, Arc::clone(&dropped));
@@ -695,10 +1002,10 @@ mod imp {
                         move |data: &[u16], _| {
                             sink.write_block(data, channels);
                         },
-                        stream_error(Arc::clone(&teardown)),
+                        stream_error(Arc::clone(&teardown), is_loopback),
                         None,
                     )
-                    .map_err(|e| AsrError::Capture(e.to_string()))?
+                    .map_err(capture_error)?
             }
             other => {
                 return Err(AsrError::Capture(format!(
@@ -707,9 +1014,9 @@ mod imp {
             }
         };
 
-        stream
-            .play()
-            .map_err(|e| AsrError::Capture(e.to_string()))?;
+        stream.play().map_err(capture_error)?;
+        #[cfg(target_os = "linux")]
+        drop(pulse_guard);
 
         Ok(Recorder {
             stream,
@@ -722,6 +1029,8 @@ mod imp {
             teardown,
             consumer,
             dropped,
+            started,
+            is_linux_monitor,
         })
     }
 
@@ -812,15 +1121,25 @@ mod imp {
 
     /// The system host's default input device or a clear error.
     fn default_input_device(host: &cpal::Host) -> Result<cpal::Device, AsrError> {
-        host.default_input_device()
-            .ok_or_else(|| AsrError::Capture("no default input device".to_string()))
+        host.default_input_device().ok_or_else(|| {
+            #[cfg(windows)]
+            {
+                AsrError::Capture(
+                    "no default input device — connect a microphone and allow access in Windows \
+                     Settings (ms-settings:privacy-microphone)"
+                        .to_string(),
+                )
+            }
+            #[cfg(not(windows))]
+            {
+                AsrError::Capture("no default input device".to_string())
+            }
+        })
     }
 
     /// Case-insensitive input-device lookup by display name.
     fn device_by_name(host: &cpal::Host, name: &str) -> Result<cpal::Device, AsrError> {
-        let devices = host
-            .input_devices()
-            .map_err(|e| AsrError::Capture(e.to_string()))?;
+        let devices = host.input_devices().map_err(capture_error)?;
         for device in devices {
             if device
                 .name()
@@ -847,6 +1166,7 @@ mod imp {
     /// while the HAL device list was still settling crashed inside the HAL
     /// (`HALDeviceList::CopyDeviceByUID` → `CFStringCompare`, SIGSEGV on
     /// macOS 27, 2026-10-13 — probed live on the owner's Mac).
+    #[cfg(target_os = "macos")]
     fn device_for_tap(
         host: &cpal::Host,
         tap: &suramak_taps::SystemTap,
@@ -870,11 +1190,33 @@ mod imp {
 
     /// The line a cpal stream error logs, or `None` while the session is being
     /// torn down — see [`stream_error`]. Pure; unit-tested.
+    #[cfg(test)]
     pub(super) fn stream_error_line(teardown: bool, err: &cpal::StreamError) -> Option<String> {
+        stream_error_line_with(teardown, false, err)
+    }
+
+    /// [`stream_error_line`] parameterized by whether the stream is a Windows
+    /// WASAPI loopback (endpoint switch / disconnect reports an actionable
+    /// output-device hint).
+    pub(super) fn stream_error_line_with(
+        teardown: bool,
+        is_loopback: bool,
+        err: &cpal::StreamError,
+    ) -> Option<String> {
         if teardown {
             None
+        } else if is_loopback && matches!(err, cpal::StreamError::DeviceNotAvailable) {
+            Some(format!(
+                "audio capture error: the default audio output device changed or disconnected \
+                 during system-audio loopback ({err})"
+            ))
         } else {
-            Some(format!("audio capture error: {err}"))
+            let raw = err.to_string();
+            #[cfg(windows)]
+            let detail = super::map_windows_capture_error(&raw);
+            #[cfg(not(windows))]
+            let detail = raw;
+            Some(format!("audio capture error: {detail}"))
         }
     }
 
@@ -886,9 +1228,13 @@ mod imp {
     /// Stop on macOS, run11) — is a debug line instead: `Recorder::stop` marks
     /// the teardown before dropping the stream, so the noise disappears while
     /// genuine mid-recording errors stay loud (WORKORDER-HOTFIX-QUIT).
-    fn stream_error(teardown: Arc<AtomicBool>) -> impl FnMut(cpal::StreamError) + Send + 'static {
-        move |err: cpal::StreamError| match stream_error_line(
+    fn stream_error(
+        teardown: Arc<AtomicBool>,
+        is_loopback: bool,
+    ) -> impl FnMut(cpal::StreamError) + Send + 'static {
+        move |err: cpal::StreamError| match stream_error_line_with(
             teardown.load(Ordering::Relaxed),
+            is_loopback,
             &err,
         ) {
             Some(line) => eprintln!("{line}"),
@@ -1222,27 +1568,38 @@ mod tests {
     }
 
     #[test]
-    fn resolve_source_system_audio_requires_macos_support() {
+    fn resolve_source_system_audio_requires_desktop_support() {
         let devices = [device("MacBook Microphone", true)];
-        // macOS (available): the tap path is selected.
+        // Desktop (available): the system-audio path is selected.
         let resolution =
             resolve_input_source(&AudioSource::SystemAudio, &devices, true).expect("resolve");
         assert_eq!(resolution.source, ResolvedSource::SystemAudio);
         assert_eq!(resolution.warning, None);
 
-        // Non-macOS / older macOS: a clear error, never a silent microphone switch.
+        // Unavailable platform: a clear error, never a silent microphone switch.
         let err = resolve_input_source(&AudioSource::SystemAudio, &devices, false)
-            .expect_err("must fail without tap support");
+            .expect_err("must fail without system-audio support");
         match err {
             AsrError::Capture(message) => {
-                assert!(message.contains("macOS 14.2"), "unexpected: {message}");
+                assert!(
+                    message.contains("desktop platforms"),
+                    "unexpected: {message}"
+                );
                 assert!(message.contains("microphone"), "unexpected: {message}");
             }
             other => panic!("expected a capture error, got {other:?}"),
         }
 
-        // The compile-time probe agrees with the platform.
-        assert_eq!(system_audio_available(), cfg!(target_os = "macos"));
+        // The compile-time probes agree with the platform.
+        assert_eq!(
+            system_audio_available(),
+            cfg!(any(
+                target_os = "macos",
+                target_os = "windows",
+                target_os = "linux"
+            ))
+        );
+        assert_eq!(app_audio_available(), cfg!(target_os = "macos"));
     }
 
     /// Device enumeration smoke test (feature `capture-test`).
@@ -1382,5 +1739,78 @@ mod tests {
         };
         assert!(stream_error_line(false, &other).is_some());
         assert!(stream_error_line(true, &other).is_none());
+    }
+
+    #[test]
+    fn windows_capture_error_mapper_gives_actionable_guidance() {
+        for sample in [
+            "Access is denied. (0x80070005)",
+            "BackendSpecific: E_ACCESSDENIED",
+            "microphone permission denied",
+        ] {
+            let mapped = map_windows_capture_error(sample);
+            assert!(
+                mapped.contains("access was denied")
+                    && mapped.contains("ms-settings:privacy-microphone")
+                    && mapped.contains(sample),
+                "unexpected access-denied mapping: {mapped}"
+            );
+        }
+
+        for sample in [
+            "AUDCLNT_E_DEVICE_IN_USE (0x8889000A)",
+            "device is locked in exclusive mode",
+            "sharing violation on audio endpoint",
+        ] {
+            let mapped = map_windows_capture_error(sample);
+            assert!(
+                mapped.contains("exclusive mode")
+                    && mapped.contains("ms-settings:privacy-microphone")
+                    && mapped.contains(sample),
+                "unexpected exclusive-use mapping: {mapped}"
+            );
+        }
+
+        for sample in [
+            "The requested device is no longer available",
+            "AUDCLNT_E_DEVICE_INVALIDATED (0x88890004)",
+            "audio endpoint disconnected",
+        ] {
+            let mapped = map_windows_capture_error(sample);
+            assert!(
+                mapped.contains("unavailable or disconnected")
+                    && mapped.contains("ms-settings:privacy-microphone")
+                    && mapped.contains(sample),
+                "unexpected unavailable mapping: {mapped}"
+            );
+        }
+
+        let unrelated = "unsupported sample format I24";
+        assert_eq!(map_windows_capture_error(unrelated), unrelated);
+
+        let loopback_24 = map_windows_loopback_config_error(
+            "Speakers (Realtek)",
+            "StreamConfigNotSupported: 24-bit mix format",
+        );
+        assert!(
+            loopback_24.contains("Speakers (Realtek)") && loopback_24.contains("24-bit"),
+            "unexpected loopback 24-bit message: {loopback_24}"
+        );
+    }
+
+    #[cfg(feature = "capture")]
+    #[test]
+    fn loopback_device_not_available_names_output_device_switch() {
+        use super::imp::stream_error_line_with;
+
+        let gone = cpal::StreamError::DeviceNotAvailable;
+        let live = stream_error_line_with(false, true, &gone)
+            .expect("live loopback error must report output disconnect");
+        assert!(
+            live.contains("output device changed or disconnected")
+                && live.contains("system-audio loopback"),
+            "unexpected loopback error line: {live}"
+        );
+        assert_eq!(stream_error_line_with(true, true, &gone), None);
     }
 }

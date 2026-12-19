@@ -108,4 +108,11 @@
     <string name="mic_recovered_notification_empty">%1$s berakhir mendadak sebelum ada audio yang tersimpan.</string>
     <string name="mic_quit_title">Keluar dari Suramak?</string>
     <string name="mic_quit_body">Perekaman apa pun akan dihentikan, disimpan, dan masuk antrean transkripsi terlebih dahulu.</string>
+
+    <!-- M18.4: ubin Pengaturan Cepat. -->
+    <string name="tile_record_label">Rekam</string>
+    <string name="tile_record_subtitle_idle">Ketuk untuk merekam</string>
+    <string name="tile_record_subtitle_active">Merekam · ketuk untuk berhenti</string>
+    <string name="tile_record_subtitle_permission">Ketuk untuk izinkan mikrofon</string>
+    <string name="tile_record_subtitle_unlock">Buka kunci untuk merekam</string>
 </resources>

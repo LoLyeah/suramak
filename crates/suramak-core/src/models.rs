@@ -549,6 +549,173 @@ pub fn encoder_dir_ready(dir: &Path) -> bool {
     crate::download::dir_ready(dir, ENCODER_REQUIRED_FILES)
 }
 
+// ---------------------------------------------------------------------------
+// M17.2: Pinned optional local SLM models (Apache-2.0 GGUFs)
+// ---------------------------------------------------------------------------
+
+/// A pinned optional local SLM GGUF model for offline polish and structured
+/// meeting notes (M17.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SlmModelInfo {
+    pub id: &'static str,
+    pub display_name: &'static str,
+    pub hf_repo: &'static str,
+    pub hf_file: &'static str,
+    pub size_bytes: u64,
+    pub sha256: &'static str,
+    pub license: &'static str,
+    pub min_ram_bytes: u64,
+    pub context_tokens: u32,
+    pub translation_gate_passed: bool,
+    pub role: &'static str,
+}
+
+/// Pinned Apache-2.0 GGUF candidates verified in `docs/reports/M17a-slm-feasibility.md`.
+///
+/// `translation_gate_passed` stays `false` until a model passes the M17.3 EN↔ID
+/// bilingual evaluation gate; unpassed models are refused for local translation
+/// with zero fallback to remote endpoints.
+pub const SLM_MODELS: &[SlmModelInfo] = &[
+    SlmModelInfo {
+        id: "qwen2.5-1.5b-q4",
+        display_name: "Qwen 2.5 1.5B Instruct (Q4_K_M)",
+        hf_repo: "Qwen/Qwen2.5-1.5B-Instruct-GGUF",
+        hf_file: "qwen2.5-1.5b-instruct-q4_k_m.gguf",
+        size_bytes: 1_117_320_736,
+        sha256: "6a1a2eb6d15622bf3c96857206351ba97e1af16c30d7a74ee38970e434e9407e",
+        license: "Apache-2.0",
+        min_ram_bytes: 2_500_000_000,
+        context_tokens: 4096,
+        translation_gate_passed: false,
+        role: "compact local notes & draft refinement",
+    },
+    SlmModelInfo {
+        id: "qwen3-1.7b-q4",
+        display_name: "Qwen 3 1.7B (Q4_K_M)",
+        hf_repo: "unsloth/Qwen3-1.7B-GGUF",
+        hf_file: "Qwen3-1.7B-Q4_K_M.gguf",
+        size_bytes: 1_107_409_472,
+        sha256: "b139949c5bd74937ad8ed8c8cf3d9ffb1e99c866c823204dc42c0d91fa181897",
+        license: "Apache-2.0",
+        min_ram_bytes: 2_500_000_000,
+        context_tokens: 4096,
+        translation_gate_passed: false,
+        role: "compact multilingual local notes",
+    },
+    SlmModelInfo {
+        id: "qwen2.5-3b-q4",
+        display_name: "Qwen 2.5 3B Instruct (Q4_K_M)",
+        hf_repo: "Qwen/Qwen2.5-3B-Instruct-GGUF",
+        hf_file: "qwen2.5-3b-instruct-q4_k_m.gguf",
+        size_bytes: 2_104_932_768,
+        sha256: "626b4a6678b86442240e33df819e00132d3ba7dddfe1cdc4fbb18e0a9615c62d",
+        license: "Apache-2.0",
+        min_ram_bytes: 3_800_000_000,
+        context_tokens: 4096,
+        translation_gate_passed: false,
+        role: "higher-quality local notes & refinement",
+    },
+];
+
+/// Looks up a pinned local SLM by manifest id.
+pub fn slm_by_id(id: &str) -> Option<&'static SlmModelInfo> {
+    SLM_MODELS.iter().find(|m| m.id == id)
+}
+
+/// Returns the pinned download URL for a local SLM (`huggingface.co` or `hf-mirror.com`).
+pub fn slm_url(m: &SlmModelInfo, mirror: bool) -> String {
+    let host = if mirror {
+        "https://hf-mirror.com"
+    } else {
+        "https://huggingface.co"
+    };
+    format!("{host}/{}/resolve/main/{}", m.hf_repo, m.hf_file)
+}
+
+/// Returns the on-disk path for `m` inside `dir` (typically [`crate::paths::slm_models_dir`]).
+pub fn slm_path(dir: &Path, m: &SlmModelInfo) -> PathBuf {
+    dir.join(m.hf_file)
+}
+
+/// Reads the disk state of a pinned local SLM under `dir`.
+pub fn slm_file_state(dir: &Path, m: &SlmModelInfo) -> ModelFileState {
+    let dest = slm_path(dir, m);
+    let part = crate::download::part_path(&dest);
+    let part_present = std::fs::metadata(&part).is_ok_and(|meta| meta.is_file());
+    match std::fs::metadata(&dest) {
+        Ok(meta) if meta.is_file() => {
+            if meta.len() == m.size_bytes && !part_present {
+                ModelFileState::Verified
+            } else if meta.len() == m.size_bytes {
+                ModelFileState::Partial
+            } else {
+                ModelFileState::WrongSize
+            }
+        }
+        _ if part_present => ModelFileState::Partial,
+        _ => ModelFileState::Absent,
+    }
+}
+
+/// Removes an installed SLM file and any `.part` debris under `dir`.
+/// Returns the number of files deleted (`0`, `1`, or `2`).
+pub fn remove_slm_files(dir: &Path, m: &SlmModelInfo) -> Result<usize, crate::SuramakError> {
+    let dest = slm_path(dir, m);
+    let part = crate::download::part_path(&dest);
+    let mut removed = 0usize;
+    for path in [dest, part] {
+        match std::fs::remove_file(&path) {
+            Ok(()) => removed += 1,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(removed)
+}
+
+/// Downloads a pinned local SLM with free-space preflight, resume, progress/cancel
+/// callback, and post-download SHA-256 verification.
+pub fn download_slm_with_progress(
+    m: &SlmModelInfo,
+    dir: &Path,
+    mirror: bool,
+    on_progress: &mut dyn FnMut(u64, Option<u64>) -> bool,
+) -> Result<PathBuf, crate::SuramakError> {
+    std::fs::create_dir_all(dir)?;
+    let dest = slm_path(dir, m);
+
+    match slm_file_state(dir, m) {
+        ModelFileState::Verified => {
+            if crate::download::verify_sha256(&dest, m.sha256).is_ok() {
+                if !on_progress(m.size_bytes, Some(m.size_bytes)) {
+                    return Err(crate::SuramakError::Cancelled);
+                }
+                return Ok(dest);
+            }
+            // Exact size on disk but bad checksum: discard corrupt copy and re-fetch.
+            let _ = std::fs::remove_file(&dest);
+        }
+        ModelFileState::WrongSize => {
+            // Truncated or mismatched file: remove so download starts cleanly.
+            let _ = std::fs::remove_file(&dest);
+        }
+        ModelFileState::Partial | ModelFileState::Absent => {}
+    }
+
+    let part_len = std::fs::metadata(crate::download::part_path(&dest))
+        .map(|meta| meta.len())
+        .unwrap_or(0);
+    let needed = m.size_bytes.saturating_sub(part_len);
+    crate::download::check_space(dir, needed)?;
+
+    let url = slm_url(m, mirror);
+    crate::download::download_with_progress_checked(&url, &dest, m.sha256, |written| {
+        on_progress(written, Some(m.size_bytes))
+    })?;
+    crate::download::verify_sha256(&dest, m.sha256)?;
+    Ok(dest)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -896,5 +1063,74 @@ mod tests {
                 "{uncovered:?} must not be covered"
             );
         }
+    }
+
+    // ---- M17.2: Pinned local SLM catalog ------------------------------------
+
+    #[test]
+    fn slm_catalog_pins_three_apache2_models_with_valid_hashes_and_gates_off() {
+        assert_eq!(SLM_MODELS.len(), 3);
+        let ids: Vec<&str> = SLM_MODELS.iter().map(|m| m.id).collect();
+        assert_eq!(
+            ids,
+            vec!["qwen2.5-1.5b-q4", "qwen3-1.7b-q4", "qwen2.5-3b-q4"]
+        );
+
+        for m in SLM_MODELS {
+            assert_eq!(slm_by_id(m.id), Some(m));
+            assert_eq!(m.license, "Apache-2.0");
+            assert_eq!(m.sha256.len(), 64, "{}: sha256 length", m.id);
+            assert!(
+                m.sha256.chars().all(|c| c.is_ascii_hexdigit()),
+                "{}: sha256 hex",
+                m.id
+            );
+            assert!(m.size_bytes > 1_000_000_000, "{}: size", m.id);
+            assert!(m.min_ram_bytes >= 2_500_000_000, "{}: min_ram", m.id);
+            assert_eq!(m.context_tokens, 4096);
+            assert!(
+                !m.translation_gate_passed,
+                "{}: local translation gate must start OFF until evaluated",
+                m.id
+            );
+            assert!(slm_url(m, false).starts_with("https://huggingface.co/"));
+            assert!(slm_url(m, true).starts_with("https://hf-mirror.com/"));
+            assert!(slm_url(m, false).ends_with(m.hf_file));
+        }
+        assert!(slm_by_id("unknown-slm").is_none());
+    }
+
+    #[test]
+    fn slm_file_state_and_remove_cover_absent_partial_wrong_size_and_verified() {
+        let dir = temp_models("slm");
+        let m = slm_by_id("qwen2.5-1.5b-q4").unwrap();
+        let dest = slm_path(&dir, m);
+        let part = crate::download::part_path(&dest);
+
+        assert_eq!(slm_file_state(&dir, m), ModelFileState::Absent);
+
+        std::fs::write(&dest, b"corrupt").unwrap();
+        assert_eq!(slm_file_state(&dir, m), ModelFileState::WrongSize);
+
+        std::fs::remove_file(&dest).unwrap();
+        std::fs::write(&part, b"partial").unwrap();
+        assert_eq!(slm_file_state(&dir, m), ModelFileState::Partial);
+
+        sparse(&dest, m.size_bytes);
+        assert_eq!(
+            slm_file_state(&dir, m),
+            ModelFileState::Partial,
+            "leftover .part keeps file unverified"
+        );
+
+        std::fs::remove_file(&part).unwrap();
+        assert_eq!(slm_file_state(&dir, m), ModelFileState::Verified);
+
+        std::fs::write(&part, b"debris").unwrap();
+        assert_eq!(remove_slm_files(&dir, m).unwrap(), 2);
+        assert_eq!(slm_file_state(&dir, m), ModelFileState::Absent);
+        assert_eq!(remove_slm_files(&dir, m).unwrap(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

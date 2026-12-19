@@ -26,10 +26,13 @@
 //!   records the same rule, so it survives a reload).
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
-use suramak_core::settings::Settings;
+use suramak_core::models::slm_by_id;
+use suramak_core::settings::{PolishBackendKind, Settings};
 use suramak_core::translate::{
-    TargetLanguage, TranslationProgress, TranslationRecord, TranslationRun,
+    check_local_translation_gate, TargetLanguage, TranslationProgress, TranslationRecord,
+    TranslationRun,
 };
 
 use super::{AppState, Effect};
@@ -55,6 +58,25 @@ pub fn bilingual_gate(settings: &Settings, key_present: bool) -> Result<(), Stri
     let Some(polish) = &settings.polish else {
         return Err(BILINGUAL_SETUP_NOTE.to_string());
     };
+    if polish.backend == PolishBackendKind::LocalSlm {
+        let model_id = polish
+            .local_model_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| {
+                "local polish is selected with no model — local translation is unavailable (no \
+                 remote fallback)"
+                    .to_string()
+            })?;
+        let model = slm_by_id(model_id).ok_or_else(|| {
+            format!(
+                "unknown local model '{model_id}' — local translation is unavailable (no remote \
+                 fallback)"
+            )
+        })?;
+        return check_local_translation_gate(polish, model);
+    }
     if polish.base_url.trim().is_empty() {
         return Err(BILINGUAL_SETUP_NOTE.to_string());
     }
@@ -66,6 +88,26 @@ macOS/Windows, or set SURAMAK_OPENAI_API_KEY on Linux"
         );
     }
     Ok(())
+}
+
+/// M17.3: bilingual gate including local SLM installation/RAM/runtime checks
+/// when `PolishBackendKind::LocalSlm` is selected (strict zero fallback).
+pub fn bilingual_gate_with_local(
+    settings: &Settings,
+    key_present: bool,
+    slm_dir: &Path,
+    host_ram_bytes: u64,
+    runtime_available: bool,
+) -> Result<(), String> {
+    let Some(polish) = &settings.polish else {
+        return Err(BILINGUAL_SETUP_NOTE.to_string());
+    };
+    if polish.backend == PolishBackendKind::LocalSlm {
+        let model =
+            super::polish::local_polish_gate(settings, slm_dir, host_ram_bytes, runtime_available)?;
+        return check_local_translation_gate(polish, model);
+    }
+    bilingual_gate(settings, key_present)
 }
 
 /// Lifecycle of the bilingual export run.
@@ -462,6 +504,7 @@ mod tests {
                 base_url: base_url.to_string(),
                 model: "mock-model".to_string(),
                 send_audio: false,
+                ..PolishSettings::default()
             }),
             ..Settings::default()
         }
@@ -486,6 +529,7 @@ mod tests {
                 base_url: "  ".to_string(),
                 model: "m".to_string(),
                 send_audio: false,
+                ..PolishSettings::default()
             }),
             ..Settings::default()
         };
@@ -495,6 +539,43 @@ mod tests {
         let err = bilingual_gate(&configured, false).unwrap_err();
         assert!(err.contains("API key"), "{err}");
         assert!(bilingual_gate(&configured, true).is_ok());
+    }
+
+    #[test]
+    fn local_backend_refuses_unpassed_translation_without_remote_fallback() {
+        let local_with_remote_creds = Settings {
+            polish: Some(PolishSettings {
+                base_url: "https://api.openai.com/v1".to_string(),
+                model: "gpt-4o-mini".to_string(),
+                send_audio: false,
+                backend: PolishBackendKind::LocalSlm,
+                local_model_id: Some("qwen2.5-1.5b-q4".to_string()),
+                local_translation_enabled: true,
+            }),
+            ..Settings::default()
+        };
+        // Even with remote URL + key_present = true and opt-in true, all pinned
+        // models have `translation_gate_passed = false`, so local translation
+        // must refuse and never fall back to remote.
+        let err = bilingual_gate(&local_with_remote_creds, true).unwrap_err();
+        assert!(
+            err.to_lowercase().contains("local") || err.to_lowercase().contains("gate"),
+            "unexpected: {err}"
+        );
+
+        let temp_dir =
+            std::env::temp_dir().join(format!("suramak-bilingual-local-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let err = bilingual_gate_with_local(
+            &local_with_remote_creds,
+            true,
+            &temp_dir,
+            16_000_000_000,
+            true,
+        )
+        .unwrap_err();
+        assert!(err.contains("not downloaded"), "unexpected: {err}");
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
     #[test]
@@ -961,11 +1042,17 @@ mod tests {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let root = std::env::temp_dir().join(format!("suramak-ui-bi-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
+        let previous_data = std::env::var_os("SURAMAK_DATA_DIR");
         let previous_xdg = std::env::var_os("XDG_DATA_HOME");
         let previous_key = std::env::var_os("SURAMAK_OPENAI_API_KEY");
+        std::env::set_var("SURAMAK_DATA_DIR", &root);
         std::env::set_var("XDG_DATA_HOME", &root);
         std::env::set_var("SURAMAK_OPENAI_API_KEY", "test-key");
         let out = f();
+        match previous_data {
+            Some(value) => std::env::set_var("SURAMAK_DATA_DIR", value),
+            None => std::env::remove_var("SURAMAK_DATA_DIR"),
+        }
         match previous_xdg {
             Some(value) => std::env::set_var("XDG_DATA_HOME", value),
             None => std::env::remove_var("XDG_DATA_HOME"),

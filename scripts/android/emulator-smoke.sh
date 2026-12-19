@@ -1326,6 +1326,27 @@ else
   echo "   cancel:   the notification's Cancel path was exercised on run 1"
 fi
 
+# --- M18.4: Quick Settings tile registration & listening state ---------------
+echo "== M18.4: Quick Settings tile state check =="
+TILE_COMPONENT="$PACKAGE/app.suramak.mic.SuramakTileService"
+"$ADB" logcat -c 2>/dev/null || true
+if "$ADB" shell cmd statusbar add-tile "$TILE_COMPONENT" >"$OUT/qs-tile-add.txt" 2>&1; then
+  "$ADB" shell cmd statusbar expand-settings >"$OUT/qs-tile-expand.txt" 2>&1 || true
+  sleep 2
+  "$ADB" shell dumpsys statusbar >"$OUT/qs-statusbar.txt" 2>&1 || true
+  timeout 15 "$ADB" logcat -d -s SuramakTile:I >"$OUT/qs-tile-log.txt" 2>/dev/null || true
+  "$ADB" shell cmd statusbar collapse >"$OUT/qs-tile-collapse.txt" 2>&1 || true
+  "$ADB" shell cmd statusbar remove-tile "$TILE_COMPONENT" >"$OUT/qs-tile-remove.txt" 2>&1 || true
+  if grep -q "onStartListening phase=" "$OUT/qs-tile-log.txt"; then
+    TILE_LINE="$(grep 'onStartListening phase=' "$OUT/qs-tile-log.txt" | tail -1)"
+    echo "   qs-tile:  $TILE_LINE"
+  else
+    fail "SuramakTileService was added via cmd statusbar add-tile but never logged onStartListening (see $OUT/qs-tile-log.txt)"
+  fi
+else
+  echo "   qs-tile:  NOTE — headless cmd statusbar add-tile unavailable on this emulator image (see $OUT/qs-tile-add.txt)"
+fi
+
 echo "SMOKE-OK: install → launch → compact Library painted → Settings swipes and taps → monkey survived → voice-note share sheet"
 echo "artifacts: $OUT (library.png, launch-onboarding.png, settings-before.png, settings-after-swipe.png,"
 echo "           settings-bottom.png, settings-swipe-diff.json, input-log.txt, layout.txt, model-log.txt, logcat-full.txt)"

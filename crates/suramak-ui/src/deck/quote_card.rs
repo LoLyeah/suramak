@@ -20,6 +20,8 @@ use crate::deck::type_scale;
 
 /// The logical card width (1080 physical at the 2× raster).
 pub const CARD_WIDTH: f32 = 540.0;
+/// Logical desktop card width (`1200` physical pixels at [`CARD_SCALE`], M18.2).
+pub const DESKTOP_CARD_WIDTH: f32 = 600.0;
 /// The raster scale (physical pixels per point).
 pub const CARD_SCALE: f32 = 2.0;
 /// The narrowest card the layout allows (a very short quote).
@@ -74,12 +76,14 @@ pub fn render(card: &QuoteCard<'_>, width: f32) -> Shot {
         0.0
     };
     let height = (margin * 2.0
+        + 24.0
         + title_galley.size().y
         + 18.0
         + attribution_h
         + 22.0
         + body_galley.size().y
-        + 56.0)
+        + 20.0
+        + 44.0)
         .clamp(CARD_MIN_HEIGHT, CARD_MAX_HEIGHT);
     let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, height));
 
@@ -124,7 +128,14 @@ pub fn render(card: &QuoteCard<'_>, width: f32) -> Shot {
         );
         top += 22.0;
 
-        painter.galley(pos2(left, top), body_galley.clone(), tokens.ink);
+        let divider_y = card_rect.bottom() - 44.0;
+        let body_clip = Rect::from_min_max(
+            pos2(card_rect.left(), top),
+            pos2(card_rect.right(), (divider_y - 8.0).max(top)),
+        );
+        painter
+            .with_clip_rect(body_clip)
+            .galley(pos2(left, top), body_galley.clone(), tokens.ink);
 
         // The footer sits on the card's bottom edge, above the last line.
         let footer = type_scale::mono();
@@ -138,8 +149,8 @@ pub fn render(card: &QuoteCard<'_>, width: f32) -> Shot {
         // A hairline separates the quote from the mark.
         painter.line_segment(
             [
-                pos2(left, card_rect.bottom() - 44.0),
-                pos2(card_rect.right() - 24.0, card_rect.bottom() - 44.0),
+                pos2(left, divider_y),
+                pos2(card_rect.right() - 24.0, divider_y),
             ],
             Stroke::new(1.0_f32, tokens.hairline),
         );
@@ -150,6 +161,11 @@ pub fn render(card: &QuoteCard<'_>, width: f32) -> Shot {
             StrokeKind::Inside,
         );
     })
+}
+
+/// Renders one card at the desktop quote-card width (`1200` physical pixels, M18.2).
+pub fn render_desktop(card: &QuoteCard<'_>) -> Shot {
+    render(card, DESKTOP_CARD_WIDTH)
 }
 
 /// Writes the card as a PNG (the one file the platform shares).
@@ -225,5 +241,68 @@ mod tests {
         assert_eq!(first.width, second.width);
         assert_eq!(first.height, second.height);
         assert_eq!(first.pixels, second.pixels);
+    }
+
+    #[test]
+    fn desktop_card_renders_1200px_wide_in_light_and_dark() {
+        let light = render_desktop(&card(
+            "Keputusan rapat hari ini: fokus ke kualitas transkrip Bahasa Indonesia.",
+            AppTheme::Light,
+        ));
+        let dark = render_desktop(&card(
+            "Keputusan rapat hari ini: fokus ke kualitas transkrip Bahasa Indonesia.",
+            AppTheme::Dark,
+        ));
+        assert_eq!(light.width, (DESKTOP_CARD_WIDTH * CARD_SCALE) as usize);
+        assert_eq!(dark.width, (DESKTOP_CARD_WIDTH * CARD_SCALE) as usize);
+        assert_eq!(light.width, 1200);
+        assert!(light.painted_fraction(Color32::BLACK) > 0.9);
+        assert!(dark.painted_fraction(Color32::BLACK) > 0.9);
+        assert_ne!(light.pixels, dark.pixels);
+
+        if std::env::var("SURAMAK_UPDATE_SHOTS").as_deref() == Ok("1") {
+            let shots_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/ui-desktop/shots");
+            std::fs::create_dir_all(&shots_dir).expect("create shots dir");
+            write_png(&shots_dir.join("quote-light.png"), &light).expect("write light quote");
+            write_png(&shots_dir.join("quote-dark.png"), &dark).expect("write dark quote");
+        }
+    }
+
+    #[test]
+    fn desktop_card_supports_plain_and_speaker_attributed_segments() {
+        let plain = render_desktop(&QuoteCard {
+            title: "Catatan Pagi",
+            attribution: None,
+            body: "Target minggu ini adalah menyelesaikan audit modul audio.",
+            theme: AppTheme::Dark,
+        });
+        let attributed = render_desktop(&QuoteCard {
+            title: "Catatan Pagi",
+            attribution: Some("Pembicara 1 — Sari"),
+            body: "Target minggu ini adalah menyelesaikan audit modul audio.",
+            theme: AppTheme::Dark,
+        });
+        assert_eq!(plain.width, 1200);
+        assert_eq!(attributed.width, 1200);
+        assert!(plain.height >= (CARD_MIN_HEIGHT * CARD_SCALE) as usize);
+        assert!(attributed.height >= plain.height);
+        assert_ne!(plain.pixels, attributed.pixels);
+    }
+
+    #[test]
+    fn desktop_card_clamps_long_paragraphs_and_handles_indonesian_diacritics() {
+        let giant_body = "Bahasa Indonesia, café, naïve, — kutipan \"lurus\" dan ‘melengkung’, \
+            serta catatan rapat kuartal keempat tentang arsitektur lokal tanpa jaringan. "
+            .repeat(18);
+        let giant = render_desktop(&QuoteCard {
+            title: "Ringkasan Rapat Panjang",
+            attribution: Some("Pembicara 2"),
+            body: &giant_body,
+            theme: AppTheme::Light,
+        });
+        assert_eq!(giant.width, 1200);
+        assert_eq!(giant.height, (CARD_MAX_HEIGHT * CARD_SCALE) as usize);
+        assert!(giant.painted_fraction(Color32::BLACK) > 0.9);
     }
 }

@@ -63,11 +63,23 @@ pub struct AsrSettings {
     pub model_explicitly_chosen: bool,
 }
 
+/// M17.2: Explicitly selected Polish backend. Never falls back automatically
+/// between `RemoteEndpoint` and `LocalSlm`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PolishBackendKind {
+    #[default]
+    RemoteEndpoint,
+    LocalSlm,
+}
+
 /// LLM polish settings.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PolishSettings {
     /// OpenAI-compatible API base URL.
+    #[serde(default)]
     pub base_url: String,
+    #[serde(default)]
     pub model: String,
     /// M11: "Send the recording too (audio-aware polish)" — **OFF by
     /// default**; missing in older settings files → `false`, which keeps the
@@ -75,6 +87,17 @@ pub struct PolishSettings {
     /// uploaded to the configured endpoint alongside the transcript.
     #[serde(default)]
     pub send_audio: bool,
+    /// M17.2: backend selector (`remote_endpoint` vs `local_slm`). Missing in
+    /// older settings files → `RemoteEndpoint`.
+    #[serde(default)]
+    pub backend: PolishBackendKind,
+    /// M17.2: pinned local SLM manifest id when `backend == LocalSlm`.
+    #[serde(default)]
+    pub local_model_id: Option<String>,
+    /// M17.3: opt-in toggle for local bilingual translation (additionally gated
+    /// on the selected model's `translation_gate_passed`).
+    #[serde(default)]
+    pub local_translation_enabled: bool,
 }
 
 /// Storage settings.
@@ -420,7 +443,7 @@ impl Settings {
         let text = toml::to_string_pretty(self)?;
         let tmp = temp_sibling(path);
         std::fs::write(&tmp, text)?;
-        if let Err(err) = std::fs::rename(&tmp, path) {
+        if let Err(err) = crate::fs_util::rename_with_retry(&tmp, path) {
             // Never leave the half-finished sibling behind.
             let _ = std::fs::remove_file(&tmp);
             return Err(err.into());
@@ -569,6 +592,7 @@ font_scale = 1.0
                     base_url: "http://localhost:11434/v1".to_string(),
                     model: "m".to_string(),
                     send_audio: send,
+                    ..PolishSettings::default()
                 }),
                 ..Settings::default()
             };
@@ -1038,5 +1062,52 @@ font_scale = 1.0
         // Never blank.
         assert_eq!(name(""), "Folder");
         assert_eq!(name("/"), "Folder");
+    }
+
+    // ---- M17.2: Polish backend selector & local SLM fields ------------------
+
+    #[test]
+    fn polish_backend_kind_defaults_to_remote_and_roundtrips_local_slm() {
+        // Legacy `[polish]` table without M17 keys deserializes as RemoteEndpoint.
+        let legacy = r#"
+[asr]
+model_id = "tiny"
+language = "auto"
+translate_to_english = false
+
+[polish]
+base_url = "https://api.example.com/v1"
+model = "gpt-4o-mini"
+
+[storage]
+keep_audio = false
+
+[ui]
+glass = "auto"
+font_scale = 1.0
+"#;
+        let parsed: Settings = toml::from_str(legacy).expect("legacy polish settings load");
+        let p = parsed.polish.expect("polish section");
+        assert_eq!(p.backend, PolishBackendKind::RemoteEndpoint);
+        assert_eq!(p.local_model_id, None);
+        assert!(!p.local_translation_enabled);
+
+        // LocalSlm roundtrips cleanly even with empty remote URL/model.
+        let local = Settings {
+            polish: Some(PolishSettings {
+                backend: PolishBackendKind::LocalSlm,
+                local_model_id: Some("qwen2.5-1.5b-q4".to_string()),
+                local_translation_enabled: true,
+                ..PolishSettings::default()
+            }),
+            ..Settings::default()
+        };
+        let toml_text = toml::to_string_pretty(&local).expect("serialize local polish");
+        assert!(toml_text.contains("backend = \"local_slm\""), "{toml_text}");
+        let back: Settings = toml::from_str(&toml_text).expect("deserialize local polish");
+        let bp = back.polish.expect("polish section");
+        assert_eq!(bp.backend, PolishBackendKind::LocalSlm);
+        assert_eq!(bp.local_model_id.as_deref(), Some("qwen2.5-1.5b-q4"));
+        assert!(bp.local_translation_enabled);
     }
 }

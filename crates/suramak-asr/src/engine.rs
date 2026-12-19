@@ -936,4 +936,47 @@ mod tests {
             assert_eq!(decision.warning, None, "{setting:?}");
         }
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_never_selects_speech_transcriber_and_routes_to_whisper_with_reason() {
+        let current = EngineAvailability::current(Path::new("ggml-tiny.bin"), Some("en"));
+        assert!(!current.macos);
+        assert!(!current.speech_transcriber_compiled);
+        assert!(!current.speech_transcriber_available);
+        assert!(!current.speech_transcriber_ready());
+
+        // SpeechTranscriber-only covered language ("ja"): must route to Whisper (CPU)
+        // with the named macOS-only reason.
+        let ja_decision = resolve_for(
+            Path::new("ggml-tiny.bin"),
+            EngineSetting::Auto,
+            true,
+            Some("ja"),
+        );
+        assert_eq!(ja_decision.engine, EngineId::Cpu);
+        assert!(ja_decision.engine.is_whisper());
+        let warning = ja_decision
+            .warning
+            .expect("Windows SpeechTranscriber miss must name the reason");
+        assert!(
+            warning.contains("SpeechTranscriber is macOS-only"),
+            "unexpected warning: {warning}"
+        );
+
+        // Shared covered language ("en") without Parakeet also falls back to Whisper
+        // (CPU) and names SpeechTranscriber's blocker.
+        let mut no_parakeet = current;
+        no_parakeet.parakeet_compiled = false;
+        no_parakeet.parakeet_installed = false;
+        let en_decision = resolve_engine(EngineSetting::Auto, true, Some("en"), &no_parakeet);
+        assert_eq!(en_decision.engine, EngineId::Cpu);
+        let en_warning = en_decision
+            .warning
+            .expect("Windows fast-engine miss must name blockers");
+        assert!(
+            en_warning.contains("SpeechTranscriber is macOS-only"),
+            "unexpected warning: {en_warning}"
+        );
+    }
 }

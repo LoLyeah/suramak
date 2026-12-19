@@ -20,10 +20,12 @@ use crate::app::controls::{self, Tier};
 use crate::motion::{self, Motion};
 use crate::theme::Tokens;
 
-use super::model_manager::{human_size, DownloadState, InstallState, ModelRow};
+use super::model_manager::{human_size, slm_state_label, DownloadState, InstallState, ModelRow};
 use super::views::{pane_caption, pane_title, PANE_PAD_X};
-use super::{AppState, Effect};
+use super::{AppState, Effect, LocalSlmLoadState, SlmRowState};
 
+/// Core ML `.mlmodelc` encoders only exist on macOS; hide the column elsewhere.
+const SHOW_ENCODER_COLUMN: bool = cfg!(target_os = "macos");
 const ROW_HEIGHT: f32 = 46.0;
 /// Narrow layout: the row grows to two lines (state line + actions line).
 const ROW_HEIGHT_NARROW: f32 = 78.0;
@@ -162,6 +164,9 @@ pub fn ui(
                         narrow,
                     );
                 }
+                // M17.2: optional pinned local Polish SLM models.
+                ui.add_space(18.0);
+                slm_models_section(ui, tokens, motion, state, effects, width);
                 // Bottom reserve (M9e): the floating record pill floats over
                 // the window's bottom ~76 pt; when the table is scrolled to
                 // its end the last row must clear it (the row's action line
@@ -226,13 +231,15 @@ fn header_row(
         font.clone(),
         dim,
     );
-    painter.text(
-        pos2(left + 395.0, y),
-        Align2::LEFT_TOP,
-        "ENCODER",
-        font.clone(),
-        dim,
-    );
+    if SHOW_ENCODER_COLUMN {
+        painter.text(
+            pos2(left + 395.0, y),
+            Align2::LEFT_TOP,
+            "ENCODER",
+            font.clone(),
+            dim,
+        );
+    }
     if !narrow {
         painter.text(
             pos2(right - 330.0, y),
@@ -322,16 +329,19 @@ fn model_row(
         small.clone(),
         install_color,
     );
-    painter.text(
-        pos2(left + 395.0, y + 8.0),
-        Align2::LEFT_TOP,
-        row.encoder.label(),
-        small.clone(),
-        tokens.ink_soft,
-    );
-    if row.is_default {
+    if SHOW_ENCODER_COLUMN {
         painter.text(
-            pos2(left + 475.0, y + 8.0),
+            pos2(left + 395.0, y + 8.0),
+            Align2::LEFT_TOP,
+            row.encoder.label(),
+            small.clone(),
+            tokens.ink_soft,
+        );
+    }
+    if row.is_default {
+        let default_x = if SHOW_ENCODER_COLUMN { 475.0 } else { 395.0 };
+        painter.text(
+            pos2(left + default_x, y + 8.0),
             Align2::LEFT_TOP,
             "● default",
             small.clone(),
@@ -459,6 +469,234 @@ fn download_bytes_total(download: &DownloadState, manifest: u64) -> u64 {
     }
 }
 
+/// M17.2: optional pinned local Polish SLM catalog rendered below the Whisper
+/// models table (Apache-2.0 GGUF files, RAM-fit badge, download/cancel/delete/
+/// select/unload actions, zero automatic remote fallback).
+fn slm_models_section(
+    ui: &mut egui::Ui,
+    tokens: &Tokens,
+    motion: &Motion,
+    state: &mut AppState,
+    effects: &mut Vec<Effect>,
+    width: f32,
+) {
+    ui.label(
+        egui::RichText::new("Local Polish models (optional, Apache-2.0)")
+            .font(FontId::new(16.0, crate::theme::serif_family()))
+            .color(tokens.ink),
+    );
+    let runtime_note = if state.slm_runtime_available {
+        "Local runtime ready — runs offline in an isolated subprocess (zero remote fallback)."
+    } else {
+        "Local runtime binary not detected — set SURAMAK_SLM_BIN or place suramak-slm next to the \
+         app to run downloaded models offline."
+    };
+    let load_note = match &state.slm_load_state {
+        LocalSlmLoadState::Unloaded => "Memory: unloaded (0 MB resident)".to_string(),
+        LocalSlmLoadState::Loading(id) => format!("Memory: loading {id}…"),
+        LocalSlmLoadState::Loaded(id) => format!("Memory: loaded {id}"),
+        LocalSlmLoadState::Failed(err) => format!("Memory: load failed ({err})"),
+    };
+    pane_caption(ui, runtime_note, tokens, !state.slm_runtime_available);
+    pane_caption(
+        ui,
+        &load_note,
+        tokens,
+        matches!(state.slm_load_state, LocalSlmLoadState::Failed(_)),
+    );
+    ui.add_space(6.0);
+
+    let slm_rows: Vec<SlmRowState> = state.slm_rows.clone();
+    let slm_download = state.slm_download.clone();
+    let any_downloading = slm_download.as_ref().is_some_and(DownloadState::is_running);
+
+    if slm_rows.is_empty() {
+        pane_caption(ui, "No pinned local Polish models loaded.", tokens, false);
+        return;
+    }
+
+    for row in &slm_rows {
+        let running_this = slm_download.as_ref().and_then(DownloadState::active_id) == Some(row.id);
+        let cancelling_this = running_this
+            && slm_download
+                .as_ref()
+                .is_some_and(DownloadState::is_cancelling);
+        egui::Frame::NONE
+            .fill(tokens.card)
+            .stroke(egui::Stroke::new(tokens.stroke.hairline, tokens.hairline))
+            .corner_radius(CornerRadius::same(tokens.radius.row))
+            .inner_margin(egui::Margin::symmetric(10, 8))
+            .show(ui, |ui| {
+                ui.set_min_width((width - 20.0).max(240.0));
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        egui::RichText::new(row.display_name)
+                            .font(FontId::new(12.5, FontFamily::Proportional))
+                            .color(tokens.ink),
+                    );
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} · {} · {}",
+                            row.id,
+                            human_size(row.size_bytes),
+                            row.license
+                        ))
+                        .font(FontId::new(10.5, FontFamily::Monospace))
+                        .color(tokens.ink_soft),
+                    );
+                    let (fit_label, fit_color) = if row.fits_ram {
+                        (
+                            format!("RAM ≥ {} · fits", human_size(row.min_ram_bytes)),
+                            tokens.ink_soft,
+                        )
+                    } else {
+                        (
+                            format!("RAM ≥ {} · needs more RAM", human_size(row.min_ram_bytes)),
+                            tokens.record_red_text,
+                        )
+                    };
+                    ui.label(
+                        egui::RichText::new(fit_label)
+                            .font(FontId::new(10.5, FontFamily::Monospace))
+                            .color(fit_color),
+                    );
+                    let state_color = match row.state {
+                        suramak_core::models::ModelFileState::Verified => tokens.ink,
+                        suramak_core::models::ModelFileState::Partial => tokens.accent,
+                        suramak_core::models::ModelFileState::WrongSize => tokens.record_red_text,
+                        suramak_core::models::ModelFileState::Absent => tokens.ink_soft,
+                    };
+                    ui.label(
+                        egui::RichText::new(slm_state_label(row.state))
+                            .font(FontId::new(10.5, FontFamily::Monospace))
+                            .color(state_color),
+                    );
+                    if row.selected {
+                        ui.label(
+                            egui::RichText::new("● selected")
+                                .font(FontId::new(10.5, FontFamily::Monospace))
+                                .color(tokens.accent),
+                        );
+                    }
+                    if row.loaded {
+                        ui.label(
+                            egui::RichText::new("● loaded")
+                                .font(FontId::new(10.5, FontFamily::Monospace))
+                                .color(tokens.accent),
+                        );
+                    }
+                });
+                ui.label(
+                    egui::RichText::new(row.role)
+                        .size(11.0)
+                        .color(tokens.ink_soft),
+                );
+                if running_this {
+                    if let Some(dl) = &slm_download {
+                        let pct = dl.percent().unwrap_or(0);
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{}% — {} / {}",
+                                pct,
+                                human_size(download_bytes_done(dl)),
+                                human_size(download_bytes_total(dl, row.size_bytes)),
+                            ))
+                            .font(FontId::new(10.5, FontFamily::Monospace))
+                            .color(tokens.ink_soft),
+                        );
+                    }
+                }
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if running_this {
+                        let cancel = controls::button(
+                            ui,
+                            tokens,
+                            motion,
+                            ("slm-cancel", row.id),
+                            if cancelling_this {
+                                "Cancelling…"
+                            } else {
+                                "Cancel"
+                            },
+                            Tier::Secondary,
+                            !cancelling_this,
+                        );
+                        if cancel.clicked() {
+                            effects.push(Effect::CancelSlmDownload);
+                        }
+                    } else {
+                        let dl_label = match row.state {
+                            suramak_core::models::ModelFileState::Partial => "Resume",
+                            _ => "Download",
+                        };
+                        let download = controls::button(
+                            ui,
+                            tokens,
+                            motion,
+                            ("slm-download", row.id),
+                            dl_label,
+                            Tier::Secondary,
+                            row.state != suramak_core::models::ModelFileState::Verified
+                                && !any_downloading,
+                        );
+                        if download.clicked() {
+                            effects.push(Effect::DownloadSlmModel {
+                                id: row.id.to_string(),
+                            });
+                        }
+                    }
+                    let delete = controls::button(
+                        ui,
+                        tokens,
+                        motion,
+                        ("slm-delete", row.id),
+                        "Delete",
+                        Tier::Tertiary,
+                        row.state != suramak_core::models::ModelFileState::Absent
+                            && !any_downloading,
+                    );
+                    if delete.clicked() {
+                        effects.push(Effect::DeleteSlmModel {
+                            id: row.id.to_string(),
+                        });
+                    }
+                    let select = controls::button(
+                        ui,
+                        tokens,
+                        motion,
+                        ("slm-select", row.id),
+                        "Select",
+                        Tier::Tertiary,
+                        row.state == suramak_core::models::ModelFileState::Verified
+                            && !row.selected
+                            && !any_downloading,
+                    );
+                    if select.clicked() {
+                        effects.push(Effect::SelectSlmModel {
+                            id: row.id.to_string(),
+                        });
+                    }
+                    if row.loaded {
+                        let unload = controls::button(
+                            ui,
+                            tokens,
+                            motion,
+                            ("slm-unload", row.id),
+                            "Unload",
+                            Tier::Tertiary,
+                            true,
+                        );
+                        if unload.clicked() {
+                            effects.push(Effect::UnloadLocalPolish);
+                        }
+                    }
+                });
+            });
+        ui.add_space(4.0);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -554,11 +792,26 @@ mod tests {
             find(&narrow_texts, "ACTIONS").is_none(),
             "the narrow layout drops the ACTIONS header (the named mash)"
         );
-        let mut header_rects: Vec<Rect> = ["MODEL", "SIZE", "INSTALLED", "ENCODER"]
+        let expected_headers: &[&str] = if SHOW_ENCODER_COLUMN {
+            &["MODEL", "SIZE", "INSTALLED", "ENCODER"]
+        } else {
+            &["MODEL", "SIZE", "INSTALLED"]
+        };
+        let mut header_rects: Vec<Rect> = expected_headers
             .iter()
             .filter_map(|label| find(&narrow_texts, label))
             .collect();
-        assert_eq!(header_rects.len(), 4, "all four narrow header labels paint");
+        assert_eq!(
+            header_rects.len(),
+            expected_headers.len(),
+            "all narrow header labels paint"
+        );
+        if !SHOW_ENCODER_COLUMN {
+            assert!(
+                find(&narrow_texts, "ENCODER").is_none(),
+                "Core ML encoder column must stay hidden off macOS"
+            );
+        }
         header_rects.sort_by(|a, b| a.left().total_cmp(&b.left()));
         for pair in header_rects.windows(2) {
             assert!(
@@ -591,5 +844,31 @@ mod tests {
             download.top() < installed.top() + 20.0,
             "the wide cluster shares the row's first line: download {download:?} vs installed {installed:?}"
         );
+    }
+
+    #[test]
+    fn slm_section_paints_ram_fit_license_and_unload_action() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        let mut state = AppState::new();
+        state.slm_runtime_available = true;
+        state.slm_load_state = LocalSlmLoadState::Loaded("qwen2.5-1.5b-q4".to_string());
+        state.slm_rows = crate::app::model_manager::slm_rows(
+            std::path::Path::new("/nonexistent/slm"),
+            3_000_000_000,
+            Some("qwen2.5-1.5b-q4"),
+            Some("qwen2.5-1.5b-q4"),
+        );
+
+        let _ = frame_at(&ctx, &mut state, (960.0, 1400.0), 0.0);
+        let output = frame_at(&ctx, &mut state, (960.0, 1400.0), 0.2);
+        let labels: Vec<String> = texts(&output).into_iter().map(|(s, _)| s).collect();
+        assert!(labels
+            .iter()
+            .any(|l| l == "Local Polish models (optional, Apache-2.0)"));
+        assert!(labels.iter().any(|l| l.contains("Apache-2.0")));
+        assert!(labels.iter().any(|l| l.contains("fits")));
+        assert!(labels.iter().any(|l| l.contains("needs more RAM")));
+        assert!(labels.iter().any(|l| l == "Unload"));
     }
 }

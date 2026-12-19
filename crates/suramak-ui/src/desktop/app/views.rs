@@ -13,24 +13,23 @@
 
 use std::time::Instant;
 
-use egui::{
-    pos2, vec2, Align2, Color32, CornerRadius, FontFamily, FontId, Rect, Stroke, StrokeKind,
-};
+use egui::{pos2, vec2, Color32, CornerRadius, FontFamily, FontId, Rect, Stroke, StrokeKind};
 
 use crate::motion::{self, Motion};
 use crate::theme::{self, Tokens};
 
 use super::{home, library, AppState, Effect, Route};
 
-/// Titlebar band height (comp window-chrome ≈6% of 768 px) — M1 value.
+/// Titlebar band height (comp window-chrome ≈6% of 768 px) — M1 value (macOS custom titlebar).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub const TITLEBAR_HEIGHT: f32 = 46.0;
 /// Sidebar width as a fraction of the window (comp region: 0.225–0.23) — M1 value.
 pub const SIDEBAR_FRACTION: f32 = 0.23;
-/// Left inset reserved for the native traffic lights — M1 value.
+/// Left inset reserved for the native traffic lights — M1 value (macOS only).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub const TRAFFIC_LIGHT_INSET: f32 = 78.0;
-/// Right inset of the titlebar's drag surface. M9a: the integrated toolbar
-/// glyphs are gone (play/export were dead affordances; the deck owns them), so
-/// the drag area only steps back from the window edge.
+/// Right inset of the titlebar's drag surface (macOS custom titlebar).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub const TOOLBAR_RESERVED: f32 = 16.0;
 /// Inner padding of the main pane (comp: content starts at 25% of window width).
 pub const PANE_PAD_X: f32 = 26.0;
@@ -59,6 +58,10 @@ pub fn draw(ctx: &egui::Context, state: &mut AppState) -> Vec<Effect> {
         )
     };
 
+    // macOS uses a transparent full-size-content titlebar so the custom egui
+    // chrome draws around the traffic lights; Windows and Linux use the OS
+    // native titlebar (no duplicate `"Suramak"` strip or 78 pt left dead-zone).
+    #[cfg(target_os = "macos")]
     egui::TopBottomPanel::top("suramak-titlebar")
         .exact_height(TITLEBAR_HEIGHT)
         .frame(egui::Frame::NONE.fill(tokens.window))
@@ -73,8 +76,20 @@ pub fn draw(ctx: &egui::Context, state: &mut AppState) -> Vec<Effect> {
             library::ui(ui, &tokens, &motion, state, &mut effects)
         });
 
+    let central_margin = if cfg!(target_os = "macos") {
+        egui::Margin::ZERO
+    } else {
+        egui::Margin {
+            top: 12,
+            ..egui::Margin::ZERO
+        }
+    };
     egui::CentralPanel::default()
-        .frame(egui::Frame::NONE.fill(tokens.window))
+        .frame(
+            egui::Frame::NONE
+                .fill(tokens.window)
+                .inner_margin(central_margin),
+        )
         .show(ctx, |ui| {
             // Fade + rise: the pane content is drawn into a child ui offset by
             // the residual rise, with the route's opacity applied; the text
@@ -137,10 +152,11 @@ fn route_epoch(ctx: &egui::Context, route: Route) -> (u64, bool) {
     })
 }
 
-/// Window chrome: drag surface, centred title, hairline under.
+/// Window chrome: drag surface, centred title, hairline under (macOS only).
 ///
 /// M9a: the M1 play/export glyphs are removed — they looked like controls and
 /// did nothing (critique P1-4, H6); the deck now owns transport and export.
+#[cfg(target_os = "macos")]
 fn titlebar(ui: &mut egui::Ui, tokens: &Tokens) {
     let rect = ui.max_rect();
 
@@ -161,7 +177,7 @@ fn titlebar(ui: &mut egui::Ui, tokens: &Tokens) {
     let painter = ui.painter().clone();
     painter.text(
         rect.center(),
-        Align2::CENTER_CENTER,
+        egui::Align2::CENTER_CENTER,
         "Suramak",
         FontId::new(13.0, FontFamily::Proportional),
         tokens.ink_soft,

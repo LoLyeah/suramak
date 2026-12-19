@@ -4333,9 +4333,11 @@ version = "0.8.4"
 dependencies = [
  "anyhow",
  "clap",
+ "embed-resource",
  "serde_json",
  "suramak-asr",
  "suramak-core",
+ "tempfile",
  "tracing",
  "tracing-subscriber",
 ]
@@ -4399,6 +4401,7 @@ dependencies = [
  "objc2 0.6.5",
  "objc2-foundation 0.3.2",
  "thiserror 2.0.21",
+ "windows 0.62.2",
 ]
 
 [[package]]
@@ -4416,6 +4419,7 @@ dependencies = [
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
  "pollster",
+ "raw-window-handle",
  "rfd",
  "serde",
  "serde_json",

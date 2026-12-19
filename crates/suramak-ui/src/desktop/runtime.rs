@@ -42,22 +42,33 @@ use suramak_asr::queue::driver::{
     QueueEvent, ThreadedPrefetch,
 };
 use suramak_asr::worker::{Job, JobStage, Worker, WorkerEvent};
+use suramak_core::local_slm::{
+    check_ram_fit, discover_runtime_binary, LocalPolishBackend, LocalSlmRuntime,
+};
 use suramak_core::models as core_models;
-use suramak_core::notes::{generate_notes, generate_session_notes, NotePreset, NotesOutcome};
+use suramak_core::notes::{
+    generate_notes_with_backend, generate_session_notes_with_backend, NotePreset, NotesOutcome,
+};
 use suramak_core::paths;
-use suramak_core::polish::{OpenAiCompat, PolishBackend, PolishOutcome};
+use suramak_core::polish::{
+    AudioRequest, OpenAiCompat, PolishBackend, PolishOutcome, RemoteCompletionBackend,
+    AUDIO_UNSUPPORTED_NOTE,
+};
 use suramak_core::resample;
-use suramak_core::settings::{EngineSetting, LangMode, PolishSettings, RecordSource, Settings};
+use suramak_core::settings::{
+    EngineSetting, LangMode, PolishBackendKind, PolishSettings, RecordSource, Settings,
+};
 use suramak_core::store::{NoteRecord, Store};
 use suramak_core::textrules::{
     build_prompt, EstimatedTokens, PromptBudget, PromptMeasurement, TextSettings,
 };
 use suramak_core::transcript::Transcript;
 use suramak_core::translate::{
-    run_translation, OpenAiCompatTranslate, TargetLanguage, TranslationProgress, TranslationRun,
+    check_local_translation_gate, run_translation, LocalBatchSender, OpenAiCompatTranslate,
+    TargetLanguage, TranslationProgress, TranslationRun,
 };
 use suramak_playback::{
-    peaks, Command as PlaybackCommand, Engine, Peaks, Status as PlaybackStatus,
+    Command as PlaybackCommand, Engine, PeakPyramid, Status as PlaybackStatus, WaveformCache,
 };
 use uuid::Uuid;
 
@@ -67,7 +78,7 @@ use crate::app::{
 };
 use crate::desktop::watch;
 use crate::pending_transcription::{self, PendingTranscription};
-use suramak_core::diarization::Diarization;
+use suramak_core::diarization::{Diarization, Person};
 
 /// Subdirectory of the system temp dir used for transient recordings
 /// (`keep_audio` off — deleted once the transcript is saved).
@@ -109,9 +120,11 @@ pub struct Runtime {
     /// A playback session that could not even be started (thread spawn);
     /// reported to the UI once through [`Runtime::playback_status`].
     playback_error: Option<String>,
-    /// The waveform-peaks decode for the open transcript (M9b): one background
-    /// job at a time, polled through [`Runtime::peaks_status`].
+    /// The waveform-peaks decode for the open transcript (M9b/M16.7): one
+    /// background job at a time, polled through [`Runtime::peaks_status`].
     peaks: Option<PeaksJob>,
+    /// M16.7: byte-bounded LRU cache of decoded multiresolution peak pyramids.
+    peaks_cache: WaveformCache,
     /// M9e (P2-2): the in-flight job's cooperative cancel token. A clone rides
     /// the `Job` to the worker; [`Runtime::cancel_job`] sets this one. Cleared
     /// when the job's terminal event is drained (the next job gets a fresh
@@ -139,6 +152,18 @@ pub struct Runtime {
     /// M24A: the watched inbox's polling thread, when watching is configured.
     /// The thread owns its own SQLite connection (WAL).
     watch_job: Option<watch::WatchJob>,
+    /// M17.2: bounded local SLM runtime slot (at most one loaded model at a
+    /// time; subprocess exits or is killed on cancel/unload).
+    slm_runtime: Arc<LocalSlmRuntime>,
+    /// M17.2: shared load-state mirror updated by background SLM jobs and
+    /// synced into `AppState::slm_load_state`.
+    slm_load_state: Arc<Mutex<app::LocalSlmLoadState>>,
+    /// M17.2: background local SLM GGUF download (one at a time, separate from
+    /// Whisper downloads).
+    slm_download: Option<DownloadJob>,
+    /// M17.3: fidelity warnings from the latest local polish run, mirrored into
+    /// `AppState::polish_warnings` on the next tick.
+    pending_polish_warnings: Option<Vec<String>>,
 }
 
 /// A translation run on a detached thread (`suramak-translate`); the UI polls
@@ -162,7 +187,7 @@ struct PromptJob {
 /// A waveform-peaks decode running on a detached thread; the UI polls it.
 struct PeaksJob {
     transcript: Uuid,
-    result: Arc<Mutex<Option<Result<Peaks, String>>>>,
+    result: Arc<Mutex<Option<Result<app::LoadedPeaks, String>>>>,
 }
 
 /// A model download running on a detached thread; the UI polls it.
@@ -194,6 +219,8 @@ struct DownloadProgress {
 /// ASR worker (WORKORDER-M4 §1).
 struct PolishJob {
     result: PolishSlot,
+    cancel: CancelToken,
+    is_local: bool,
 }
 
 /// Shared slot for a background polish outcome: `None` while running, `Some`
@@ -206,6 +233,7 @@ type PolishSlot = Arc<Mutex<Option<Result<PolishOutcome, String>>>>;
 /// one request per preset (or per chunk). The UI polls it once.
 struct NotesJob {
     result: Arc<Mutex<Option<Result<NotesOutcome, String>>>>,
+    cancel: CancelToken,
 }
 
 /// A live playback engine and the file it was opened for (M8). The engine's
@@ -315,6 +343,7 @@ impl Runtime {
             playback: None,
             playback_error: None,
             peaks: None,
+            peaks_cache: WaveformCache::default(),
             job_cancel: None,
             text_settings,
             prompt_budget,
@@ -324,6 +353,10 @@ impl Runtime {
             diarization_worker: DiarizationWorker::new(),
             diarization_event: None,
             watch_job: None,
+            slm_runtime: Arc::new(LocalSlmRuntime::new()),
+            slm_load_state: Arc::new(Mutex::new(app::LocalSlmLoadState::Unloaded)),
+            slm_download: None,
+            pending_polish_warnings: None,
         }
         .with_watch()
     }
@@ -660,10 +693,91 @@ impl Runtime {
         result
     }
 
-    /// Whether the Polish action may run: a configured base URL and an API key
-    /// (keychain on macOS/Windows, `SURAMAK_OPENAI_API_KEY` on Linux).
+    /// M17.2: directory storing optional pinned local SLM GGUF models.
+    fn slm_dir(&self) -> PathBuf {
+        paths::slm_models_dir().unwrap_or_else(|_| self.models_dir.join("slm"))
+    }
+
+    /// M17.2: host total RAM used for upfront SLM RAM-fit checks.
+    fn host_ram_bytes(&self) -> u64 {
+        suramak_core::device::detect().total_ram_bytes
+    }
+
+    /// M17.2: current load-state snapshot of the bounded local SLM runtime.
+    fn current_slm_load_state(&self) -> app::LocalSlmLoadState {
+        self.slm_load_state
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or(app::LocalSlmLoadState::Unloaded)
+    }
+
+    /// M17.2: sets the shared SLM load-state snapshot.
+    fn set_slm_load_state(&self, next: app::LocalSlmLoadState) {
+        if let Ok(mut guard) = self.slm_load_state.lock() {
+            *guard = next;
+        }
+    }
+
+    /// M17.2: explicitly unloads the bounded local SLM runtime slot.
+    fn unload_local_slm(&self) {
+        self.slm_runtime.unload();
+        self.set_slm_load_state(app::LocalSlmLoadState::Unloaded);
+    }
+
+    /// M17.2: builds the Model Manager / Settings table rows for pinned SLMs.
+    pub fn slm_rows(&self) -> Vec<app::SlmRowState> {
+        let slm_dir = self.slm_dir();
+        let host_ram = self.host_ram_bytes();
+        let loaded_id = self.slm_runtime.loaded_model_id();
+        let selected_id = self
+            .settings
+            .polish
+            .as_ref()
+            .filter(|p| p.backend == PolishBackendKind::LocalSlm)
+            .and_then(|p| p.local_model_id.as_deref());
+        core_models::SLM_MODELS
+            .iter()
+            .map(|m| app::SlmRowState {
+                id: m.id,
+                display_name: m.display_name,
+                size_bytes: m.size_bytes,
+                min_ram_bytes: m.min_ram_bytes,
+                license: m.license,
+                role: m.role,
+                state: core_models::slm_file_state(&slm_dir, m),
+                fits_ram: check_ram_fit(m, host_ram).is_ok(),
+                selected: selected_id == Some(m.id),
+                loaded: loaded_id == Some(m.id),
+            })
+            .collect()
+    }
+
+    /// M17.2: resolved polish gate refusal reason (`None` when the explicitly
+    /// selected backend — remote or local — is ready; zero fallback).
+    pub fn polish_gate_reason(&self) -> Option<String> {
+        polish::polish_gate(
+            &self.settings,
+            key_present(),
+            &self.slm_dir(),
+            self.host_ram_bytes(),
+            discover_runtime_binary().is_some(),
+        )
+        .err()
+    }
+
+    /// M17.2: refreshes SLM rows, runtime availability, load state, and polish /
+    /// translation gates on `AppState`.
+    fn sync_slm_state(&self, state: &mut AppState) {
+        state.slm_rows = self.slm_rows();
+        state.slm_runtime_available = discover_runtime_binary().is_some();
+        state.slm_load_state = self.current_slm_load_state();
+        state.set_polish_gate(self.polish_gate_reason());
+        state.translation_gate_reason = self.translation_gate_reason();
+    }
+
+    /// Whether the Polish action may run for whichever backend is selected.
     pub fn polish_configured(&self) -> bool {
-        polish::polish_config(&self.settings, key_present()).is_ok()
+        self.polish_gate_reason().is_none()
     }
 
     /// M9a: the persisted appearance setting (`settings.ui.appearance`), which
@@ -677,7 +791,19 @@ impl Runtime {
     pub fn polish_status(&mut self) -> Option<Result<PolishOutcome, String>> {
         let job = self.polish.as_ref()?;
         let result = job.result.lock().ok().and_then(|guard| guard.clone());
-        if result.is_some() {
+        let is_local = job.is_local;
+        if let Some(ref outcome) = result {
+            if is_local {
+                if let Ok(ok) = outcome {
+                    let warnings: Vec<String> = ok
+                        .notes
+                        .iter()
+                        .filter(|note| note.as_str() != AUDIO_UNSUPPORTED_NOTE)
+                        .cloned()
+                        .collect();
+                    self.pending_polish_warnings = Some(warnings);
+                }
+            }
             self.polish = None;
         }
         result
@@ -694,10 +820,17 @@ impl Runtime {
         result
     }
 
-    /// M15.8: `None` when the bilingual action may run, else the resolved
-    /// reason it is disabled (the same base-URL + API-key gate as polish).
+    /// M15.8 + M17.3: `None` when the bilingual action may run, else the
+    /// resolved reason it is disabled (zero fallback between local and remote).
     pub fn translation_gate_reason(&self) -> Option<String> {
-        bilingual::bilingual_gate(&self.settings, key_present()).err()
+        bilingual::bilingual_gate_with_local(
+            &self.settings,
+            key_present(),
+            &self.slm_dir(),
+            self.host_ram_bytes(),
+            discover_runtime_binary().is_some(),
+        )
+        .err()
     }
 
     /// M15.8: the latest translation progress, or the terminal outcome exactly
@@ -822,34 +955,45 @@ impl Runtime {
     }
 
     /// The waveform-peaks decode's answer, if one finished since the last poll
-    /// (M9b). Terminal-once: the job is cleared, so the caller must treat a
-    /// `Some` as final. The transcript id tags the result for `AppState`.
-    pub fn peaks_status(&mut self) -> Option<(Uuid, Result<Peaks, String>)> {
+    /// (M9b/M16.7). Terminal-once: the job is cleared and successful pyramids
+    /// are stored in `peaks_cache` for instant reuse on reopen.
+    pub fn peaks_status(&mut self) -> Option<(Uuid, Result<app::LoadedPeaks, String>)> {
         let job = self.peaks.as_ref()?;
         let result = job.result.lock().ok().and_then(|guard| guard.clone())?;
         let transcript = job.transcript;
         self.peaks = None;
+        if let Ok(loaded) = &result {
+            self.peaks_cache.insert(transcript, loaded.0.clone());
+        }
         Some((transcript, result))
     }
 
-    /// Starts the background envelope decode for `path` (one at a time). The
-    /// thread decodes the source **once** (M9b: peaks are computed at source
-    /// load) and requests a repaint when it lands — the event-driven idle loop
-    /// then wakes to draw them.
+    /// Starts the background multiresolution pyramid decode for `path` (or serves
+    /// immediately from `peaks_cache` on reopen, M16.7).
     fn start_peaks(&mut self, transcript: Uuid, path: PathBuf) {
-        let result: Arc<Mutex<Option<Result<Peaks, String>>>> = Arc::new(Mutex::new(None));
+        if let Some(cached) = self.peaks_cache.get(transcript).cloned() {
+            self.peaks = Some(PeaksJob {
+                transcript,
+                result: Arc::new(Mutex::new(Some(Ok(app::LoadedPeaks(cached))))),
+            });
+            self.ctx.request_repaint();
+            return;
+        }
+        let result: Arc<Mutex<Option<Result<app::LoadedPeaks, String>>>> =
+            Arc::new(Mutex::new(None));
         let outcome = Arc::clone(&result);
         let ctx = self.ctx.clone();
         let spawned = thread::Builder::new()
             .name("suramak-peaks".to_string())
             .spawn(move || {
-                let peaks = peaks::Peaks::from_file(&path, peaks::DEFAULT_BUCKETS);
+                let peaks = PeakPyramid::from_file(&path).map(app::LoadedPeaks);
                 match &peaks {
-                    Ok(peaks) => tracing::info!(
+                    Ok(loaded) => tracing::info!(
                         path = %path.display(),
-                        buckets = peaks.buckets().len(),
-                        peak = peaks.peak(),
-                        "peaks: envelope decoded"
+                        levels = loaded.0.levels().len(),
+                        buckets = loaded.0.finest().buckets().len(),
+                        peak = loaded.0.coarsest().peak(),
+                        "peaks: multiresolution pyramid decoded"
                     ),
                     Err(err) => {
                         tracing::warn!(path = %path.display(), error = %err, "peaks: decode failed")
@@ -1036,6 +1180,8 @@ impl Runtime {
                 Effect::RefreshLibrary => {
                     let (items, error) = self.list();
                     state.on_library_loaded(items, error);
+                    state.on_people_loaded(self.people_list());
+                    self.sync_slm_state(state);
                 }
                 // M15.7: one bounded FTS5 query on the UI thread (measured at
                 // ~12 ms for 10k segments on this VPS), debounced by the state
@@ -1080,6 +1226,7 @@ impl Runtime {
                 Effect::RefreshModels => {
                     let rows = model_manager::rows(&self.models_dir, &self.settings.asr.model_id);
                     state.on_models_loaded(rows);
+                    self.sync_slm_state(state);
                 }
                 Effect::DownloadModel { id } => self.start_download(&id, state),
                 Effect::CancelDownload => {
@@ -1100,7 +1247,11 @@ impl Runtime {
                 }
                 Effect::DeleteTranscript { id } => {
                     let result = self.delete_transcript(id);
+                    if result.is_ok() {
+                        self.peaks_cache.remove(id);
+                    }
                     queue.extend(state.on_transcript_deleted(id, result));
+                    state.on_people_loaded(self.people_list());
                 }
                 // M16I: the diarization effect family. Every mutation writes
                 // through the store first and then re-reads, so a refused write
@@ -1129,6 +1280,7 @@ impl Runtime {
                     }
                     let read = self.diarization_of(id);
                     state.on_diarization_loaded(id, read);
+                    state.on_people_loaded(self.people_list());
                 }
                 Effect::SetSpeakerColor {
                     id,
@@ -1160,6 +1312,7 @@ impl Runtime {
                     }
                     let read = self.diarization_of(id);
                     state.on_diarization_loaded(id, read);
+                    state.on_people_loaded(self.people_list());
                 }
                 // M15.3: one store transaction per structural edit. On success
                 // the UI adopts the stored rows and records the snapshot; on a
@@ -1332,13 +1485,21 @@ impl Runtime {
                     let previous_watch = self.settings.watch.clone();
                     form.apply(&mut self.settings);
                     let watch_folder_changed = previous_watch.folder != self.settings.watch.folder;
+                    // M17.2: auto-unload local SLM whenever backend switches away
+                    // from LocalSlm or points to a different model id.
+                    let active_local = self
+                        .settings
+                        .polish
+                        .as_ref()
+                        .filter(|p| p.backend == PolishBackendKind::LocalSlm)
+                        .and_then(|p| p.local_model_id.as_deref());
+                    if self.slm_runtime.loaded_model_id() != active_local {
+                        self.unload_local_slm();
+                    }
                     let result = self.persist_settings(&form);
-                    // The form may have changed the polish base URL/key note —
-                    // refresh the action's enable from the new snapshot.
-                    state.polish_configured = self.polish_configured();
-                    // M15.8: the bilingual action shares the same gate; its
-                    // disabled reason must follow a settings change too.
-                    state.translation_gate_reason = self.translation_gate_reason();
+                    // Refresh backend gates, SLM rows, and load state from the
+                    // newly saved snapshot.
+                    self.sync_slm_state(state);
                     // M15.5: a new default model has its own measured budget (or
                     // none — then the documented fallback, which says so).
                     self.prompt_budget = self
@@ -1362,6 +1523,8 @@ impl Runtime {
                     self.sync_watch(watch_folder_changed);
                 }
                 Effect::PolishTranscript { transcript } => {
+                    state.polish_warnings.clear();
+                    self.pending_polish_warnings = None;
                     if let Err(err) = self.start_polish(*transcript) {
                         queue.extend(state.on_polish_done(Err(err)));
                     }
@@ -1452,8 +1615,354 @@ impl Runtime {
                 Effect::Quit(outcome) => {
                     tracing::warn!(?outcome, "quit outcome reached the runtime — ignored");
                 }
+                Effect::AdjustSegmentBoundary {
+                    transcript_id,
+                    idx,
+                    start_ms,
+                    end_ms,
+                    audio_ms,
+                } => {
+                    let outcome = self
+                        .store
+                        .as_ref()
+                        .ok_or_else(|| "no library database is open".to_string())
+                        .and_then(|store| {
+                            store
+                                .adjust_segment_boundary(
+                                    transcript_id,
+                                    idx,
+                                    start_ms,
+                                    end_ms,
+                                    audio_ms,
+                                )
+                                .map_err(|err| err.to_string())
+                        });
+                    match outcome {
+                        Ok(snapshot) => match self.transcript(transcript_id) {
+                            Ok(loaded) => {
+                                state.on_segment_edit(
+                                    snapshot,
+                                    suramak_core::segment_edit::EditKind::AdjustBoundary,
+                                    loaded,
+                                );
+                                let translations = self.translations_of(transcript_id);
+                                state.on_translations_loaded(transcript_id, &translations);
+                                state.on_word_alignment_loaded(
+                                    transcript_id,
+                                    self.alignment_of(transcript_id),
+                                );
+                                queue.push_back(Effect::RefreshDiarization { id: transcript_id });
+                            }
+                            Err(err) => state.on_segment_edit_failed(err),
+                        },
+                        Err(err) => state.on_segment_edit_failed(err),
+                    }
+                }
+                Effect::LoadPeople => {
+                    state.on_people_loaded(self.people_list());
+                }
+                Effect::CreatePerson {
+                    display_name,
+                    note,
+                    link_target,
+                } => {
+                    let outcome = match &self.store {
+                        Some(store) => store
+                            .create_person(&display_name, note.as_deref())
+                            .map_err(|err| err.to_string()),
+                        None => Err("library database unavailable".to_string()),
+                    };
+                    match outcome {
+                        Ok(person) => {
+                            state.people_new_name.clear();
+                            state.people_error = None;
+                            if let Some((transcript_id, speaker_id)) = link_target {
+                                let linked = match &self.store {
+                                    Some(store) => store
+                                        .link_speaker_to_person(
+                                            transcript_id,
+                                            speaker_id,
+                                            person.id,
+                                        )
+                                        .map(|_| ())
+                                        .map_err(|err| err.to_string()),
+                                    None => Err("library database unavailable".to_string()),
+                                };
+                                match linked {
+                                    Ok(()) => {
+                                        state.diarization.link_picker = None;
+                                        state.diarization.rename = None;
+                                    }
+                                    Err(err) => {
+                                        if let Some(picker) = state.diarization.link_picker.as_mut()
+                                        {
+                                            picker.error = Some(err.clone());
+                                        }
+                                        state.diarization.note = Some((err, true));
+                                    }
+                                }
+                                queue.push_back(Effect::RefreshDiarization { id: transcript_id });
+                            }
+                            state.on_people_loaded(self.people_list());
+                        }
+                        Err(err) => {
+                            if link_target.is_some() {
+                                if let Some(picker) = state.diarization.link_picker.as_mut() {
+                                    picker.error = Some(err.clone());
+                                }
+                            }
+                            state.people_error = Some(err);
+                        }
+                    }
+                }
+                Effect::RenamePerson { id, display_name } => {
+                    let outcome = match &self.store {
+                        Some(store) => store
+                            .rename_person(id, &display_name)
+                            .map(|_| ())
+                            .map_err(|err| err.to_string()),
+                        None => Err("library database unavailable".to_string()),
+                    };
+                    match outcome {
+                        Ok(()) => {
+                            state.people_error = None;
+                            state.on_people_loaded(self.people_list());
+                            if let Some(tid) = state.editor.as_ref().map(|e| e.transcript.id) {
+                                queue.push_back(Effect::RefreshDiarization { id: tid });
+                            }
+                        }
+                        Err(err) => state.people_error = Some(err),
+                    }
+                }
+                Effect::DeletePerson { id } => {
+                    let outcome = match &self.store {
+                        Some(store) => store.delete_person(id).map_err(|err| err.to_string()),
+                        None => Err("library database unavailable".to_string()),
+                    };
+                    match outcome {
+                        Ok(()) => {
+                            state.people_error = None;
+                            state.on_people_loaded(self.people_list());
+                            if let Some(tid) = state.editor.as_ref().map(|e| e.transcript.id) {
+                                queue.push_back(Effect::RefreshDiarization { id: tid });
+                            }
+                        }
+                        Err(err) => state.people_error = Some(err),
+                    }
+                }
+                Effect::LinkSpeakerToPerson {
+                    transcript_id,
+                    speaker_id,
+                    person_id,
+                } => {
+                    let outcome = match &self.store {
+                        Some(store) => store
+                            .link_speaker_to_person(transcript_id, speaker_id, person_id)
+                            .map(|_| ())
+                            .map_err(|err| err.to_string()),
+                        None => Err("library database unavailable".to_string()),
+                    };
+                    if let Err(err) = outcome {
+                        state.diarization.note = Some((err, true));
+                    }
+                    queue.push_back(Effect::RefreshDiarization { id: transcript_id });
+                    state.on_people_loaded(self.people_list());
+                }
+                Effect::UnlinkSpeaker {
+                    transcript_id,
+                    speaker_id,
+                } => {
+                    let outcome = match &self.store {
+                        Some(store) => store
+                            .unlink_speaker(transcript_id, speaker_id)
+                            .map(|_| ())
+                            .map_err(|err| err.to_string()),
+                        None => Err("library database unavailable".to_string()),
+                    };
+                    if let Err(err) = outcome {
+                        state.diarization.note = Some((err, true));
+                    }
+                    queue.push_back(Effect::RefreshDiarization { id: transcript_id });
+                    state.on_people_loaded(self.people_list());
+                }
+                Effect::SaveQuoteCard {
+                    transcript_id,
+                    segment_idx,
+                    include_speakers,
+                    dark_theme,
+                    dest,
+                } => {
+                    let result = self.save_quote_card(
+                        state,
+                        transcript_id,
+                        segment_idx,
+                        include_speakers,
+                        dark_theme,
+                        &dest,
+                    );
+                    state.on_quote_card_saved(&dest, result);
+                }
+                Effect::DownloadSlmModel { id } => self.start_slm_download(&id, state),
+                Effect::CancelSlmDownload => {
+                    if let Some(job) = self.slm_download.as_ref() {
+                        job.cancel.store(true, Ordering::Relaxed);
+                        if let Some(model_manager::DownloadState::Running { cancelling, .. }) =
+                            state.slm_download.as_mut()
+                        {
+                            *cancelling = true;
+                        }
+                    }
+                }
+                Effect::DeleteSlmModel { id } => {
+                    let Some(model) = core_models::slm_by_id(&id) else {
+                        state.set_status(format!("unknown local model '{id}'"), true);
+                        continue;
+                    };
+                    if self.slm_runtime.loaded_model_id() == Some(model.id) {
+                        self.unload_local_slm();
+                    }
+                    match core_models::remove_slm_files(&self.slm_dir(), model) {
+                        Ok(_) => state.set_status(format!("Removed {}", model.display_name), false),
+                        Err(err) => state.set_status(
+                            format!("could not remove {}: {err}", model.display_name),
+                            true,
+                        ),
+                    }
+                    self.sync_slm_state(state);
+                }
+                Effect::SelectSlmModel { id } => {
+                    let Some(model) = core_models::slm_by_id(&id) else {
+                        state.set_status(format!("unknown local model '{id}'"), true);
+                        continue;
+                    };
+                    if self.slm_runtime.loaded_model_id() != Some(model.id) {
+                        self.unload_local_slm();
+                    }
+                    let polish = self
+                        .settings
+                        .polish
+                        .get_or_insert_with(PolishSettings::default);
+                    polish.backend = PolishBackendKind::LocalSlm;
+                    polish.local_model_id = Some(model.id.to_string());
+                    match paths::settings_path().and_then(|path| self.settings.save(&path)) {
+                        Ok(()) => {
+                            if !state.settings_form.dirty {
+                                state.settings_form =
+                                    settings_form::SettingsForm::from_settings(&self.settings);
+                            }
+                            state.set_status(
+                                format!("Selected {} for local polish", model.display_name),
+                                false,
+                            );
+                        }
+                        Err(err) => {
+                            state.set_status(format!("could not save settings: {err}"), true)
+                        }
+                    }
+                    self.sync_slm_state(state);
+                }
+                Effect::UnloadLocalPolish => {
+                    self.unload_local_slm();
+                    self.sync_slm_state(state);
+                    state.set_status("Local polish model unloaded", false);
+                }
+                Effect::CancelPolish => {
+                    if let Some(job) = self.polish.take() {
+                        job.cancel.cancel();
+                    }
+                    state.polish = polish::PolishState::Idle;
+                    state.polish_warnings.clear();
+                    self.pending_polish_warnings = None;
+                    state.set_status("Polish cancelled", false);
+                }
+                Effect::CancelNotes => {
+                    if let Some(job) = self.notes.take() {
+                        job.cancel.cancel();
+                    }
+                    state.notes.phase = crate::notes_sheet::NotesPhase::Ready;
+                    state.set_status("Notes cancelled", false);
+                }
             }
         }
+    }
+
+    fn people_list(&self) -> Result<Vec<Person>, String> {
+        match &self.store {
+            Some(store) => store.list_people().map_err(|err| err.to_string()),
+            None => Err("library database unavailable".to_string()),
+        }
+    }
+
+    fn save_quote_card(
+        &self,
+        state: &AppState,
+        transcript_id: Uuid,
+        segment_idx: Option<u32>,
+        include_speakers: bool,
+        dark_theme: bool,
+        dest: &Path,
+    ) -> Result<(), String> {
+        let transcript = match &state.editor {
+            Some(editor) if editor.transcript.id == transcript_id => editor.snapshot(),
+            _ => self.transcript(transcript_id)?,
+        };
+        if transcript.segments.is_empty() {
+            return Err("transcript has no segments to render".to_string());
+        }
+        let chosen = segment_idx
+            .and_then(|idx| transcript.segments.iter().find(|s| s.idx == idx))
+            .unwrap_or(&transcript.segments[0]);
+        let body = chosen.text.trim();
+        if body.is_empty() {
+            return Err("selected segment has no text".to_string());
+        }
+        let attribution = if include_speakers {
+            let speaker_label = if state
+                .editor
+                .as_ref()
+                .is_some_and(|e| e.transcript.id == transcript_id)
+            {
+                transcript
+                    .segments
+                    .iter()
+                    .position(|s| s.idx == chosen.idx)
+                    .and_then(|pos| state.diarization.per_segment.get(pos).copied().flatten())
+                    .map(|sp| state.diarization.label(sp.primary))
+            } else {
+                None
+            };
+            speaker_label.or_else(|| {
+                let diar = self.diarization_of(transcript_id).ok().flatten()?;
+                let mapped = diar.segment_speakers(&transcript.segments);
+                let pos = transcript
+                    .segments
+                    .iter()
+                    .position(|s| s.idx == chosen.idx)?;
+                let sp = mapped.get(pos).copied().flatten()?;
+                diar.speakers
+                    .iter()
+                    .find(|s| s.speaker_id == sp.primary)
+                    .map(|s| s.label.clone())
+            })
+        } else {
+            None
+        };
+        let theme = if dark_theme {
+            suramak_ui::deck::theme::AppTheme::Dark
+        } else {
+            suramak_ui::deck::theme::AppTheme::Light
+        };
+        let card = suramak_ui::deck::quote_card::QuoteCard {
+            title: &transcript.title,
+            attribution: attribution.as_deref(),
+            body,
+            theme,
+        };
+        let shot = suramak_ui::deck::quote_card::render_desktop(&card);
+        if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+        }
+        suramak_ui::deck::quote_card::write_png(dest, &shot).map_err(|err| err.to_string())
     }
 
     /// Runs the polish call for `transcript` on a detached `suramak-polish`
@@ -1469,6 +1978,94 @@ impl Runtime {
         if self.polish.is_some() {
             return Err("a polish run is already in progress".to_string());
         }
+        let is_local = self
+            .settings
+            .polish
+            .as_ref()
+            .is_some_and(|p| p.backend == PolishBackendKind::LocalSlm);
+        let segments = transcript.segments.clone();
+        let result: PolishSlot = Arc::new(Mutex::new(None));
+        let outcome = Arc::clone(&result);
+        let cancel = CancelToken::new();
+        let thread_cancel = cancel.clone();
+        let ctx = self.ctx.clone();
+
+        if is_local {
+            let slm_dir = self.slm_dir();
+            let host_ram = self.host_ram_bytes();
+            let model = polish::local_polish_gate(
+                &self.settings,
+                &slm_dir,
+                host_ram,
+                discover_runtime_binary().is_some(),
+            )?;
+            let audio = polish::polish_audio_request(&self.settings, &transcript);
+            let cfg = self
+                .settings
+                .polish
+                .clone()
+                .unwrap_or_else(|| PolishSettings {
+                    backend: PolishBackendKind::LocalSlm,
+                    local_model_id: Some(model.id.to_string()),
+                    ..PolishSettings::default()
+                });
+            let slm_runtime = Arc::clone(&self.slm_runtime);
+            let slm_load_state = Arc::clone(&self.slm_load_state);
+            tracing::info!(
+                model = %model.id,
+                segments = segments.len(),
+                "polish: starting local SLM run"
+            );
+            let spawned = thread::Builder::new()
+                .name("suramak-polish-local".to_string())
+                .spawn(move || {
+                    let run = (|| -> Result<PolishOutcome, String> {
+                        if let Ok(mut guard) = slm_load_state.lock() {
+                            *guard = app::LocalSlmLoadState::Loading(model.id.to_string());
+                        }
+                        ctx.request_repaint();
+                        if let Err(err) = slm_runtime.load(model.id, &slm_dir, host_ram) {
+                            let msg = error_chain(&err);
+                            if let Ok(mut guard) = slm_load_state.lock() {
+                                *guard = app::LocalSlmLoadState::Failed(msg.clone());
+                            }
+                            return Err(msg);
+                        }
+                        if let Ok(mut guard) = slm_load_state.lock() {
+                            *guard = app::LocalSlmLoadState::Loaded(model.id.to_string());
+                        }
+                        ctx.request_repaint();
+                        let backend = LocalPolishBackend::new(slm_runtime.as_ref());
+                        let mut out = backend
+                            .polish_cancellable(&segments, &cfg, &|| thread_cancel.is_cancelled())
+                            .map_err(|err| error_chain(&err))?;
+                        match audio {
+                            AudioRequest::Off => {}
+                            AudioRequest::Unavailable { note } => out.notes.insert(0, note),
+                            AudioRequest::Recording(_) => {
+                                out.notes.insert(0, AUDIO_UNSUPPORTED_NOTE.to_string())
+                            }
+                        }
+                        Ok(out)
+                    })();
+                    if let Ok(mut guard) = outcome.lock() {
+                        *guard = Some(run);
+                    }
+                    ctx.request_repaint();
+                });
+            return match spawned {
+                Ok(_handle) => {
+                    self.polish = Some(PolishJob {
+                        result,
+                        cancel,
+                        is_local: true,
+                    });
+                    Ok(())
+                }
+                Err(err) => Err(format!("cannot start the local polish thread: {err}")),
+            };
+        }
+
         let config = polish::polish_config(&self.settings, key_present())?;
         let send_audio = self
             .settings
@@ -1476,10 +2073,6 @@ impl Runtime {
             .as_ref()
             .is_some_and(|polish| polish.send_audio);
         let audio = polish::polish_audio_request(&self.settings, &transcript);
-        let segments = transcript.segments;
-        let result: PolishSlot = Arc::new(Mutex::new(None));
-        let outcome = Arc::clone(&result);
-        let ctx = self.ctx.clone();
         tracing::info!(
             endpoint = %config.base_url,
             model = %config.model,
@@ -1491,15 +2084,23 @@ impl Runtime {
             .name("suramak-polish".to_string())
             .spawn(move || {
                 let run = (|| -> Result<PolishOutcome, String> {
+                    if thread_cancel.is_cancelled() {
+                        return Err("cancelled".to_string());
+                    }
                     let backend = OpenAiCompat::new().map_err(|err| err.to_string())?;
                     let cfg = PolishSettings {
                         base_url: config.base_url,
                         model: config.model,
                         send_audio,
+                        ..PolishSettings::default()
                     };
-                    backend
+                    let res = backend
                         .polish_with_audio(&segments, &cfg, audio)
-                        .map_err(|err| error_chain(&err))
+                        .map_err(|err| error_chain(&err))?;
+                    if thread_cancel.is_cancelled() {
+                        return Err("cancelled".to_string());
+                    }
+                    Ok(res)
                 })();
                 match &run {
                     Ok(outcome) => {
@@ -1518,17 +2119,20 @@ impl Runtime {
             });
         match spawned {
             Ok(_handle) => {
-                self.polish = Some(PolishJob { result });
+                self.polish = Some(PolishJob {
+                    result,
+                    cancel,
+                    is_local: false,
+                });
                 Ok(())
             }
             Err(err) => Err(format!("cannot start the polish thread: {err}")),
         }
     }
 
-    /// M24B: runs one notes preset on a detached `suramak-notes` thread — the
-    /// same blocking client the polish flow uses, never the ASR worker or the
-    /// UI thread. The gate is re-checked here so a stale UI flag can never fire
-    /// a request with no endpoint.
+    /// M24B + M17.4: runs one notes preset on a detached `suramak-notes` thread
+    /// through whichever backend is explicitly configured (remote endpoint or
+    /// local SLM — strict zero fallback), with cooperative cancellation.
     fn start_notes(
         &mut self,
         transcript: Transcript,
@@ -1540,15 +2144,40 @@ impl Runtime {
         if self.notes.is_some() {
             return Err("a notes run is already in progress".to_string());
         }
-        let config = polish::polish_config(&self.settings, key_present())?;
-        let cfg = PolishSettings {
-            base_url: config.base_url,
-            model: config.model,
-            send_audio: false,
+        let is_local = self
+            .settings
+            .polish
+            .as_ref()
+            .is_some_and(|p| p.backend == PolishBackendKind::LocalSlm);
+
+        let local_target = if is_local {
+            let slm_dir = self.slm_dir();
+            let host_ram = self.host_ram_bytes();
+            let model = polish::local_polish_gate(
+                &self.settings,
+                &slm_dir,
+                host_ram,
+                discover_runtime_binary().is_some(),
+            )?;
+            Some((model, slm_dir, host_ram))
+        } else {
+            None
         };
+        let remote_cfg = if is_local {
+            None
+        } else {
+            let config = polish::polish_config(&self.settings, key_present())?;
+            Some(PolishSettings {
+                base_url: config.base_url,
+                model: config.model,
+                send_audio: false,
+                ..PolishSettings::default()
+            })
+        };
+
         // M25C: whole-session notes read every part in order and put them on
         // the session-absolute clock before the request (the validator uses the
-        // same timeline). A missing part refuses before any HTTP call.
+        // same timeline). A missing part refuses before any call.
         let (title, language, segments, session_parts) =
             if scope == crate::notes_sheet::NoteScope::WholeSession {
                 if let Some(session) = session {
@@ -1603,37 +2232,79 @@ impl Runtime {
             };
         let result: Arc<Mutex<Option<Result<NotesOutcome, String>>>> = Arc::new(Mutex::new(None));
         let slot = Arc::clone(&result);
+        let cancel = CancelToken::new();
+        let thread_cancel = cancel.clone();
+        let slm_runtime = Arc::clone(&self.slm_runtime);
+        let slm_load_state = Arc::clone(&self.slm_load_state);
         let ctx = self.ctx.clone();
-        tracing::info!(
-            endpoint = %cfg.base_url,
-            model = %cfg.model,
-            segments = segments.len(),
-            whole_session = session_parts.is_some(),
-            preset = preset.key(),
-            "notes: starting the background run"
-        );
         let spawned = thread::Builder::new()
             .name("suramak-notes".to_string())
             .spawn(move || {
-                let run = match &session_parts {
-                    Some(parts) => generate_session_notes(
-                        &title,
-                        language.as_deref(),
-                        parts,
-                        &[],
-                        preset,
-                        &cfg,
-                    ),
-                    None => generate_notes(
-                        &title,
-                        language.as_deref(),
-                        &segments,
-                        &speakers,
-                        preset,
-                        &cfg,
-                    ),
-                }
-                .map_err(|err| error_chain(&err));
+                let run = (|| -> Result<NotesOutcome, String> {
+                    if let Some((model, slm_dir, host_ram)) = local_target {
+                        if let Ok(mut guard) = slm_load_state.lock() {
+                            *guard = app::LocalSlmLoadState::Loading(model.id.to_string());
+                        }
+                        ctx.request_repaint();
+                        if let Err(err) = slm_runtime.load(model.id, &slm_dir, host_ram) {
+                            let msg = error_chain(&err);
+                            if let Ok(mut guard) = slm_load_state.lock() {
+                                *guard = app::LocalSlmLoadState::Failed(msg.clone());
+                            }
+                            return Err(msg);
+                        }
+                        if let Ok(mut guard) = slm_load_state.lock() {
+                            *guard = app::LocalSlmLoadState::Loaded(model.id.to_string());
+                        }
+                        ctx.request_repaint();
+                        let res = match &session_parts {
+                            Some(parts) => generate_session_notes_with_backend(
+                                &title,
+                                language.as_deref(),
+                                parts,
+                                &[],
+                                preset,
+                                slm_runtime.as_ref(),
+                                &|| thread_cancel.is_cancelled(),
+                            ),
+                            None => generate_notes_with_backend(
+                                &title,
+                                language.as_deref(),
+                                &segments,
+                                &speakers,
+                                preset,
+                                slm_runtime.as_ref(),
+                                &|| thread_cancel.is_cancelled(),
+                            ),
+                        };
+                        return res.map_err(|err| error_chain(&err));
+                    }
+
+                    let cfg = remote_cfg.expect("remote config validated above");
+                    let backend =
+                        RemoteCompletionBackend::new(cfg).map_err(|err| error_chain(&err))?;
+                    let res = match &session_parts {
+                        Some(parts) => generate_session_notes_with_backend(
+                            &title,
+                            language.as_deref(),
+                            parts,
+                            &[],
+                            preset,
+                            &backend,
+                            &|| thread_cancel.is_cancelled(),
+                        ),
+                        None => generate_notes_with_backend(
+                            &title,
+                            language.as_deref(),
+                            &segments,
+                            &speakers,
+                            preset,
+                            &backend,
+                            &|| thread_cancel.is_cancelled(),
+                        ),
+                    };
+                    res.map_err(|err| error_chain(&err))
+                })();
                 match &run {
                     Ok(outcome) => tracing::info!(
                         preset = outcome.preset.key(),
@@ -1651,17 +2322,17 @@ impl Runtime {
             });
         match spawned {
             Ok(_handle) => {
-                self.notes = Some(NotesJob { result });
+                self.notes = Some(NotesJob { result, cancel });
                 Ok(())
             }
             Err(err) => Err(format!("cannot start the notes thread: {err}")),
         }
     }
 
-    /// M15.8: runs the opt-in translation on a detached `suramak-translate`
-    /// thread. The gate is re-checked here (a stale UI flag can never fire a
-    /// request); progress and the terminal outcome land in the job's event
-    /// slot, drained by [`Runtime::translation_status`].
+    /// M15.8 + M17.3: runs the opt-in translation on a detached
+    /// `suramak-translate` thread through whichever backend is explicitly
+    /// configured (zero fallback between local and remote; local translation is
+    /// additionally gated by `check_local_translation_gate`).
     fn start_translation(
         &mut self,
         transcript: Transcript,
@@ -1671,12 +2342,43 @@ impl Runtime {
         if self.translation.is_some() {
             return Err("a translation run is already in progress".to_string());
         }
-        let config = polish::polish_config(&self.settings, key_present())?;
-        let cfg = PolishSettings {
-            base_url: config.base_url,
-            model: config.model,
-            send_audio: false,
+        let is_local = self
+            .settings
+            .polish
+            .as_ref()
+            .is_some_and(|p| p.backend == PolishBackendKind::LocalSlm);
+
+        let local_target = if is_local {
+            let slm_dir = self.slm_dir();
+            let host_ram = self.host_ram_bytes();
+            let model = polish::local_polish_gate(
+                &self.settings,
+                &slm_dir,
+                host_ram,
+                discover_runtime_binary().is_some(),
+            )?;
+            let polish_cfg = self
+                .settings
+                .polish
+                .clone()
+                .ok_or_else(|| "local polish is not configured".to_string())?;
+            check_local_translation_gate(&polish_cfg, model)?;
+            Some((model, slm_dir, host_ram, polish_cfg))
+        } else {
+            None
         };
+        let remote_cfg = if is_local {
+            None
+        } else {
+            let config = polish::polish_config(&self.settings, key_present())?;
+            Some(PolishSettings {
+                base_url: config.base_url,
+                model: config.model,
+                send_audio: false,
+                ..PolishSettings::default()
+            })
+        };
+
         let segments: Vec<_> = match &only {
             Some(ids) => transcript
                 .segments
@@ -1693,19 +2395,46 @@ impl Runtime {
         let cancel = CancelToken::new();
         let thread_cancel = cancel.clone();
         let thread_event = Arc::clone(&event);
+        let slm_runtime = Arc::clone(&self.slm_runtime);
+        let slm_load_state = Arc::clone(&self.slm_load_state);
         let ctx = self.ctx.clone();
-        tracing::info!(
-            endpoint = %cfg.base_url,
-            model = %cfg.model,
-            target = target.code(),
-            segments = segments.len(),
-            retry = only.is_some(),
-            "translation: starting the background run"
-        );
         let spawned = thread::Builder::new()
             .name("suramak-translate".to_string())
             .spawn(move || {
                 let run = (|| -> Result<TranslationRun, String> {
+                    if let Some((model, slm_dir, host_ram, cfg)) = local_target {
+                        if let Ok(mut guard) = slm_load_state.lock() {
+                            *guard = app::LocalSlmLoadState::Loading(model.id.to_string());
+                        }
+                        ctx.request_repaint();
+                        if let Err(err) = slm_runtime.load(model.id, &slm_dir, host_ram) {
+                            let msg = error_chain(&err);
+                            if let Ok(mut guard) = slm_load_state.lock() {
+                                *guard = app::LocalSlmLoadState::Failed(msg.clone());
+                            }
+                            return Err(msg);
+                        }
+                        if let Ok(mut guard) = slm_load_state.lock() {
+                            *guard = app::LocalSlmLoadState::Loaded(model.id.to_string());
+                        }
+                        ctx.request_repaint();
+                        let sender = LocalBatchSender::new(slm_runtime.as_ref(), model);
+                        return Ok(run_translation(
+                            &segments,
+                            &cfg,
+                            target,
+                            &sender,
+                            || thread_cancel.is_cancelled(),
+                            |progress: TranslationProgress| {
+                                if let Ok(mut guard) = thread_event.lock() {
+                                    *guard = Some(bilingual::TranslationEvent::Progress(progress));
+                                }
+                                ctx.request_repaint();
+                            },
+                        ));
+                    }
+
+                    let cfg = remote_cfg.expect("remote config validated above");
                     let backend = OpenAiCompatTranslate::new().map_err(|err| error_chain(&err))?;
                     Ok(run_translation(
                         &segments,
@@ -1881,24 +2610,177 @@ impl Runtime {
     /// Returns whether a new provisional revision was **published** (M9b): a
     /// line arrived, which is a discrete change the frame loop repaints for
     /// even though the recording's own cadence is the throttled meter one.
+    /// M17.2: starts a background resumable download for a pinned local SLM.
+    fn start_slm_download(&mut self, id: &str, state: &mut AppState) {
+        if self.slm_download.is_some() {
+            state.set_status("a local model download is already running", true);
+            return;
+        }
+        let Some(model) = core_models::slm_by_id(id) else {
+            state.set_status(format!("unknown local model '{id}'"), true);
+            return;
+        };
+        let slm_dir = self.slm_dir();
+        let mirror = std::env::var("SURAMAK_HF_MIRROR").is_ok();
+        let progress = Arc::new(Mutex::new(DownloadProgress {
+            bytes_done: 0,
+            bytes_total: model.size_bytes,
+            files_done: 0,
+            files_total: 1,
+            file: Some(model.hf_file.to_string()),
+        }));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let result: Arc<Mutex<Option<Result<(), String>>>> = Arc::new(Mutex::new(None));
+
+        let thread_progress = Arc::clone(&progress);
+        let thread_cancel = Arc::clone(&cancel);
+        let thread_result = Arc::clone(&result);
+        let ctx = self.ctx.clone();
+        let spawned = thread::Builder::new()
+            .name(format!("suramak-slm-dl-{}", model.id))
+            .spawn(move || {
+                let mut on_progress = |done: u64, total: Option<u64>| {
+                    if let Ok(mut guard) = thread_progress.lock() {
+                        guard.bytes_done = done;
+                        if let Some(t) = total {
+                            guard.bytes_total = t;
+                        }
+                    }
+                    ctx.request_repaint();
+                    !thread_cancel.load(Ordering::Relaxed)
+                };
+                let outcome = core_models::download_slm_with_progress(
+                    model,
+                    &slm_dir,
+                    mirror,
+                    &mut on_progress,
+                )
+                .map(|_| ())
+                .map_err(|err| err.to_string());
+                if let Ok(mut guard) = thread_result.lock() {
+                    *guard = Some(outcome);
+                }
+                ctx.request_repaint();
+            });
+        match spawned {
+            Ok(_handle) => {
+                self.slm_download = Some(DownloadJob {
+                    id: model.id.to_string(),
+                    progress,
+                    cancel,
+                    result,
+                });
+                state.slm_download = Some(model_manager::DownloadState::Running {
+                    id: model.id.to_string(),
+                    bytes_done: 0,
+                    bytes_total: model.size_bytes,
+                    files_done: 0,
+                    files_total: 1,
+                    file: Some(model.hf_file.to_string()),
+                    cancelling: false,
+                });
+            }
+            Err(err) => {
+                state.slm_download = Some(model_manager::DownloadState::Failed {
+                    id: model.id.to_string(),
+                    message: format!("cannot start download thread: {err}"),
+                });
+            }
+        }
+    }
+
+    /// M17.2/M17.3: polls background SLM download, load-state updates, and
+    /// pending polish fidelity warnings into `AppState`.
+    fn poll_slm_updates(&mut self, state: &mut AppState) -> bool {
+        let mut changed = false;
+
+        let load_now = self.current_slm_load_state();
+        if state.slm_load_state != load_now {
+            state.slm_load_state = load_now;
+            state.slm_rows = self.slm_rows();
+            changed = true;
+        }
+
+        if let Some(warnings) = self.pending_polish_warnings.take() {
+            state.polish_warnings = warnings;
+            changed = true;
+        }
+
+        if let Some(job) = self.slm_download.as_ref() {
+            let finished = job.result.lock().ok().and_then(|guard| guard.clone());
+            let snap = job.progress.lock().ok().map(|g| g.clone());
+            let id = job.id.clone();
+            let cancelling = job.cancel.load(Ordering::Relaxed);
+            match finished {
+                None => {
+                    if let Some(p) = snap {
+                        let next = model_manager::DownloadState::Running {
+                            id,
+                            bytes_done: p.bytes_done,
+                            bytes_total: p.bytes_total,
+                            files_done: p.files_done,
+                            files_total: p.files_total,
+                            file: p.file,
+                            cancelling,
+                        };
+                        if state.slm_download.as_ref() != Some(&next) {
+                            state.slm_download = Some(next);
+                            changed = true;
+                        }
+                    }
+                }
+                Some(Ok(())) => {
+                    self.slm_download = None;
+                    state.slm_download =
+                        Some(model_manager::DownloadState::Done { id: id.clone() });
+                    state.set_status(format!("Downloaded local model {id}"), false);
+                    self.sync_slm_state(state);
+                    changed = true;
+                }
+                Some(Err(err)) if err == model_manager::CANCELLED => {
+                    self.slm_download = None;
+                    state.slm_download =
+                        Some(model_manager::DownloadState::Cancelled { id: id.clone() });
+                    state.set_status(format!("Download cancelled ({id})"), false);
+                    self.sync_slm_state(state);
+                    changed = true;
+                }
+                Some(Err(message)) => {
+                    self.slm_download = None;
+                    state.slm_download = Some(model_manager::DownloadState::Failed {
+                        id: id.clone(),
+                        message: message.clone(),
+                    });
+                    state.set_status(format!("Download failed ({id}): {message}"), true);
+                    self.sync_slm_state(state);
+                    changed = true;
+                }
+            }
+        }
+
+        changed
+    }
+
     pub fn live_tick(&mut self, state: &mut AppState) -> bool {
+        let mut changed = self.poll_slm_updates(state);
         let stopping = matches!(&state.record, RecordState::Recording(rec) if rec.stopping);
         if stopping || self.session.is_none() {
             self.live = None;
-            return false;
+            return changed;
         }
         let Some(mut live) = self.live.take() else {
-            return false;
+            return changed;
         };
         match self.live_step(&mut live, state) {
             LiveStep::Keep => {
                 let published = live.published_this_step;
                 self.live = Some(live);
-                published
+                changed |= published;
+                changed
             }
             LiveStep::Stop(reason) => {
                 tracing::warn!("live transcription stopped for this recording: {reason}");
-                false
+                changed
             }
         }
     }
@@ -2528,6 +3410,22 @@ impl Runtime {
     /// Returns whether every context-owning thread exited within the grace.
     pub fn shutdown(&mut self, grace: Duration) -> bool {
         let deadline = Instant::now() + grace;
+
+        // 0. M17.2: cancel in-flight local SLM / polish / notes / translation
+        //    jobs and unload the bounded SLM slot so child processes exit cleanly.
+        if let Some(job) = self.polish.take() {
+            job.cancel.cancel();
+        }
+        if let Some(job) = self.notes.take() {
+            job.cancel.cancel();
+        }
+        if let Some(job) = self.translation.take() {
+            job.cancel.cancel();
+        }
+        if let Some(job) = self.slm_download.take() {
+            job.cancel.store(true, Ordering::Relaxed);
+        }
+        self.unload_local_slm();
 
         // 1. Live transcription (M7): signal the decode thread and give an idle
         //    one the moment it needs to drop its context.

@@ -19,14 +19,16 @@
 //! mid-play) are reported as values, never panics: the headless VPS and CI have
 //! no output device at all.
 
+pub mod cache;
 pub mod engine;
 pub mod peaks;
 pub mod segments;
 pub mod source;
 pub mod transport;
 
+pub use cache::{WaveformCache, DEFAULT_CACHE_BUDGET_BYTES};
 pub use engine::{pick_output_rate, Engine, EngineError, RateRange, Status};
-pub use peaks::{Peaks, DEFAULT_BUCKETS as PEAKS_BUCKETS};
+pub use peaks::{PeakPyramid, Peaks, DEFAULT_BUCKETS as PEAKS_BUCKETS, PYRAMID_LEVELS};
 pub use segments::{format_mmss, segment_index_at};
 pub use source::{resolve_playback_source, transcript_duration_ms, PlaybackSource};
 pub use transport::{Command, Playback, PlaybackState};

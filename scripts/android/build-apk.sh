@@ -194,7 +194,7 @@ echo "== gradle $GRADLE_TASK -PsuramakAbi=$ABI =="
   # variant: it sets ndk.abiFilters so Gradle packages exactly the .so files
   # cargo-ndk just produced (arm64 libs left in jniLibs from an earlier build
   # are excluded, not shipped).
-  ./gradlew --no-daemon --console=plain $GRADLE_TASK "-PsuramakAbi=$ABI"
+  ./gradlew --no-daemon --console=plain $GRADLE_TASK testDebugUnitTest "-PsuramakAbi=$ABI"
 )
 
 [ -f "$APK" ] || fail "Gradle did not produce $APK"
@@ -395,6 +395,20 @@ if [ -x "$AAPT" ]; then
     *"foregroundServiceType"*"0x80"*) ;;
     *) fail "the recording service does not declare the microphone foreground type (0x80)" ;;
   esac
+  # M18.4: the Quick Settings tile service, its SystemUI bind permission, and
+  # the QS_TILE intent filter. No new app-level <uses-permission>.
+  case "$MANIFEST_TREE" in
+    *"app.suramak.mic.SuramakTileService"*) ;;
+    *) fail "APK manifest declares no app.suramak.mic.SuramakTileService" ;;
+  esac
+  case "$MANIFEST_TREE" in
+    *"android.permission.BIND_QUICK_SETTINGS_TILE"*) ;;
+    *) fail "APK manifest does not protect SuramakTileService with BIND_QUICK_SETTINGS_TILE" ;;
+  esac
+  case "$MANIFEST_TREE" in
+    *"android.service.quicksettings.action.QS_TILE"*) ;;
+    *) fail "APK manifest does not declare android.service.quicksettings.action.QS_TILE" ;;
+  esac
 
   # M13e: the JNI symbols both JobServices call. A missing symbol is an
   # UnsatisfiedLinkError the first time a job starts, on the phone only.
@@ -459,6 +473,7 @@ if [ -x "$AAPT" ]; then
     done
     FOUND_BRIDGE=0
     FOUND_SERVICE=0
+    FOUND_TILE=0
     FOUND_BAR=0
     FOUND_CHANNEL_CALL=0
     FOUND_CHANNEL_ID=0
@@ -469,6 +484,7 @@ if [ -x "$AAPT" ]; then
       "$DEXDUMP" "$DEX" > "$TMPDEX/dump.txt" || true
       grep -q "app/suramak/mic/MicBridge" "$TMPDEX/dump.txt" && FOUND_BRIDGE=1
       grep -q "app/suramak/mic/RecordingService" "$TMPDEX/dump.txt" && FOUND_SERVICE=1
+      grep -q "app/suramak/mic/SuramakTileService" "$TMPDEX/dump.txt" && FOUND_TILE=1
       grep -q "app/suramak/mic/RecordBar" "$TMPDEX/dump.txt" && FOUND_BAR=1
       grep -q "createNotificationChannel" "$TMPDEX/dump.txt" && FOUND_CHANNEL_CALL=1
       grep -q "'recording'" "$TMPDEX/dump.txt" && FOUND_CHANNEL_ID=1
@@ -479,6 +495,7 @@ if [ -x "$AAPT" ]; then
     rm -rf "$TMPDEX"
     [ "$FOUND_BRIDGE" = 1 ] || fail "the packaged dex is missing app.suramak.mic.MicBridge"
     [ "$FOUND_SERVICE" = 1 ] || fail "the packaged dex is missing app.suramak.mic.RecordingService"
+    [ "$FOUND_TILE" = 1 ] || fail "the packaged dex is missing app.suramak.mic.SuramakTileService"
     [ "$FOUND_BAR" = 1 ] || fail "the packaged dex is missing app.suramak.mic.RecordBar"
     [ "$FOUND_CHANNEL_CALL" = 1 ] || fail "the packaged dex never calls createNotificationChannel"
     [ "$FOUND_CHANNEL_ID" = 1 ] || fail "the packaged dex has no 'recording' notification-channel id"
@@ -547,6 +564,16 @@ grep -q "ModelDownloadJobService.enqueue" android/app/src/main/java/app/suramak/
   || fail "MainActivity does not schedule the model-download job from the first-run card"
 grep -q "first_run_seen" crates/suramak-android/src/compact_host.rs \
   || fail "the one-time intro is not persisted (no first_run_seen path in the host)"
+
+# --- 3e. Quick Settings tile intent constant parity (M18.4) ------------------
+NOTIFY_SRC="android/app/src/main/java/app/suramak/transcribe/Notify.kt"
+TILE_SRC="android/app/src/main/java/app/suramak/mic/SuramakTileService.kt"
+grep -q "RecordingService.ACTION_STOP" "$NOTIFY_SRC" \
+  || fail "Notify.kt does not reuse RecordingService.ACTION_STOP"
+grep -q "RecordingService.ACTION_STOP" "$TILE_SRC" \
+  || fail "SuramakTileService.kt does not reuse RecordingService.ACTION_STOP"
+grep -q "MainActivity.ACTION_COMPACT_RECORD" "$TILE_SRC" \
+  || fail "SuramakTileService.kt does not reuse MainActivity.ACTION_COMPACT_RECORD"
 
 SIZE="$(stat -c %s "$APK")"
 SHA="$(sha256sum "$APK" | cut -d' ' -f1)"

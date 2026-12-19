@@ -36,11 +36,95 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rtrb::{Consumer, Producer};
 
 use crate::capture::RollingRms;
+
+/// Grace window before inserting zero frames during a capture silence gap
+/// (M16.5 Windows WASAPI loopback). Normal OS callback jitter stays below this;
+/// true silence pauses exceed it and receive contiguous zero frames so
+/// `mix::mix` measures `N / (rate * D) ≈ 1.0`.
+pub(crate) const LOOPBACK_GAP_GRACE: Duration = Duration::from_millis(60);
+
+/// Pure sample-continuity tracker for capture streams that stop delivering
+/// packets during silence (Windows WASAPI loopback).
+///
+/// Tracks delivered mono frames against wall-clock `elapsed` time at
+/// `sample_rate`. Pure (clock passed in), so silence-gap padding and mixer
+/// drift behavior are deterministically unit-tested on every host.
+#[derive(Debug, Clone)]
+pub(crate) struct LoopbackGapFiller {
+    sample_rate: u32,
+    delivered_frames: u64,
+    grace: Duration,
+    in_gap: bool,
+}
+
+impl LoopbackGapFiller {
+    pub(crate) fn new(sample_rate: u32) -> Self {
+        Self::with_grace(sample_rate, LOOPBACK_GAP_GRACE)
+    }
+
+    pub(crate) fn with_grace(sample_rate: u32, grace: Duration) -> Self {
+        Self {
+            sample_rate: sample_rate.max(1),
+            delivered_frames: 0,
+            grace,
+            in_gap: false,
+        }
+    }
+
+    fn frames_for(&self, elapsed: Duration) -> u64 {
+        (elapsed.as_secs_f64() * f64::from(self.sample_rate)).round() as u64
+    }
+
+    /// Zero frames to insert while the ring is idle at `elapsed` (after the
+    /// grace margin so normal callback jitter never doubles up with delayed
+    /// packets).
+    pub(crate) fn idle_pad_frames(&mut self, elapsed: Duration) -> usize {
+        let Some(target_time) = elapsed.checked_sub(self.grace) else {
+            return 0;
+        };
+        let target_frames = self.frames_for(target_time);
+        let pad = target_frames.saturating_sub(self.delivered_frames);
+        if pad > 0 {
+            self.delivered_frames += pad;
+            self.in_gap = true;
+        }
+        pad as usize
+    }
+
+    /// Zero frames to insert immediately BEFORE a real audio batch of
+    /// `batch_frames` arriving at `elapsed` (so the resumed audio aligns at
+    /// `elapsed - batch_duration`). Also advances `delivered_frames` by
+    /// `batch_frames`.
+    pub(crate) fn on_audio_frames(&mut self, elapsed: Duration, batch_frames: usize) -> usize {
+        let batch_dur = Duration::from_secs_f64(batch_frames as f64 / f64::from(self.sample_rate));
+        let batch_start = elapsed.saturating_sub(batch_dur);
+        let target_at_start = self.frames_for(batch_start);
+        let grace_frames = self.frames_for(self.grace);
+        let deficit = target_at_start.saturating_sub(self.delivered_frames);
+        let pad = if self.in_gap || deficit > grace_frames {
+            deficit
+        } else {
+            0
+        };
+        self.delivered_frames += pad + batch_frames as u64;
+        self.in_gap = false;
+        pad as usize
+    }
+
+    /// Zero frames to insert on session stop at `elapsed` so the final buffer
+    /// matches `round(sample_rate * elapsed)`.
+    pub(crate) fn finish_pad_frames(&mut self, elapsed: Duration) -> usize {
+        let target = self.frames_for(elapsed);
+        let pad = target.saturating_sub(self.delivered_frames);
+        self.delivered_frames += pad;
+        pad as usize
+    }
+}
 
 /// Ring depth, in seconds of mono audio at the session's sample rate.
 ///
@@ -233,6 +317,7 @@ pub(crate) struct CaptureConsumer {
     samples: Arc<Mutex<Vec<f32>>>,
     rms_bits: Arc<AtomicU32>,
     rolling: RollingRms,
+    gap_filler: Option<(LoopbackGapFiller, Instant)>,
 }
 
 impl CaptureConsumer {
@@ -249,7 +334,46 @@ impl CaptureConsumer {
             samples,
             rms_bits,
             rolling: RollingRms::new(window),
+            gap_filler: None,
         }
+    }
+
+    /// Variant for Windows WASAPI loopback streams that deliver zero packets
+    /// while nothing is rendering: inserts contiguous silence frames across gaps.
+    pub(crate) fn new_with_gap_fill(
+        ring: Consumer<f32>,
+        samples: Arc<Mutex<Vec<f32>>>,
+        rms_bits: Arc<AtomicU32>,
+        window: usize,
+        sample_rate: u32,
+        started: Instant,
+    ) -> Self {
+        Self {
+            ring,
+            samples,
+            rms_bits,
+            rolling: RollingRms::new(window),
+            gap_filler: Some((LoopbackGapFiller::new(sample_rate), started)),
+        }
+    }
+
+    fn push_silence(&mut self, count: usize) {
+        if count == 0 {
+            return;
+        }
+        {
+            let mut buffer = self
+                .samples
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let new_len = buffer.len() + count;
+            buffer.resize(new_len, 0.0);
+        }
+        for _ in 0..count {
+            self.rolling.push(0.0);
+        }
+        self.rms_bits
+            .store(self.rolling.value().to_bits(), Ordering::Relaxed);
     }
 
     /// Moves everything currently in the ring into the shared buffer, then
@@ -259,6 +383,23 @@ impl CaptureConsumer {
     /// `take_live_chunk` and `stop` also take) and lets the `Vec` grow. Returns
     /// the number of samples consumed.
     pub(crate) fn drain(&mut self) -> usize {
+        let available = self.ring.slots();
+        if available == 0 {
+            let pad = self
+                .gap_filler
+                .as_mut()
+                .map(|(filler, started)| filler.idle_pad_frames(started.elapsed()))
+                .unwrap_or(0);
+            self.push_silence(pad);
+            return 0;
+        }
+        let pad_before = self
+            .gap_filler
+            .as_mut()
+            .map(|(filler, started)| filler.on_audio_frames(started.elapsed(), available))
+            .unwrap_or(0);
+        self.push_silence(pad_before);
+
         let mut drained = 0usize;
         // Each iteration commits at least one slot, so this terminates; the
         // producer can only add to what a later iteration picks up.
@@ -286,11 +427,26 @@ impl CaptureConsumer {
             chunk.commit_all();
             drained += len;
         }
+        if drained > available {
+            if let Some((filler, _)) = &mut self.gap_filler {
+                filler.delivered_frames += (drained - available) as u64;
+            }
+        }
         if drained > 0 {
             self.rms_bits
                 .store(self.rolling.value().to_bits(), Ordering::Relaxed);
         }
         drained
+    }
+
+    /// Flushes any trailing silence up to `started.elapsed()` on session stop.
+    fn finish(&mut self) {
+        let pad = self
+            .gap_filler
+            .as_mut()
+            .map(|(filler, started)| filler.finish_pad_frames(started.elapsed()))
+            .unwrap_or(0);
+        self.push_silence(pad);
     }
 
     /// The consumer thread's loop: drain, sleep when idle, and after `stop` run
@@ -300,6 +456,7 @@ impl CaptureConsumer {
         loop {
             let drained = self.drain();
             if stop.load(Ordering::Acquire) && drained == 0 {
+                self.finish();
                 break;
             }
             if drained == 0 {
@@ -726,5 +883,66 @@ mod tests {
             .collect();
         let frames: Vec<f32> = MonoFrames::new(&unsigned[..], 1).collect();
         assert_eq!(frames, legacy_unsigned);
+    }
+
+    #[test]
+    fn loopback_gap_filler_keeps_drift_near_zero_across_silent_gaps() {
+        const RATE: u32 = 48_000;
+        let mut filler = LoopbackGapFiller::new(RATE);
+        let mut buffer = Vec::new();
+
+        // 1.0 s of steady 10 ms callbacks (480 frames each).
+        for step in 1..=100u64 {
+            let elapsed = Duration::from_millis(step * 10);
+            let pad = filler.on_audio_frames(elapsed, 480);
+            assert_eq!(pad, 0, "steady stream at step {step} must not insert zeros");
+            buffer.extend(std::iter::repeat_n(0.25f32, 480));
+        }
+
+        // Normal jitter (30 ms late packet, below 60 ms grace): no premature zeros.
+        let jitter_pad = filler.on_audio_frames(Duration::from_millis(1_040), 480);
+        assert_eq!(jitter_pad, 0);
+        buffer.extend(std::iter::repeat_n(0.25f32, 480));
+
+        // 15 s of complete WASAPI silence (idle polls + resume at 16.050 s).
+        for sec in 2..=15u64 {
+            let pad = filler.idle_pad_frames(Duration::from_secs(sec));
+            buffer.extend(std::iter::repeat_n(0.0f32, pad));
+        }
+        let resume_pad = filler.on_audio_frames(Duration::from_millis(16_050), 480);
+        buffer.extend(std::iter::repeat_n(0.0f32, resume_pad));
+        buffer.extend(std::iter::repeat_n(0.5f32, 480));
+
+        // 4 s trailing silence until stop at 20.000 s.
+        let tail_pad = filler.finish_pad_frames(Duration::from_secs(20));
+        buffer.extend(std::iter::repeat_n(0.0f32, tail_pad));
+
+        let session = Duration::from_secs(20);
+        assert_eq!(buffer.len(), 20 * RATE as usize);
+
+        let outcome = crate::mix::mix(
+            &[crate::mix::MixTrack {
+                label: "System audio (loopback)".to_string(),
+                rate: RATE,
+                samples: &buffer,
+                gain: 1.0,
+                muted: false,
+            }],
+            Some(session),
+        )
+        .expect("mix succeeds");
+
+        let report = &outcome.reports[0];
+        assert!(
+            !report.clamped,
+            "silence-filled loopback must not trigger drift clamp: {report:?}"
+        );
+        assert!(
+            report.drift_ppm.abs() < 1.0,
+            "expected drift_ppm ≈ 0, got {}",
+            report.drift_ppm
+        );
+        // The resumed signal at 16.040 s (769_920) .. 16.050 s must stay aligned.
+        assert!((buffer[769_920] - 0.5).abs() < 1e-6);
     }
 }

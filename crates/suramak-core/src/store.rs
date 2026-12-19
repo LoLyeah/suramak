@@ -9,14 +9,16 @@ use uuid::Uuid;
 use crate::diarization::{
     assign_range, default_label, manual_run, merge_speakers, next_color_slot, next_speaker_id,
     remove_speaker as remove_speaker_turns, rename, speaker_for_segments, speaker_turn_ranges,
-    split_speaker, validate as validate_diarization, Diarization, DiarizationRun, SegmentSpeaker,
-    Speaker, SpeakerEditKind, SpeakerSnapshot, SpeakerSource, SpeakerState, SpeakerTurn, TimeRange,
-    TurnSource, COLOR_SLOTS, MAX_SPEAKERS,
+    split_speaker, validate as validate_diarization, validate_display_name, Diarization,
+    DiarizationRun, Person, SegmentSpeaker, Speaker, SpeakerEditKind, SpeakerSnapshot,
+    SpeakerSource, SpeakerState, SpeakerTurn, TimeRange, TurnSource, COLOR_SLOTS, MAX_SPEAKERS,
 };
 use crate::export::ZeroDuration;
 use crate::notes::NotePreset;
 use crate::search::{self, HitKind, SearchHit, SearchOptions, SearchResults};
-use crate::segment_edit::{merge_rows, split_rows, EditError, SegmentRow, SegmentSnapshot};
+use crate::segment_edit::{
+    adjust_boundary_rows, merge_rows, split_rows, EditError, SegmentRow, SegmentSnapshot,
+};
 use crate::textrules::{Correction, Dictionary, Glossary, PromptMeasurement, TextSettings};
 use crate::transcript::{Segment, Transcript, WordTiming};
 use crate::translate::TranslationRecord;
@@ -167,7 +169,10 @@ pub const WAVEFORM_BARS: usize = 28;
 ///   slot opens). A row re-seen on launch with `attempt_n >= 2` was killed by
 ///   the OS twice; it is quarantined as `killed_by_os` instead of resumed
 ///   forever, so a crash loop is impossible. Existing rows default to `0`.
-pub const SCHEMA_VERSION: i64 = 14;
+/// - **v15** — M18.1, additive only: `people` (the manual speaker directory:
+///   human-typed names + optional notes, zero voice embeddings) and nullable
+///   `speakers.person_id` + `speakers.pre_link_label` for explicit user links.
+pub const SCHEMA_VERSION: i64 = 15;
 
 /// SQLite-backed transcript library with WAL mode.
 pub struct Store {
@@ -684,14 +689,25 @@ impl Store {
                  stale               INTEGER NOT NULL DEFAULT 0,
                  PRIMARY KEY (transcript_id, run_id)
              );
+             -- M18.1 (schema v15): manual speaker directory. User-created names
+             -- only — never voice embeddings or automatic links.
+             CREATE TABLE IF NOT EXISTS people (
+                 id           TEXT PRIMARY KEY,
+                 display_name TEXT NOT NULL COLLATE NOCASE UNIQUE,
+                 note         TEXT,
+                 created_at   TEXT NOT NULL,
+                 updated_at   TEXT NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS speakers (
-                 transcript_id TEXT    NOT NULL REFERENCES transcripts(id) ON DELETE CASCADE,
-                 speaker_id    INTEGER NOT NULL,
-                 label         TEXT    NOT NULL,
-                 color_slot    INTEGER NOT NULL,
-                 source        TEXT    NOT NULL,
-                 created_at    TEXT    NOT NULL,
-                 updated_at    TEXT    NOT NULL,
+                 transcript_id  TEXT    NOT NULL REFERENCES transcripts(id) ON DELETE CASCADE,
+                 speaker_id     INTEGER NOT NULL,
+                 label          TEXT    NOT NULL,
+                 color_slot     INTEGER NOT NULL,
+                 source         TEXT    NOT NULL,
+                 created_at     TEXT    NOT NULL,
+                 updated_at     TEXT    NOT NULL,
+                 person_id      TEXT    REFERENCES people(id) ON DELETE SET NULL,
+                 pre_link_label TEXT,
                  PRIMARY KEY (transcript_id, speaker_id)
              );
              CREATE TABLE IF NOT EXISTS speaker_turns (
@@ -906,6 +922,9 @@ impl Store {
         }
         if version < 14 {
             self.upgrade_to_v14()?;
+        }
+        if version < 15 {
+            self.upgrade_to_v15()?;
         }
         Ok(())
     }
@@ -1337,6 +1356,37 @@ impl Store {
         if !Self::column_exists(&tx, "jobs", "attempt_n")? {
             tx.execute_batch("ALTER TABLE jobs ADD COLUMN attempt_n INTEGER NOT NULL DEFAULT 0")?;
         }
+        tx.execute(
+            "INSERT INTO meta(key, value) VALUES ('schema_version', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![SCHEMA_VERSION.to_string()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// v14 → v15, one transaction, additive only: manual speaker directory
+    /// (`people`, `speakers.person_id`, `speakers.pre_link_label`, M18.1).
+    fn upgrade_to_v15(&self) -> Result<(), SuramakError> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS people (
+                 id           TEXT PRIMARY KEY,
+                 display_name TEXT NOT NULL COLLATE NOCASE UNIQUE,
+                 note         TEXT,
+                 created_at   TEXT NOT NULL,
+                 updated_at   TEXT NOT NULL
+             );",
+        )?;
+        if !Self::column_exists(&tx, "speakers", "person_id")? {
+            tx.execute_batch(
+                "ALTER TABLE speakers ADD COLUMN person_id TEXT REFERENCES people(id) ON DELETE SET NULL",
+            )?;
+        }
+        if !Self::column_exists(&tx, "speakers", "pre_link_label")? {
+            tx.execute_batch("ALTER TABLE speakers ADD COLUMN pre_link_label TEXT")?;
+        }
+        tx.execute_batch("CREATE INDEX IF NOT EXISTS speakers_person ON speakers(person_id);")?;
         tx.execute(
             "INSERT INTO meta(key, value) VALUES ('schema_version', ?1)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -3818,6 +3868,8 @@ impl Store {
                    WHERE s.transcript_id = word_timings.transcript_id
                      AND s.idx = word_timings.segment_idx
                      AND s.text = word_timings.aligned_text
+                     AND word_timings.start_ms >= s.start_ms
+                     AND word_timings.end_ms <= s.end_ms
                )",
             params![id.to_string()],
         )?;
@@ -3846,6 +3898,21 @@ impl Store {
             }
             let after = mutate(&before)?;
             Self::replace_rows(&self.conn, id, &after)?;
+            // M16.7: moving a segment's start_ms/end_ms invalidates word
+            // timings for that segment even when text is unchanged (e.g. widening).
+            for row in &after {
+                let moved_span = before
+                    .iter()
+                    .find(|prev| prev.idx == row.idx && prev.text == row.text)
+                    .is_some_and(|prev| prev.start_ms != row.start_ms || prev.end_ms != row.end_ms);
+                if moved_span {
+                    self.conn.execute(
+                        "UPDATE word_timings SET stale = 1
+                         WHERE transcript_id = ?1 AND segment_idx = ?2",
+                        params![id.to_string(), row.idx],
+                    )?;
+                }
+            }
             self.conn.execute(
                 "UPDATE transcripts SET updated_at = ?1 WHERE id = ?2",
                 params![Utc::now().to_rfc3339(), id.to_string()],
@@ -3868,6 +3935,21 @@ impl Store {
                 Err(err)
             }
         }
+    }
+
+    /// Adjusts segment `idx`'s `[start_ms, end_ms)` boundary in one transaction,
+    /// returning the before/after snapshot for Undo (M16.7).
+    pub fn adjust_segment_boundary(
+        &self,
+        id: Uuid,
+        idx: u32,
+        start_ms: i64,
+        end_ms: i64,
+        audio_ms: Option<i64>,
+    ) -> Result<SegmentSnapshot, SuramakError> {
+        self.transact_rows(id, |rows| {
+            adjust_boundary_rows(rows, idx, start_ms, end_ms, audio_ms)
+        })
     }
 
     /// Splits segment `idx` at a byte caret in its **current** text, in one
@@ -4139,35 +4221,54 @@ impl Store {
             // engine label: the M16H re-run rule — a renamed voice keeps its
             // name. The caller's `Manual` rows still win (they are the user's
             // own edit arriving through the same path).
-            let existing: Option<(String, u8, String)> = tx
+            type ExistingSpeakerRow = (String, u8, String, Option<String>, Option<String>);
+            let existing: Option<ExistingSpeakerRow> = tx
                 .query_row(
-                    "SELECT label, color_slot, source FROM speakers
+                    "SELECT label, color_slot, source, person_id, pre_link_label FROM speakers
                      WHERE transcript_id = ?1 AND speaker_id = ?2",
                     params![transcript_id.to_string(), speaker.speaker_id],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                        ))
+                    },
                 )
                 .optional()?;
-            let (label, color_slot, source) = match existing {
-                Some((label, slot, source))
+            let (label, color_slot, source, person_id, pre_link_label) = match existing {
+                Some((label, slot, source, person_id, pre_link_label))
                     if source == "manual" && speaker.source == SpeakerSource::Auto =>
                 {
-                    (label, slot, SpeakerSource::Manual.as_str().to_string())
+                    (
+                        label,
+                        slot,
+                        SpeakerSource::Manual.as_str().to_string(),
+                        person_id,
+                        pre_link_label,
+                    )
                 }
                 _ => (
                     speaker.label.clone(),
                     speaker.color_slot,
                     speaker.source.as_str().to_string(),
+                    speaker.person_id.map(|id| id.to_string()),
+                    speaker.pre_link_label.clone(),
                 ),
             };
             tx.execute(
                 "INSERT INTO speakers(transcript_id, speaker_id, label, color_slot, source,
-                                      created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                                      created_at, updated_at, person_id, pre_link_label)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
                  ON CONFLICT(transcript_id, speaker_id) DO UPDATE SET
                      label = excluded.label,
                      color_slot = excluded.color_slot,
                      source = excluded.source,
-                     updated_at = excluded.updated_at",
+                     updated_at = excluded.updated_at,
+                     person_id = excluded.person_id,
+                     pre_link_label = excluded.pre_link_label",
                 params![
                     transcript_id.to_string(),
                     speaker.speaker_id,
@@ -4176,6 +4277,8 @@ impl Store {
                     source,
                     speaker.created_at,
                     speaker.updated_at,
+                    person_id,
+                    pre_link_label,
                 ],
             )?;
         }
@@ -4263,7 +4366,8 @@ impl Store {
     /// even when the active run has no turn for them).
     pub fn speakers(&self, transcript_id: Uuid) -> Result<Vec<Speaker>, SuramakError> {
         let mut stmt = self.conn.prepare(
-            "SELECT speaker_id, label, color_slot, source, created_at, updated_at
+            "SELECT speaker_id, label, color_slot, source, created_at, updated_at,
+                    person_id, pre_link_label
              FROM speakers WHERE transcript_id = ?1 ORDER BY speaker_id",
         )?;
         let rows = stmt.query_map(params![transcript_id.to_string()], |row| {
@@ -4274,6 +4378,10 @@ impl Store {
                 source: SpeakerSource::parse(&row.get::<_, String>(3)?),
                 created_at: row.get(4)?,
                 updated_at: row.get(5)?,
+                person_id: row
+                    .get::<_, Option<String>>(6)?
+                    .and_then(|s| Uuid::parse_str(&s).ok()),
+                pre_link_label: row.get(7)?,
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>()
@@ -4352,7 +4460,8 @@ impl Store {
         transcript_id: Uuid,
     ) -> Result<SpeakerState, SuramakError> {
         let mut stmt = conn.prepare(
-            "SELECT speaker_id, label, color_slot, source, created_at, updated_at
+            "SELECT speaker_id, label, color_slot, source, created_at, updated_at,
+                    person_id, pre_link_label
              FROM speakers WHERE transcript_id = ?1 ORDER BY speaker_id",
         )?;
         let speakers = stmt
@@ -4364,6 +4473,10 @@ impl Store {
                     source: SpeakerSource::parse(&row.get::<_, String>(3)?),
                     created_at: row.get(4)?,
                     updated_at: row.get(5)?,
+                    person_id: row
+                        .get::<_, Option<String>>(6)?
+                        .and_then(|s| Uuid::parse_str(&s).ok()),
+                    pre_link_label: row.get(7)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()
@@ -4476,10 +4589,35 @@ impl Store {
             params![transcript_id.to_string()],
         )?;
         for speaker in &state.speakers {
+            // Undo after `delete_person` may restore a snapshot whose `person_id`
+            // was since deleted; drop the stale FK reference while keeping the row.
+            let live_person_id = match speaker.person_id {
+                Some(pid) => {
+                    let exists: bool = conn
+                        .query_row(
+                            "SELECT 1 FROM people WHERE id = ?1",
+                            params![pid.to_string()],
+                            |_| Ok(()),
+                        )
+                        .optional()?
+                        .is_some();
+                    if exists {
+                        Some(pid.to_string())
+                    } else {
+                        None
+                    }
+                }
+                None => None,
+            };
+            let pre_link = if live_person_id.is_some() {
+                speaker.pre_link_label.as_deref()
+            } else {
+                None
+            };
             conn.execute(
                 "INSERT INTO speakers(transcript_id, speaker_id, label, color_slot, source,
-                                      created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                                      created_at, updated_at, person_id, pre_link_label)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     transcript_id.to_string(),
                     speaker.speaker_id,
@@ -4488,6 +4626,8 @@ impl Store {
                     speaker.source.as_str(),
                     speaker.created_at,
                     speaker.updated_at,
+                    live_person_id,
+                    pre_link,
                 ],
             )?;
         }
@@ -4939,6 +5079,375 @@ impl Store {
             params![id.to_string()],
         )?;
         Ok(())
+    }
+
+    // ---- M18.1: manual speaker directory (no voice embeddings) -------------
+
+    /// Picks the reverted label for an unlinked/deleted-person speaker,
+    /// avoiding case-insensitive collisions with other speakers in the run.
+    fn resolve_revert_label(
+        other_labels_lower: &HashSet<String>,
+        speaker_id: u32,
+        pre_link_label: Option<&str>,
+    ) -> String {
+        if let Some(prev) = pre_link_label.map(str::trim).filter(|s| !s.is_empty()) {
+            if !other_labels_lower.contains(&prev.to_lowercase()) {
+                return prev.to_string();
+            }
+        }
+        let fallback = default_label(speaker_id);
+        if !other_labels_lower.contains(&fallback.to_lowercase()) {
+            return fallback;
+        }
+        for candidate_id in 0..u32::MAX {
+            let candidate = default_label(candidate_id);
+            if !other_labels_lower.contains(&candidate.to_lowercase()) {
+                return candidate;
+            }
+        }
+        fallback
+    }
+
+    fn read_person_tx(conn: &Connection, id: Uuid) -> Result<Option<Person>, SuramakError> {
+        conn.query_row(
+            "SELECT p.id, p.display_name, p.note, p.created_at, p.updated_at,
+                    COUNT(s.speaker_id)
+             FROM people p
+             LEFT JOIN speakers s ON s.person_id = p.id
+             WHERE p.id = ?1
+             GROUP BY p.id",
+            params![id.to_string()],
+            |row| {
+                let raw_id: String = row.get(0)?;
+                Ok(Person {
+                    id: Uuid::parse_str(&raw_id).unwrap_or(id),
+                    display_name: row.get(1)?,
+                    note: row.get(2)?,
+                    created_at: row.get(3)?,
+                    updated_at: row.get(4)?,
+                    linked_count: row.get::<_, i64>(5)?.max(0) as usize,
+                })
+            },
+        )
+        .optional()
+        .map_err(SuramakError::Sqlite)
+    }
+
+    /// Creates a new person in the manual speaker directory.
+    ///
+    /// Trims `display_name`, enforces `1..=60` chars, and refuses
+    /// case-insensitive duplicates with [`SuramakError::Diarization`].
+    pub fn create_person(
+        &self,
+        display_name: &str,
+        note: Option<&str>,
+    ) -> Result<Person, SuramakError> {
+        let name =
+            validate_display_name(display_name, "person").map_err(SuramakError::Diarization)?;
+        let note = note
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let tx = self.conn.unchecked_transaction()?;
+        {
+            let mut stmt = tx.prepare("SELECT display_name FROM people")?;
+            let existing = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            let target = name.to_lowercase();
+            for row in existing {
+                if row?.to_lowercase() == target {
+                    return Err(SuramakError::Diarization(format!(
+                        "a person named {name:?} already exists"
+                    )));
+                }
+            }
+        }
+        let id = Uuid::new_v4();
+        let now = Utc::now().to_rfc3339();
+        tx.execute(
+            "INSERT INTO people(id, display_name, note, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![id.to_string(), name, note, now, now],
+        )?;
+        tx.commit()?;
+        Ok(Person {
+            id,
+            display_name: name,
+            note,
+            created_at: now.clone(),
+            updated_at: now,
+            linked_count: 0,
+        })
+    }
+
+    /// Looks up one directory person by `id`, including `linked_count`.
+    pub fn person(&self, id: Uuid) -> Result<Option<Person>, SuramakError> {
+        Self::read_person_tx(&self.conn, id)
+    }
+
+    /// Lists all directory people sorted case-insensitively by `display_name`,
+    /// each with its count of linked transcript-local speakers.
+    pub fn list_people(&self) -> Result<Vec<Person>, SuramakError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT p.id, p.display_name, p.note, p.created_at, p.updated_at,
+                    COUNT(s.speaker_id)
+             FROM people p
+             LEFT JOIN speakers s ON s.person_id = p.id
+             GROUP BY p.id
+             ORDER BY LOWER(p.display_name), p.display_name",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let raw_id: String = row.get(0)?;
+            let id = Uuid::parse_str(&raw_id).map_err(|err| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    0,
+                    rusqlite::types::Type::Text,
+                    Box::new(err),
+                )
+            })?;
+            Ok(Person {
+                id,
+                display_name: row.get(1)?,
+                note: row.get(2)?,
+                created_at: row.get(3)?,
+                updated_at: row.get(4)?,
+                linked_count: row.get::<_, i64>(5)?.max(0) as usize,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(SuramakError::Sqlite)
+    }
+
+    /// Renames a directory person and propagates the new name to every linked
+    /// speaker across transcripts in one transaction.
+    pub fn rename_person(&self, id: Uuid, display_name: &str) -> Result<Person, SuramakError> {
+        let name =
+            validate_display_name(display_name, "person").map_err(SuramakError::Diarization)?;
+        let tx = self.conn.unchecked_transaction()?;
+        if Self::read_person_tx(&tx, id)?.is_none() {
+            return Err(SuramakError::Diarization(format!("no person {id}")));
+        }
+        {
+            let mut stmt = tx.prepare("SELECT id, display_name FROM people")?;
+            let existing = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            let target = name.to_lowercase();
+            let id_str = id.to_string();
+            for row in existing {
+                let (other_id, other_name) = row?;
+                if other_id != id_str && other_name.to_lowercase() == target {
+                    return Err(SuramakError::Diarization(format!(
+                        "a person named {name:?} already exists"
+                    )));
+                }
+            }
+        }
+
+        let affected_transcripts: Vec<Uuid> = {
+            let mut stmt =
+                tx.prepare("SELECT DISTINCT transcript_id FROM speakers WHERE person_id = ?1")?;
+            let rows = stmt.query_map(params![id.to_string()], |row| row.get::<_, String>(0))?;
+            let mut tids = Vec::new();
+            for row in rows {
+                if let Ok(tid) = Uuid::parse_str(&row?) {
+                    tids.push(tid);
+                }
+            }
+            tids
+        };
+
+        // Ensure renaming never introduces a duplicate speaker label inside any linked transcript.
+        let target_lower = name.to_lowercase();
+        for &tid in &affected_transcripts {
+            let mut stmt =
+                tx.prepare("SELECT label, person_id FROM speakers WHERE transcript_id = ?1")?;
+            let rows = stmt.query_map(params![tid.to_string()], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+            })?;
+            for row in rows {
+                let (other_label, other_pid) = row?;
+                if other_pid.as_deref() != Some(&id.to_string())
+                    && other_label.trim().to_lowercase() == target_lower
+                {
+                    return Err(SuramakError::Diarization(format!(
+                        "a linked transcript already has another speaker called {name:?}"
+                    )));
+                }
+            }
+        }
+
+        let now = Utc::now().to_rfc3339();
+        tx.execute(
+            "UPDATE people SET display_name = ?1, updated_at = ?2 WHERE id = ?3",
+            params![name, now, id.to_string()],
+        )?;
+        tx.execute(
+            "UPDATE speakers SET label = ?1, source = 'manual', updated_at = ?2
+             WHERE person_id = ?3",
+            params![name, now, id.to_string()],
+        )?;
+        for tid in affected_transcripts {
+            Self::refresh_segment_speakers(&tx, tid)?;
+            Self::bump_speaker_edit(&tx, tid)?;
+        }
+        let updated = Self::read_person_tx(&tx, id)?
+            .ok_or_else(|| SuramakError::Diarization(format!("no person {id}")))?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Deletes a directory person, unlinking all affected speakers and reverting
+    /// each speaker's label to its `pre_link_label` (or `"Speaker N"`).
+    pub fn delete_person(&self, id: Uuid) -> Result<(), SuramakError> {
+        let tx = self.conn.unchecked_transaction()?;
+        if Self::read_person_tx(&tx, id)?.is_none() {
+            return Err(SuramakError::Diarization(format!("no person {id}")));
+        }
+
+        let linked: Vec<(Uuid, u32, Option<String>)> = {
+            let mut stmt = tx.prepare(
+                "SELECT transcript_id, speaker_id, pre_link_label
+                 FROM speakers WHERE person_id = ?1",
+            )?;
+            let rows = stmt.query_map(params![id.to_string()], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, u32>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (tid_str, speaker_id, pre_link) = row?;
+                if let Ok(tid) = Uuid::parse_str(&tid_str) {
+                    out.push((tid, speaker_id, pre_link));
+                }
+            }
+            out
+        };
+
+        let now = Utc::now().to_rfc3339();
+        let mut touched_transcripts: BTreeSet<Uuid> = BTreeSet::new();
+        for (tid, speaker_id, pre_link) in linked {
+            touched_transcripts.insert(tid);
+            let mut other_labels = HashSet::new();
+            {
+                let mut stmt = tx.prepare(
+                    "SELECT label FROM speakers
+                     WHERE transcript_id = ?1 AND speaker_id != ?2",
+                )?;
+                let rows = stmt.query_map(params![tid.to_string(), speaker_id], |row| {
+                    row.get::<_, String>(0)
+                })?;
+                for row in rows {
+                    other_labels.insert(row?.trim().to_lowercase());
+                }
+            }
+            let reverted =
+                Self::resolve_revert_label(&other_labels, speaker_id, pre_link.as_deref());
+            let source = if reverted == default_label(speaker_id) {
+                SpeakerSource::Auto.as_str()
+            } else {
+                SpeakerSource::Manual.as_str()
+            };
+            tx.execute(
+                "UPDATE speakers
+                 SET label = ?1, source = ?2, person_id = NULL, pre_link_label = NULL, updated_at = ?3
+                 WHERE transcript_id = ?4 AND speaker_id = ?5",
+                params![reverted, source, now, tid.to_string(), speaker_id],
+            )?;
+        }
+
+        tx.execute("DELETE FROM people WHERE id = ?1", params![id.to_string()])?;
+        for tid in touched_transcripts {
+            Self::refresh_segment_speakers(&tx, tid)?;
+            Self::bump_speaker_edit(&tx, tid)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Explicitly links one transcript speaker to a directory [`Person`], storing
+    /// its pre-link label and updating its displayed label to the person's name.
+    pub fn link_speaker_to_person(
+        &self,
+        transcript_id: Uuid,
+        speaker_id: u32,
+        person_id: Uuid,
+    ) -> Result<SpeakerSnapshot, SuramakError> {
+        let person = self
+            .person(person_id)?
+            .ok_or_else(|| SuramakError::Diarization(format!("no person {person_id}")))?;
+        self.apply_speaker_verb(
+            transcript_id,
+            SpeakerEditKind::Link,
+            Some(person.display_name.clone()),
+            |state| {
+                if state.speakers.iter().any(|s| {
+                    s.speaker_id != speaker_id
+                        && (s.person_id == Some(person_id)
+                            || s.label.eq_ignore_ascii_case(&person.display_name))
+                }) {
+                    return Err(format!(
+                        "another speaker on this transcript already represents {:?}",
+                        person.display_name
+                    ));
+                }
+                let speaker = state
+                    .speakers
+                    .iter_mut()
+                    .find(|s| s.speaker_id == speaker_id)
+                    .ok_or_else(|| format!("no speaker {speaker_id} on this transcript"))?;
+                if speaker.person_id.is_none() {
+                    speaker.pre_link_label = Some(speaker.label.clone());
+                }
+                speaker.person_id = Some(person_id);
+                speaker.label = person.display_name.clone();
+                speaker.source = SpeakerSource::Manual;
+                speaker.updated_at = Utc::now().to_rfc3339();
+                Ok(())
+            },
+        )
+    }
+
+    /// Explicitly unlinks one transcript speaker from its directory person and
+    /// reverts its label to its pre-link label (or `"Speaker N"`).
+    pub fn unlink_speaker(
+        &self,
+        transcript_id: Uuid,
+        speaker_id: u32,
+    ) -> Result<SpeakerSnapshot, SuramakError> {
+        self.apply_speaker_verb(transcript_id, SpeakerEditKind::Unlink, None, |state| {
+            let other_labels: HashSet<String> = state
+                .speakers
+                .iter()
+                .filter(|s| s.speaker_id != speaker_id)
+                .map(|s| s.label.trim().to_lowercase())
+                .collect();
+            let speaker = state
+                .speakers
+                .iter_mut()
+                .find(|s| s.speaker_id == speaker_id)
+                .ok_or_else(|| format!("no speaker {speaker_id} on this transcript"))?;
+            if speaker.person_id.is_none() {
+                return Err(format!("speaker {speaker_id} is not linked to a person"));
+            }
+            let reverted = Self::resolve_revert_label(
+                &other_labels,
+                speaker_id,
+                speaker.pre_link_label.as_deref(),
+            );
+            speaker.source = if reverted == default_label(speaker_id) {
+                SpeakerSource::Auto
+            } else {
+                SpeakerSource::Manual
+            };
+            speaker.label = reverted;
+            speaker.person_id = None;
+            speaker.pre_link_label = None;
+            speaker.updated_at = Utc::now().to_rfc3339();
+            Ok(())
+        })
     }
 
     // ---- M15.5: the stored text rules --------------------------------------
@@ -8868,7 +9377,7 @@ mod tests {
         }
         let store = Store::open(&path).expect("v12 upgrades");
         assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
-        assert_eq!(SCHEMA_VERSION, 14);
+        assert_eq!(SCHEMA_VERSION, 15);
         // The existing row is untouched and still has no session.
         let old = store.get_transcript(id).unwrap();
         assert_eq!(old.title, "old meeting");
@@ -8971,5 +9480,228 @@ mod tests {
             .unwrap();
         assert_eq!(store.notes_for(anchor).unwrap().len(), 1);
         assert_eq!(store.notes_for_session(session).unwrap().len(), 1);
+    }
+
+    // ---- M16.7: boundary editing + alignment invalidation ------------------
+
+    #[test]
+    fn adjust_segment_boundary_persists_undoes_and_marks_word_alignment_stale() {
+        let store = Store::open_in_memory().unwrap();
+        let t = sample("boundary");
+        store
+            .insert_transcript_with_words(&t, &sample_words())
+            .unwrap();
+
+        // Overlap with segment 1 (starts at 900 ms) is refused without writes.
+        let err = store
+            .adjust_segment_boundary(t.id, 0, 0, 950, Some(3_000))
+            .expect_err("overlapping neighbor must be refused");
+        assert!(matches!(
+            err,
+            SuramakError::SegmentEdit(EditError::InvalidBoundary { .. })
+        ));
+        assert!(store.word_alignment(t.id).unwrap().stale.is_empty());
+
+        // Shrink segment 0 from 0..900 to 100..800 (text "first" is unchanged!).
+        let snapshot = store
+            .adjust_segment_boundary(t.id, 0, 100, 800, Some(3_000))
+            .expect("valid boundary edit commits");
+        let after = store.get_transcript(t.id).unwrap();
+        assert_eq!(after.segments[0].start_ms, 100);
+        assert_eq!(after.segments[0].end_ms, 800);
+        assert_eq!(after.segments[0].text, "first");
+
+        // Segment 0's word timing moved out of sync and is marked stale, while
+        // untouched segment 1 stays non-stale.
+        let alignment = store.word_alignment(t.id).unwrap();
+        assert!(alignment.stale.contains(&0), "{:?}", alignment.stale);
+        assert!(!alignment.stale.contains(&1), "{:?}", alignment.stale);
+
+        // Undo via restore_segment_rows restores exact timestamps; stale flag
+        // stays sticky per M15.6.
+        store
+            .restore_segment_rows(t.id, &snapshot.before)
+            .expect("undo boundary edit");
+        let restored = store.get_transcript(t.id).unwrap();
+        assert_eq!(restored.segments[0].start_ms, 0);
+        assert_eq!(restored.segments[0].end_ms, 900);
+        assert!(store.word_alignment(t.id).unwrap().stale.contains(&0));
+    }
+
+    // ---- M18.1: manual speaker directory (schema v15) ----------------------
+
+    #[test]
+    fn v14_database_upgrades_to_v15_preserving_speakers_and_adding_people() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v14.db");
+        let tid = Uuid::new_v4();
+        {
+            let store = Store::open(&path).unwrap();
+            let (t, run, speakers, turns) = diarization_fixture(&store);
+            store
+                .replace_diarization_run(t.id, &run, &speakers, &turns)
+                .unwrap();
+            assert_eq!(t.segments.len(), 3);
+            // Simulate a v14 DB before M18.1 columns/table existed.
+            let _ = tid;
+        }
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE speakers_v14 (
+                     transcript_id TEXT    NOT NULL REFERENCES transcripts(id) ON DELETE CASCADE,
+                     speaker_id    INTEGER NOT NULL,
+                     label         TEXT    NOT NULL,
+                     color_slot    INTEGER NOT NULL,
+                     source        TEXT    NOT NULL,
+                     created_at    TEXT    NOT NULL,
+                     updated_at    TEXT    NOT NULL,
+                     PRIMARY KEY (transcript_id, speaker_id)
+                 );
+                 INSERT INTO speakers_v14
+                     SELECT transcript_id, speaker_id, label, color_slot, source, created_at, updated_at
+                     FROM speakers;
+                 DROP TABLE speakers;
+                 ALTER TABLE speakers_v14 RENAME TO speakers;
+                 DROP TABLE people;
+                 UPDATE meta SET value = '14' WHERE key = 'schema_version';",
+            )
+            .unwrap();
+        }
+
+        let upgraded = Store::open(&path).expect("v14 upgrades cleanly to v15");
+        assert_eq!(upgraded.schema_version().unwrap(), SCHEMA_VERSION);
+        assert!(upgraded.list_people().unwrap().is_empty());
+        let list = upgraded.list_transcripts().unwrap();
+        assert_eq!(list.len(), 1);
+        let speakers = upgraded.speakers(list[0].id).unwrap();
+        assert_eq!(speakers.len(), 2);
+        assert!(speakers.iter().all(|s| s.person_id.is_none()));
+        assert!(speakers.iter().all(|s| s.pre_link_label.is_none()));
+    }
+
+    #[test]
+    fn person_directory_crud_uniqueness_and_no_inference_guarantee() {
+        let store = Store::open_in_memory().unwrap();
+        let alice = store
+            .create_person("  Alice  ", Some("Product lead"))
+            .unwrap();
+        assert_eq!(alice.display_name, "Alice");
+        assert_eq!(alice.note.as_deref(), Some("Product lead"));
+        assert_eq!(alice.linked_count, 0);
+
+        // Empty / too-long / case-insensitive duplicates are refused.
+        assert!(matches!(
+            store.create_person("   ", None),
+            Err(SuramakError::Diarization(_))
+        ));
+        assert!(matches!(
+            store.create_person("alice", None),
+            Err(SuramakError::Diarization(_))
+        ));
+        let bob = store.create_person("Bob", None).unwrap();
+        assert!(matches!(
+            store.rename_person(bob.id, "ALICE"),
+            Err(SuramakError::Diarization(_))
+        ));
+
+        // No-inference guarantee: an unlinked speaker in a transcript never
+        // resolves to a directory person even if its label matches.
+        let (t, run, mut speakers, turns) = diarization_fixture(&store);
+        speakers[0].label = "Alice".to_string();
+        speakers[0].source = SpeakerSource::Manual;
+        store
+            .replace_diarization_run(t.id, &run, &speakers, &turns)
+            .unwrap();
+        let loaded = store.speakers(t.id).unwrap();
+        assert_eq!(loaded[0].person_id, None);
+        assert_eq!(store.person(alice.id).unwrap().unwrap().linked_count, 0);
+    }
+
+    #[test]
+    fn person_link_rename_propagation_speaker_override_and_delete_revert() {
+        let store = Store::open_in_memory().unwrap();
+        let (t1, run1, speakers1, turns1) = diarization_fixture(&store);
+        let (t2, run2, speakers2, turns2) = diarization_fixture(&store);
+        store
+            .replace_diarization_run(t1.id, &run1, &speakers1, &turns1)
+            .unwrap();
+        store
+            .replace_diarization_run(t2.id, &run2, &speakers2, &turns2)
+            .unwrap();
+
+        let budi = store.create_person("Budi", None).unwrap();
+        let snap1 = store.link_speaker_to_person(t1.id, 0, budi.id).unwrap();
+        store.link_speaker_to_person(t2.id, 1, budi.id).unwrap();
+        assert_eq!(store.person(budi.id).unwrap().unwrap().linked_count, 2);
+
+        let t1_speakers = store.speakers(t1.id).unwrap();
+        assert_eq!(t1_speakers[0].label, "Budi");
+        assert_eq!(t1_speakers[0].person_id, Some(budi.id));
+        assert_eq!(t1_speakers[0].pre_link_label.as_deref(), Some("Speaker 1"));
+
+        // Renaming the person updates linked speakers across transcripts only
+        // and updates FTS + export-dirty revision.
+        let renamed = store.rename_person(budi.id, "Budi Santoso").unwrap();
+        assert_eq!(renamed.display_name, "Budi Santoso");
+        assert_eq!(renamed.linked_count, 2);
+        assert_eq!(store.speakers(t1.id).unwrap()[0].label, "Budi Santoso");
+        assert_eq!(store.speakers(t1.id).unwrap()[1].label, "Speaker 2");
+        assert_eq!(store.speakers(t2.id).unwrap()[0].label, "Speaker 1");
+        assert_eq!(store.speakers(t2.id).unwrap()[1].label, "Budi Santoso");
+        assert!(store.speakers_edited_since_export(t1.id).unwrap());
+
+        // Direct speaker rename unlinks that speaker (explicit override wins).
+        store.rename_speaker(t2.id, 1, "Custom Host").unwrap();
+        let t2_speakers = store.speakers(t2.id).unwrap();
+        assert_eq!(t2_speakers[1].label, "Custom Host");
+        assert_eq!(t2_speakers[1].person_id, None);
+        assert_eq!(t2_speakers[1].pre_link_label, None);
+        assert_eq!(store.person(budi.id).unwrap().unwrap().linked_count, 1);
+
+        // Unlink roundtrip reverts to pre_link_label.
+        store.unlink_speaker(t1.id, 0).unwrap();
+        let unlinked = store.speakers(t1.id).unwrap();
+        assert_eq!(unlinked[0].label, "Speaker 1");
+        assert_eq!(unlinked[0].person_id, None);
+
+        // Undo re-links cleanly; then deleting the person unlinks & reverts.
+        store
+            .restore_speaker_state(t1.id, &snap1.after)
+            .expect("restore linked snapshot");
+        assert_eq!(store.speakers(t1.id).unwrap()[0].person_id, Some(budi.id));
+
+        store.delete_person(budi.id).unwrap();
+        assert_eq!(store.person(budi.id).unwrap(), None);
+        let after_delete = store.speakers(t1.id).unwrap();
+        assert_eq!(after_delete[0].label, "Speaker 1");
+        assert_eq!(after_delete[0].person_id, None);
+        assert_eq!(after_delete[0].pre_link_label, None);
+
+        // Undo after delete_person must not fail foreign-key constraint.
+        store
+            .restore_speaker_state(t1.id, &snap1.after)
+            .expect("undo after person deletion degrades cleanly");
+        assert_eq!(store.speakers(t1.id).unwrap()[0].person_id, None);
+    }
+
+    #[test]
+    fn merging_speakers_preserves_directory_link_on_target_speaker() {
+        let store = Store::open_in_memory().unwrap();
+        let (t, run, speakers, turns) = diarization_fixture(&store);
+        store
+            .replace_diarization_run(t.id, &run, &speakers, &turns)
+            .unwrap();
+        let sari = store.create_person("Sari", None).unwrap();
+        store.link_speaker_to_person(t.id, 1, sari.id).unwrap();
+
+        // Merge speaker 0 into speaker 1 -> survivor renumbers to speaker_id 0.
+        store.merge_speakers(t.id, 0, 1).unwrap();
+        let survivors = store.speakers(t.id).unwrap();
+        assert_eq!(survivors.len(), 1);
+        assert_eq!(survivors[0].speaker_id, 0);
+        assert_eq!(survivors[0].label, "Sari");
+        assert_eq!(survivors[0].person_id, Some(sari.id));
+        assert_eq!(store.person(sari.id).unwrap().unwrap().linked_count, 1);
     }
 }

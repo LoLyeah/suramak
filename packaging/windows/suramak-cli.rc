@@ -1,0 +1,44 @@
+// Suramak CLI - Windows executable resources (M14e).
+//
+// Compiled into suramak-cli.exe by crates/suramak-cli/build.rs through
+// `embed-resource`, and only when the target is Windows. The version literals
+// below are checked against CARGO_PKG_VERSION at build time: bump them
+// together (build.rs fails the build, naming the mismatch, if they drift).
+//
+// The manifest path is relative to crates/suramak-cli/ because Cargo runs build
+// scripts with CARGO_MANIFEST_DIR as the working directory.
+
+#include <windows.h>
+
+// Application manifest, id 1 = CREATEPROCESS_MANIFEST_RESOURCE_ID:
+// longPathAware, UTF-8 active code page, Windows 10/11 supportedOS, asInvoker.
+1 RT_MANIFEST "../../packaging/windows/suramak-cli.manifest"
+
+1 VERSIONINFO
+FILEVERSION 0,8,4,0
+PRODUCTVERSION 0,8,4,0
+FILEFLAGSMASK 0x3fL
+FILEFLAGS 0x0L
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+FILESUBTYPE VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"    // 0x0409 US English, code page 1200 (Unicode)
+        BEGIN
+            VALUE "CompanyName", "Suramak"
+            VALUE "FileDescription", "Suramak CLI - on-device transcription"
+            VALUE "FileVersion", "0.8.4"
+            VALUE "InternalName", "suramak-cli"
+            VALUE "LegalCopyright", "GPL-3.0-or-later"
+            VALUE "OriginalFilename", "suramak-cli.exe"
+            VALUE "ProductName", "Suramak"
+            VALUE "ProductVersion", "0.8.4"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

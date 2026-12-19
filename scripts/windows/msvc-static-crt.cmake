@@ -33,16 +33,26 @@ set(OPUS_STATIC_RUNTIME ON CACHE BOOL "" FORCE)
 # `-DCMAKE_C_COMPILER=<cl>` hint (cmake-rs only passes that hint when no
 # toolchain file is defined), and opusic-sys picks Ninja whenever `ninja`
 # exists — as it does on the GitHub windows runners. So locate cl.exe here:
-# first on PATH, then in a standard Visual Studio 2022 install. If neither
-# finds it, CMake's own detection runs exactly as it would have without this
-# block. `link.exe`/`lib.exe` live next to `cl.exe`, so the MSVC platform
-# modules resolve the rest from the compiler path.
+# first on PATH, then in a standard Visual Studio (2022, 2025, or 18) install
+# across ProgramFiles, ProgramW6432, and ProgramFiles(x86). If neither finds
+# it, CMake's own detection runs exactly as it would have without this block.
+# `link.exe`/`lib.exe` live next to `cl.exe`, so the MSVC platform modules
+# resolve the rest from the compiler path.
 if(CMAKE_GENERATOR MATCHES "Ninja" AND NOT CMAKE_C_COMPILER)
   find_program(MSVC_CL NAMES cl.exe)
   if(NOT MSVC_CL)
-    file(GLOB MSVC_CL_CANDIDATES
-      "$ENV{ProgramFiles}/Microsoft Visual Studio/2022/*/VC/Tools/MSVC/*/bin/Hostx64/x64/cl.exe"
-      "$ENV{ProgramW6432}/Microsoft Visual Studio/2022/*/VC/Tools/MSVC/*/bin/Hostx64/x64/cl.exe")
+    set(MSVC_CL_CANDIDATES "")
+    foreach(PF_VAR IN ITEMS "ProgramFiles" "ProgramW6432" "ProgramFiles(x86)")
+      if(DEFINED ENV{${PF_VAR}} AND NOT "$ENV{${PF_VAR}}" STREQUAL "")
+        foreach(VS_VER IN ITEMS "2022" "2025" "18")
+          file(GLOB _MSVC_FOUND
+            "$ENV{${PF_VAR}}/Microsoft Visual Studio/${VS_VER}/*/VC/Tools/MSVC/*/bin/Hostx64/x64/cl.exe")
+          if(_MSVC_FOUND)
+            list(APPEND MSVC_CL_CANDIDATES ${_MSVC_FOUND})
+          endif()
+        endforeach()
+      endif()
+    endforeach()
     if(MSVC_CL_CANDIDATES)
       list(LENGTH MSVC_CL_CANDIDATES MSVC_CL_COUNT)
       math(EXPR MSVC_CL_LAST "${MSVC_CL_COUNT} - 1")

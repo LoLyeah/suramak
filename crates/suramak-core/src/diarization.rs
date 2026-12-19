@@ -191,6 +191,12 @@ pub struct Speaker {
     pub source: SpeakerSource,
     pub created_at: String,
     pub updated_at: String,
+    /// M18.1: explicit link to a directory [`Person`] (`None` unless the user
+    /// explicitly linked this speaker — never inferred).
+    pub person_id: Option<Uuid>,
+    /// M18.1: the label this speaker held immediately before linking (e.g.
+    /// `"Speaker 1"`), restored on unlink or person deletion.
+    pub pre_link_label: Option<String>,
 }
 
 impl Speaker {
@@ -203,6 +209,8 @@ impl Speaker {
             source: SpeakerSource::Auto,
             created_at: now.clone(),
             updated_at: now,
+            person_id: None,
+            pre_link_label: None,
         }
     }
 
@@ -210,6 +218,33 @@ impl Speaker {
     pub fn has_default_label(&self) -> bool {
         self.label == default_label(self.speaker_id)
     }
+}
+
+/// M18.1: one user-created identity in the manual speaker directory.
+///
+/// Stores only names and optional notes typed by the user — never voice
+/// embeddings, acoustic fingerprints, or cross-transcript guesses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Person {
+    pub id: Uuid,
+    pub display_name: String,
+    pub note: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    /// Count of transcript-local speakers currently linked to this person.
+    pub linked_count: usize,
+}
+
+/// Validates and trims a speaker or directory person name (1..=60 characters).
+pub fn validate_display_name(raw: &str, kind: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("a {kind} name cannot be empty"));
+    }
+    if trimmed.chars().count() > 60 {
+        return Err(format!("a {kind} name is at most 60 characters"));
+    }
+    Ok(trimmed.to_string())
 }
 
 /// The generated label for a speaker id (`"Speaker 1"`, 1-based).
@@ -471,17 +506,12 @@ pub fn validate(
 /// Renames one speaker's label in place (the store's rename rule, in memory).
 ///
 /// A user-set name replaces the label everywhere in the run because turns only
-/// carry `speaker_id`; the caller persists the one row.
+/// carry `speaker_id`; the caller persists the one row. An explicit rename also
+/// clears any directory link (`person_id`, `pre_link_label`): explicit override wins.
 pub fn rename(speakers: &mut [Speaker], speaker_id: u32, label: &str) -> Result<(), String> {
-    let label = label.trim();
-    if label.is_empty() {
-        return Err("a speaker name cannot be empty".to_string());
-    }
-    if label.chars().count() > 60 {
-        return Err("a speaker name is at most 60 characters".to_string());
-    }
+    let label = validate_display_name(label, "speaker")?;
     if speakers.iter().any(|speaker| {
-        speaker.speaker_id != speaker_id && speaker.label.eq_ignore_ascii_case(label)
+        speaker.speaker_id != speaker_id && speaker.label.eq_ignore_ascii_case(&label)
     }) {
         return Err(format!("another speaker is already called {label:?}"));
     }
@@ -489,8 +519,10 @@ pub fn rename(speakers: &mut [Speaker], speaker_id: u32, label: &str) -> Result<
         .iter_mut()
         .find(|speaker| speaker.speaker_id == speaker_id)
         .ok_or_else(|| format!("no speaker {speaker_id}"))?;
-    speaker.label = label.to_string();
+    speaker.label = label;
     speaker.source = SpeakerSource::Manual;
+    speaker.person_id = None;
+    speaker.pre_link_label = None;
     speaker.updated_at = Utc::now().to_rfc3339();
     Ok(())
 }
@@ -821,6 +853,8 @@ pub enum SpeakerEditKind {
     Split,
     RemoveLabel,
     Clear,
+    Link,
+    Unlink,
 }
 
 impl SpeakerEditKind {
@@ -834,6 +868,8 @@ impl SpeakerEditKind {
             SpeakerEditKind::Split => "split",
             SpeakerEditKind::RemoveLabel => "remove",
             SpeakerEditKind::Clear => "clear",
+            SpeakerEditKind::Link => "link",
+            SpeakerEditKind::Unlink => "unlink",
         }
     }
 }
@@ -872,6 +908,8 @@ impl SpeakerSnapshot {
             (SpeakerEditKind::Merge, Some(label)) => format!("Merged into {label}"),
             (SpeakerEditKind::Split, Some(label)) => format!("{label} split off"),
             (SpeakerEditKind::RemoveLabel, Some(label)) => format!("{label} removed"),
+            (SpeakerEditKind::Link, Some(label)) => format!("Linked to {label}"),
+            (SpeakerEditKind::Unlink, Some(label)) => format!("Unlinked {label}"),
             (SpeakerEditKind::Color, _) => "Colour changed".to_string(),
             (SpeakerEditKind::Clear, _) => "All speakers cleared".to_string(),
             (SpeakerEditKind::Add, None) => "Speaker added".to_string(),
@@ -880,6 +918,8 @@ impl SpeakerSnapshot {
             (SpeakerEditKind::Merge, None) => "Speakers merged".to_string(),
             (SpeakerEditKind::Split, None) => "Speaker split".to_string(),
             (SpeakerEditKind::RemoveLabel, None) => "Label removed".to_string(),
+            (SpeakerEditKind::Link, None) => "Speaker linked".to_string(),
+            (SpeakerEditKind::Unlink, None) => "Speaker unlinked".to_string(),
         }
     }
 }

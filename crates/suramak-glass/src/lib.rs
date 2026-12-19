@@ -64,6 +64,42 @@ pub enum ThemeMode {
     Dark,
 }
 
+/// Windows DWM capability tier derived from the OS build number (M14c).
+///
+/// Kept platform-independent (and unit-tested on every platform) so the
+/// Windows 11 22H2+ / 21H2 / Win10 ladder is verified in cross-platform CI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowsMaterial {
+    /// Windows 11 22H2+ (build >= 22621): `DWMWA_SYSTEMBACKDROP_TYPE`
+    /// (Mica/Acrylic), rounded corners, and immersive dark mode.
+    BackdropCapable,
+    /// Windows 11 21H2 (builds 22000..=22620): rounded corners
+    /// (`DWMWA_WINDOW_CORNER_PREFERENCE`) and immersive dark mode, no system
+    /// backdrop attribute.
+    CornersAndDarkMode,
+    /// Windows 10 and earlier (build < 22000): no Win11 backdrop or rounded
+    /// corners; best-effort dark titlebar only on 20H1+.
+    Unsupported,
+}
+
+impl WindowsMaterial {
+    /// First Windows 11 release (21H2, build 22000).
+    pub const WIN11_21H2_BUILD: u32 = 22_000;
+    /// Windows 11 22H2 (build 22621), which introduced `DWMWA_SYSTEMBACKDROP_TYPE`.
+    pub const WIN11_22H2_BUILD: u32 = 22_621;
+
+    /// Maps an `OSVERSIONINFOW.dwBuildNumber` to its supported DWM tier.
+    pub const fn for_build(build_number: u32) -> Self {
+        if build_number >= Self::WIN11_22H2_BUILD {
+            Self::BackdropCapable
+        } else if build_number >= Self::WIN11_21H2_BUILD {
+            Self::CornersAndDarkMode
+        } else {
+            Self::Unsupported
+        }
+    }
+}
+
 /// The Windows system-backdrop flavour the M4 policy selects from a [`GlassMode`].
 ///
 /// Kept platform-independent (and unit-tested on every platform) so the
@@ -322,9 +358,55 @@ pub fn apply(window: &Window, config: GlassConfig) -> Result<GlassHandle, GlassE
     }
 }
 
+/// Applies native window chrome (rounded corners + immersive dark mode)
+/// without enabling a transparent system backdrop or `DwmExtendFrameIntoClientArea`.
+///
+/// Used on Windows when the swapchain is opaque (`CompositeAlphaMode::Opaque`),
+/// so DX12/Vulkan surfaces get live Light/Dark Win32 titlebars and Win11 rounded
+/// corners without transparent-frame artifacts. Elsewhere delegates to [`apply`].
+pub fn apply_chrome(window: &Window) -> Result<GlassHandle, GlassError> {
+    #[cfg(target_os = "windows")]
+    {
+        windows::apply_chrome(window).map(|imp| GlassHandle { imp })
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        apply(window, GlassConfig::default())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_material_tier_matches_build_number() {
+        assert_eq!(WindowsMaterial::for_build(0), WindowsMaterial::Unsupported);
+        assert_eq!(
+            WindowsMaterial::for_build(19_045),
+            WindowsMaterial::Unsupported
+        );
+        assert_eq!(
+            WindowsMaterial::for_build(21_999),
+            WindowsMaterial::Unsupported
+        );
+        assert_eq!(
+            WindowsMaterial::for_build(22_000),
+            WindowsMaterial::CornersAndDarkMode
+        );
+        assert_eq!(
+            WindowsMaterial::for_build(22_620),
+            WindowsMaterial::CornersAndDarkMode
+        );
+        assert_eq!(
+            WindowsMaterial::for_build(22_621),
+            WindowsMaterial::BackdropCapable
+        );
+        assert_eq!(
+            WindowsMaterial::for_build(26_100),
+            WindowsMaterial::BackdropCapable
+        );
+    }
 
     #[test]
     fn windows_backdrop_policy_maps_auto_to_mica_and_always_to_acrylic() {

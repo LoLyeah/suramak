@@ -487,11 +487,10 @@ jobs:
       - name: Cross-build both ABIs (scripts/android/build.sh)
         run: bash scripts/android/build.sh
 
-  # M14a: Windows bring-up — the workspace compiles, tests and transcribes on a
-  # native MSVC build (x86_64-pc-windows-msvc) on the pinned `windows-2022`
-  # image (D4: never `windows-latest`; the pin is validated by the first push).
-  # Scope is the shared crates + the CLI — the GUI is later slices (M14b+), so
-  # there is no `suramak.exe` here and no GUI smoke.
+  # M14a / M14b / M14g: Windows CI — the desktop workspace compiles, tests,
+  # transcribes, and runs the release GUI smoke on a native MSVC build
+  # (x86_64-pc-windows-msvc) on the pinned `windows-2022` image (D4: never
+  # `windows-latest`).
   #
   # Build settings that live outside the Rust source (all D4):
   #  * Static CRT. `.cargo/config.toml` carries `-C target-feature=+crt-static`
@@ -504,7 +503,7 @@ jobs:
   #    OPUS_STATIC_RUNTIME knob; opusic-sys forwards no CMAKE_* env).
   #    `cc`-built C deps (SQLite, ring) follow the crt-static target feature
   #    automatically. The `dumpbin` step below fails the job if any
-  #    VCRUNTIME/MSVCP import survives.
+  #    VCRUNTIME/MSVCP import survives in either `suramak.exe` or `suramak-cli.exe`.
   #  * Portable CPU baseline: `GGML_NATIVE=OFF` (no build-host tuning) with an
   #    explicit `GGML_AVX2=ON` x86-64 level; ggml keeps its runtime dispatch for
   #    the AVX/SSE tiers below AVX2.
@@ -561,12 +560,12 @@ jobs:
           done
           exit 1
 
-      # `suramak-taps` is macOS-only and compiles its no-op stub here; the
-      # Sparkle (`updates`) and SpeechTranscriber features are off — the
-      # exclusions are by cfg, not by test filters. These five packages are the
-      # platform-neutral test surface (the workspace crates they pull in come
-      # along).
-      - name: Tests (core, asr, cli, playback, ui)
+      # `suramak-taps` compiles its no-op stub here; `suramak-glass` exercises
+      # its Windows DWM material-ladder tests; the Sparkle (`updates`) and
+      # SpeechTranscriber features are off by cfg. Android-specific crates
+      # (`suramak-android`, `suramak-android-spike`) are tested on Linux/NDK.
+      # These seven desktop packages are the full Windows test surface.
+      - name: Tests (core, asr, cli, playback, ui, glass, taps)
         # suramak-ui is included on purpose: its cfg(windows) guard tests
         # (instance_windows: ERROR_ALREADY_EXISTS path, event round-trip) and
         # the %LOCALAPPDATA% path rule only execute on this target.
@@ -578,7 +577,7 @@ jobs:
         shell: bash
         run: |
           for attempt in 1 2; do
-            if cargo test -p suramak-core -p suramak-asr -p suramak-cli -p suramak-playback -p suramak-ui; then
+            if cargo test -p suramak-core -p suramak-asr -p suramak-cli -p suramak-playback -p suramak-ui -p suramak-glass -p suramak-taps; then
               exit 0
             fi
             echo "attempt $attempt failed; sleeping 5s and retrying once" >&2
@@ -624,20 +623,52 @@ jobs:
           if ([string]::IsNullOrWhiteSpace($vi.FileVersion)) { throw "no VERSIONINFO in suramak-ui.exe — the rc.exe resource step did not embed packaging/windows/suramak.rc" }
           Write-Host "GUI-OK: windows subsystem + version resource present"
 
-      # D4's enforcement: the artifact must import no VC++ runtime DLL.
-      - name: CRT check — dumpbin /dependents must show no VCRUNTIME/MSVCP
+      # D4 / M14g enforcement: neither release binary may import a VC++ runtime DLL.
+      - name: CRT check — dumpbin /dependents on CLI and GUI must show no VCRUNTIME/MSVCP
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           # `build/` is gitignored — a fresh checkout has no such directory.
           New-Item -ItemType Directory -Force -Path build | Out-Null
           $dumpbin = Get-ChildItem -Path "${env:ProgramFiles}\Microsoft Visual Studio\2022\*\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
           if (-not $dumpbin) { throw "dumpbin.exe not found under Program Files — unexpected for the pinned windows-2022 image" }
-          & $dumpbin.FullName /dependents .\target\release\suramak-cli.exe | Tee-Object -FilePath build\dumpbin-dependents.txt
-          $imports = Get-Content build\dumpbin-dependents.txt -Raw
-          if ($imports -match '(?im)^\s*(vcruntime|msvcp)') {
-            throw "dynamic VC++ runtime import found in suramak-cli.exe — the static CRT (D4) is broken"
+          $report = @()
+          foreach ($exe in @(".\target\release\suramak-cli.exe", ".\target\release\suramak.exe")) {
+            if (-not (Test-Path $exe)) { throw "$exe was not produced" }
+            $deps = & $dumpbin.FullName /dependents $exe | Out-String
+            if ($LASTEXITCODE -ne 0) { throw "dumpbin /dependents failed on $exe" }
+            Write-Host "=== $exe dependents ==="
+            Write-Host $deps
+            if ($deps -match '(?im)^\s*(vcruntime|msvcp)') {
+              throw "dynamic VC++ runtime import found in $exe — the static CRT (D4) is broken"
+            }
+            $report += "=== $exe ==="
+            $report += $deps
           }
-          Write-Host "CRT-OK: no VCRUNTIME/MSVCP imports"
+          [System.IO.File]::WriteAllText((Join-Path (Get-Location) "build\dumpbin-dependents.txt"), ($report -join "`n"))
+          Write-Host "CRT-OK: no VCRUNTIME/MSVCP imports in suramak-cli.exe or suramak.exe"
+
+      # M14g: Windows GUI launch smoke (WARP software rasterizer on GPU-less
+      # runners). Start-Process -Wait is required because PowerShell returns
+      # immediately when launching a windows_subsystem=windows binary directly.
+      - name: GUI launch smoke (SURAMAK_SMOKE_SECS=3, DX12/WARP)
+        shell: pwsh
+        env:
+          SURAMAK_SMOKE_SECS: "3"
+          SURAMAK_WGPU_BACKENDS: dx12
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path build | Out-Null
+          Remove-Item -Force build\smoke_ok.txt -ErrorAction SilentlyContinue
+          $proc = Start-Process -FilePath ".\target\release\suramak.exe" -Wait -PassThru
+          if ($proc.ExitCode -ne 0) {
+            throw "suramak.exe GUI smoke exited with code $($proc.ExitCode)"
+          }
+          if (-not (Test-Path "build\smoke_ok.txt")) {
+            throw "build\smoke_ok.txt was not written by suramak.exe GUI smoke"
+          }
+          Get-Content build\smoke_ok.txt
+          Write-Host "GUI-SMOKE-OK"
 
       - name: doctor
         run: .\target\release\suramak-cli.exe doctor

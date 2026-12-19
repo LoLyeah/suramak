@@ -31,12 +31,19 @@ use crate::motion::Motion;
 use crate::theme::Tokens;
 
 use super::model_manager::DownloadState;
-use super::settings_form::{self, SettingsForm, LANGUAGES};
+use super::settings_form::{self, PolishBackendChoice, SettingsForm, LANGUAGES};
 use super::views::{pane_caption, pane_title, PANE_PAD_X};
-use super::{AppState, Effect};
+use super::{AppState, Effect, LocalSlmLoadState, SlmRowState};
 
-/// System-audio entries exist on macOS builds only (hidden elsewhere; Addendum A).
-const SYSTEM_AUDIO_OFFERED: bool = cfg!(target_os = "macos");
+/// System-audio entries exist on macOS, Windows, and Linux builds (M16.5).
+fn system_audio_offered() -> bool {
+    suramak_asr::capture::system_audio_available()
+}
+
+/// Per-app audio (`CaptureInput::AppAudio`) is macOS-only (M16.5).
+fn app_audio_offered() -> bool {
+    suramak_asr::capture::app_audio_available()
+}
 
 /// M12: whether this build carries the in-app updater (the `updates` cargo
 /// feature on a macOS target — `crate::updates::compiled()`). Drives the
@@ -50,10 +57,9 @@ const UPDATES_COMPILED: bool = crate::updates::compiled();
 /// build type-checks it) and simply never runs elsewhere.
 const REVEAL_IN_FOLDER: bool = cfg!(windows);
 
-/// M16B: the Compact HUD is a macOS integration (Carbon hotkey + Accessibility
-/// paste). The section still renders everywhere — its caption says what this
-/// build can do — so the setting is visible before the owner's Mac pass.
-const HUD_SUPPORTED: bool = cfg!(target_os = "macos");
+/// M16B: the Compact HUD is supported on macOS (Carbon hotkey + Accessibility paste)
+/// and on Windows (RegisterHotKey + Win32 clipboard + SendInput paste).
+const HUD_SUPPORTED: bool = cfg!(any(target_os = "macos", target_os = "windows"));
 
 const ROW_H: f32 = 26.0;
 const LABEL_W: f32 = 150.0;
@@ -170,6 +176,10 @@ fn form(
     let processes = state.audio_processes.clone();
     let processes_error = state.audio_processes_error.clone();
     let capture_available = state.capture_available;
+    let slm_rows = state.slm_rows.clone();
+    let slm_load_state = state.slm_load_state.clone();
+    let slm_runtime_available = state.slm_runtime_available;
+    let polish_gate_reason = state.polish_gate_reason.clone();
 
     let mut dirty = false;
     // The form is borrowed in two spans (M14e): the readiness list between them
@@ -193,7 +203,17 @@ fn form(
             capture_available,
             effects,
         );
-        dirty |= polish_section(ui, tokens, form);
+        dirty |= polish_section(
+            ui,
+            tokens,
+            motion,
+            form,
+            &slm_rows,
+            &slm_load_state,
+            slm_runtime_available,
+            polish_gate_reason.as_deref(),
+            effects,
+        );
         dirty |= updates_section(ui, tokens, form);
         dirty |= watch_section(ui, tokens, motion, form);
     }
@@ -280,14 +300,23 @@ fn transcription_section_head(ui: &mut egui::Ui, tokens: &Tokens, form: &mut Set
     let mut dirty = false;
     section(ui, tokens, "Transcription");
 
-    // Engine.
+    // Engine. Core ML and Metal exist on macOS only; hide them elsewhere while
+    // preserving a persisted value if a synced settings file carries one.
     row(ui, tokens, "Engine", |ui| {
-        for (setting, name) in [
-            (EngineSetting::Auto, "auto"),
-            (EngineSetting::CoreML, "coreml"),
-            (EngineSetting::Metal, "metal"),
-            (EngineSetting::Cpu, "cpu"),
-        ] {
+        let mut options: Vec<(EngineSetting, &str)> = if cfg!(target_os = "macos") {
+            vec![
+                (EngineSetting::Auto, "auto"),
+                (EngineSetting::CoreML, "coreml"),
+                (EngineSetting::Metal, "metal"),
+                (EngineSetting::Cpu, "cpu"),
+            ]
+        } else {
+            vec![(EngineSetting::Auto, "auto"), (EngineSetting::Cpu, "cpu")]
+        };
+        if !options.iter().any(|(setting, _)| *setting == form.engine) {
+            options.push((form.engine, form.engine.as_str()));
+        }
+        for (setting, name) in options {
             if ui
                 .selectable_value(&mut form.engine, setting, name)
                 .changed()
@@ -858,40 +887,48 @@ fn audio_source_section(
         });
     }
 
-    // System audio (macOS builds only — hidden elsewhere, Addendum A).
-    if SYSTEM_AUDIO_OFFERED {
+    // System audio (M16.5: macOS process tap, Windows WASAPI loopback, Linux monitor).
+    if system_audio_offered() {
+        let system_audio_label = if cfg!(target_os = "macos") {
+            "System audio (all processes except Suramak)"
+        } else if cfg!(target_os = "windows") {
+            "System audio (default output loopback)"
+        } else {
+            "System audio (default monitor source)"
+        };
         dirty |= source_checkbox(
             ui,
             capture_available,
-            "System audio (all processes except Suramak)",
+            system_audio_label,
             form.is_checked(&RecordSource::SystemAudio),
             |checked| form.set_checked(RecordSource::SystemAudio, checked),
         );
 
-        // "Only an app…" — the per-app entry + its process picker (M6).
-        dirty |= source_checkbox(
-            ui,
-            capture_available,
-            "Only an app…",
-            form.app_audio_apps().is_some(),
-            |checked| form.set_app_audio_checked(checked),
-        );
-        if let Some(apps) = form.app_audio_apps() {
-            let apps = apps.to_vec();
-            dirty |= app_picker(
+        // "Only an app…" — macOS per-app entry + its process picker (M6).
+        if app_audio_offered() {
+            dirty |= source_checkbox(
                 ui,
-                tokens,
-                motion,
-                form,
-                processes,
-                processes_error,
                 capture_available,
-                &apps,
-                effects,
+                "Only an app…",
+                form.app_audio_apps().is_some(),
+                |checked| form.set_app_audio_checked(checked),
             );
+            if let Some(apps) = form.app_audio_apps() {
+                let apps = apps.to_vec();
+                dirty |= app_picker(
+                    ui,
+                    tokens,
+                    motion,
+                    form,
+                    processes,
+                    processes_error,
+                    capture_available,
+                    &apps,
+                    effects,
+                );
+            }
         }
     }
-
     // Validation hint (never zero sources; the app entry needs ≥1 app).
     if let Some(problem) = form.sources_problem() {
         row_caption(ui, tokens, &problem, true);
@@ -906,10 +943,18 @@ fn audio_source_section(
                 .to_string(),
             false,
         ))
-    } else {
+    } else if cfg!(target_os = "macos") {
         Some((
             format!(
                 "{} enumerated (virtual loopback devices like BlackHole appear here)",
+                super::count_noun(devices.len(), "input device")
+            ),
+            false,
+        ))
+    } else {
+        Some((
+            format!(
+                "{} enumerated (use System audio above for desktop loopback)",
                 super::count_noun(devices.len(), "input device")
             ),
             false,
@@ -1050,81 +1095,261 @@ fn process_label(process: &AudioProcessInfo) -> String {
     }
 }
 
-/// Polish section: base URL / model / keychain key (macOS/Windows only).
-fn polish_section(ui: &mut egui::Ui, tokens: &Tokens, form: &mut SettingsForm) -> bool {
+/// Polish section (M4 + M11 + M17.2/M17.3): 3-way backend selector
+/// (`Off | OpenAI-compatible endpoint | Local model (offline)`), with strict
+/// separation and zero automatic fallback between local and remote.
+#[allow(clippy::too_many_arguments)]
+fn polish_section(
+    ui: &mut egui::Ui,
+    tokens: &Tokens,
+    motion: &Motion,
+    form: &mut SettingsForm,
+    slm_rows: &[SlmRowState],
+    slm_load_state: &LocalSlmLoadState,
+    slm_runtime_available: bool,
+    polish_gate_reason: Option<&str>,
+    effects: &mut Vec<Effect>,
+) -> bool {
     let mut dirty = false;
     section(ui, tokens, "Polish (LLM tidy-up)");
 
-    row(ui, tokens, "Base URL", |ui| {
-        let response = ui.add_sized(
-            [360.0, 22.0],
-            egui::TextEdit::singleline(&mut form.polish_base_url)
-                .hint_text(settings_form::DEFAULT_POLISH_BASE_URL)
-                .text_color(tokens.ink),
-        );
-        if response.changed() {
-            dirty = true;
-        }
-    });
-
-    row(ui, tokens, "Model", |ui| {
-        let response = ui.add_sized(
-            [360.0, 22.0],
-            egui::TextEdit::singleline(&mut form.polish_model)
-                .hint_text("e.g. gpt-4o-mini")
-                .text_color(tokens.ink),
-        );
-        if response.changed() {
-            dirty = true;
-        }
-    });
-
-    // M11: the audio-aware toggle — one control, OFF by default, with the
-    // privacy copy (the recording itself uploads when this is on).
-    row(ui, tokens, "Send audio", |ui| {
-        if ui
-            .checkbox(
-                &mut form.polish_send_audio,
-                "Send the recording too (audio-aware polish)",
-            )
-            .changed()
-        {
-            dirty = true;
-        }
-    });
-    row_caption(
-        ui,
-        tokens,
-        "Off by default. When on, the recording itself is uploaded to the endpoint you \
-         configured, alongside the transcript, so corrections resolve names, homophones and \
-         jargon against what was actually said. Needs an audio-capable model (e.g. the \
-         gpt-audio class, Gemini, Voxtral); an endpoint that rejects the audio falls back to \
-         text-only with a note.",
-        false,
-    );
-
-    row(ui, tokens, "API key", |ui| {
-        if settings_form::api_key_supported() {
-            let response = ui.add_sized(
-                [360.0, 22.0],
-                egui::TextEdit::singleline(&mut form.api_key)
-                    .password(true)
-                    .hint_text("stored in the OS keychain — never in settings.toml")
-                    .text_color(tokens.ink),
-            );
-            if response.changed() {
-                dirty = true;
+    row(ui, tokens, "Backend", |ui| {
+        let mut choice = form.polish_backend;
+        let options: Vec<(PolishBackendChoice, &str)> = PolishBackendChoice::ALL
+            .iter()
+            .map(|c| (*c, c.label()))
+            .collect();
+        if controls::segmented(
+            ui,
+            tokens,
+            motion,
+            "settings-polish-backend",
+            &mut choice,
+            &options,
+        ) {
+            form.polish_backend = choice;
+            if choice == PolishBackendChoice::LocalSlm
+                && form.polish_local_model_id.trim().is_empty()
+            {
+                if let Some(first) = core_models::SLM_MODELS.first() {
+                    form.polish_local_model_id = first.id.to_string();
+                }
             }
-        } else {
-            pane_caption(
+            dirty = true;
+        }
+    });
+
+    match form.polish_backend {
+        PolishBackendChoice::Off => {
+            row_caption(
                 ui,
-                "hidden on this platform — the key lives in the OS keychain on macOS/Windows; \
-                 here set SURAMAK_OPENAI_API_KEY in the environment",
                 tokens,
+                "Off — Polish, Notes, and bilingual translation stay disabled; nothing leaves \
+                 this machine and no local LLM is loaded.",
                 false,
             );
         }
-    });
+        PolishBackendChoice::RemoteEndpoint => {
+            row(ui, tokens, "Base URL", |ui| {
+                let response = ui.add_sized(
+                    [360.0, 22.0],
+                    egui::TextEdit::singleline(&mut form.polish_base_url)
+                        .hint_text(settings_form::DEFAULT_POLISH_BASE_URL)
+                        .text_color(tokens.ink),
+                );
+                if response.changed() {
+                    dirty = true;
+                }
+            });
+
+            row(ui, tokens, "Model", |ui| {
+                let response = ui.add_sized(
+                    [360.0, 22.0],
+                    egui::TextEdit::singleline(&mut form.polish_model)
+                        .hint_text("e.g. gpt-4o-mini")
+                        .text_color(tokens.ink),
+                );
+                if response.changed() {
+                    dirty = true;
+                }
+            });
+
+            // M11: the audio-aware toggle — one control, OFF by default, with the
+            // privacy copy (the recording itself uploads when this is on).
+            row(ui, tokens, "Send audio", |ui| {
+                if ui
+                    .checkbox(
+                        &mut form.polish_send_audio,
+                        "Send the recording too (audio-aware polish)",
+                    )
+                    .changed()
+                {
+                    dirty = true;
+                }
+            });
+            row_caption(
+                ui,
+                tokens,
+                "Off by default. When on, the recording itself is uploaded to the endpoint you \
+                 configured, alongside the transcript, so corrections resolve names, homophones and \
+                 jargon against what was actually said. Needs an audio-capable model (e.g. the \
+                 gpt-audio class, Gemini, Voxtral); an endpoint that rejects the audio falls back to \
+                 text-only with a note.",
+                false,
+            );
+
+            row(ui, tokens, "API key", |ui| {
+                if settings_form::api_key_supported() {
+                    let response = ui.add_sized(
+                        [360.0, 22.0],
+                        egui::TextEdit::singleline(&mut form.api_key)
+                            .password(true)
+                            .hint_text("stored in the OS keychain — never in settings.toml")
+                            .text_color(tokens.ink),
+                    );
+                    if response.changed() {
+                        dirty = true;
+                    }
+                } else {
+                    pane_caption(
+                        ui,
+                        "hidden on this platform — the key lives in the OS keychain on \
+                         macOS/Windows; here set SURAMAK_OPENAI_API_KEY in the environment",
+                        tokens,
+                        false,
+                    );
+                }
+            });
+        }
+        PolishBackendChoice::LocalSlm => {
+            let current_id = if form.polish_local_model_id.trim().is_empty() {
+                core_models::SLM_MODELS
+                    .first()
+                    .map(|m| m.id.to_string())
+                    .unwrap_or_default()
+            } else {
+                form.polish_local_model_id.clone()
+            };
+            let current_label = core_models::slm_by_id(&current_id)
+                .map(|m| {
+                    format!(
+                        "{} ({})",
+                        m.display_name,
+                        super::model_manager::human_size(m.size_bytes)
+                    )
+                })
+                .unwrap_or_else(|| current_id.clone());
+            let options: Vec<(String, String)> = core_models::SLM_MODELS
+                .iter()
+                .map(|m| {
+                    (
+                        m.id.to_string(),
+                        format!(
+                            "{} ({})",
+                            m.display_name,
+                            super::model_manager::human_size(m.size_bytes)
+                        ),
+                    )
+                })
+                .collect();
+
+            row(ui, tokens, "Local model", |ui| {
+                let chosen = super::dropdown::dropdown(
+                    ui,
+                    tokens,
+                    motion,
+                    "suramak-local-slm-model",
+                    &current_id,
+                    &current_label,
+                    &options,
+                    320.0,
+                );
+                if let Some(chosen) = chosen {
+                    if chosen != form.polish_local_model_id {
+                        form.polish_local_model_id = chosen;
+                        dirty = true;
+                    }
+                }
+            });
+
+            if let Some(slm_row) = slm_rows.iter().find(|r| r.id == current_id) {
+                let fit_text = if slm_row.fits_ram {
+                    "fits host RAM"
+                } else {
+                    "needs more RAM than detected on this host"
+                };
+                row_caption(
+                    ui,
+                    tokens,
+                    &format!(
+                        "{} · {} · min RAM {} ({fit_text}) · manage downloads in Models",
+                        slm_row.license,
+                        super::model_manager::slm_state_label(slm_row.state),
+                        super::model_manager::human_size(slm_row.min_ram_bytes),
+                    ),
+                    !slm_row.fits_ram,
+                );
+            } else {
+                row_caption(
+                    ui,
+                    tokens,
+                    "Pinned Apache-2.0 GGUF models are downloaded and verified in the Models view.",
+                    false,
+                );
+            }
+
+            row(ui, tokens, "Runtime", |ui| {
+                pane_caption(
+                    ui,
+                    if slm_runtime_available {
+                        "Local runtime binary found (isolated subprocess — offline, zero remote fallback)"
+                    } else {
+                        "Local runtime binary not found — set SURAMAK_SLM_BIN or place suramak-slm \
+                         next to the app (never falls back to a remote endpoint)"
+                    },
+                    tokens,
+                    !slm_runtime_available,
+                );
+            });
+
+            let (load_label, load_err, can_unload) = match slm_load_state {
+                LocalSlmLoadState::Unloaded => {
+                    ("Unloaded (0 MB resident)".to_string(), false, false)
+                }
+                LocalSlmLoadState::Loading(id) => (format!("Loading {id}…"), false, false),
+                LocalSlmLoadState::Loaded(id) => (format!("Loaded: {id}"), false, true),
+                LocalSlmLoadState::Failed(err) => (format!("Load failed: {err}"), true, false),
+            };
+            row(ui, tokens, "Memory", |ui| {
+                pane_caption(ui, &load_label, tokens, load_err);
+                ui.add_space(8.0);
+                let unload = controls::button(
+                    ui,
+                    tokens,
+                    motion,
+                    "settings-slm-unload",
+                    "Unload",
+                    Tier::Secondary,
+                    can_unload,
+                );
+                if unload.clicked() {
+                    effects.push(Effect::UnloadLocalPolish);
+                }
+            });
+
+            row_caption(
+                ui,
+                tokens,
+                "Local translation for bilingual exports is unavailable until a pinned local \
+                 model passes the M17.3 bilingual quality gate. Suramak never falls back to a \
+                 remote endpoint when Local model (offline) is selected.",
+                false,
+            );
+            if let Some(reason) = polish_gate_reason {
+                row_caption(ui, tokens, reason, true);
+            }
+        }
+    }
     ui.add_space(12.0);
     dirty
 }
@@ -1284,24 +1509,32 @@ fn compact_hud_section(
     row_caption(
         ui,
         tokens,
-        if HUD_SUPPORTED {
+        if cfg!(target_os = "macos") {
             "Opt-in. The chord is a Carbon global hotkey: it needs no permission and is \
              intercepted before the focused app sees it. The card appears over the app you \
              are in and never takes focus until you click it."
+        } else if cfg!(target_os = "windows") {
+            "Opt-in. The chord is a Win32 RegisterHotKey global hotkey: it needs no special \
+             permission and fires before the focused app sees the keys. The card appears over \
+             the app you are in with no activation (SWP_NOACTIVATE). Insert uses SendInput \
+             Ctrl+V; UIPI blocks injection into elevated windows — Copy works everywhere."
         } else {
-            "macOS only in this build. The setting is stored and takes effect in the macOS \
-             build; this platform has no Carbon hotkey and no Accessibility insertion."
+            "macOS and Windows only in this build. The setting is stored and takes effect in \
+             those builds; this platform has no global hotkey backend."
         },
         false,
     );
 
     // ---- chord -------------------------------------------------------------
+    let platform = suramak_taps::hotkey::HotkeyPlatform::current();
+    let default_chord = crate::hud::HudSettings::default_chord();
+    let default_label = default_chord.label_for(platform);
     row(ui, tokens, "Hotkey", |ui| {
         ui.add_enabled_ui(HUD_SUPPORTED, |ui| {
             let edit = ui.add(
                 egui::TextEdit::singleline(&mut state.hud_chord_input)
                     .desired_width(150.0)
-                    .hint_text("⇧⌘Space")
+                    .hint_text(default_label.as_str())
                     .font(egui::TextStyle::Monospace),
             );
             let apply = controls::button(
@@ -1340,32 +1573,45 @@ fn compact_hud_section(
             }
         });
     });
-    row_caption(
-        ui,
-        tokens,
-        &format!(
+    let avoided_system = crate::hud::settings::avoided_system_chords();
+    let chord_caption = if avoided_system.is_empty() {
+        format!(
+            "Now: {}. Default: {}.",
+            state.hud_settings.chord().label_for(platform),
+            default_label,
+        )
+    } else {
+        format!(
             "Now: {}. Default: {} — avoids {}.",
-            state.hud_settings.chord().label(),
-            suramak_taps::hotkey::DEFAULT_HOTKEY.label(),
-            crate::hud::settings::AVOIDED_SYSTEM_CHORDS
+            state.hud_settings.chord().label_for(platform),
+            default_label,
+            avoided_system
                 .iter()
                 .map(|(chord, owner)| format!("{chord} ({owner})"))
                 .collect::<Vec<_>>()
                 .join(", ")
-        ),
-        false,
-    );
+        )
+    };
+    row_caption(ui, tokens, &chord_caption, false);
     if let Some(err) = &state.hud_chord_error {
         row_caption(ui, tokens, err, true);
     }
     row_caption(
         ui,
         tokens,
-        "Suramak's own menu shortcuts (⌘Q, ⌘W, ⌘H, ⌘M) are refused as chords too — a global \
-         hotkey would intercept them everywhere, not just in this app.",
+        if cfg!(target_os = "macos") {
+            "Suramak's own menu shortcuts (⌘Q, ⌘W, ⌘H, ⌘M) are refused as chords too — a global \
+             hotkey would intercept them everywhere, not just in this app."
+        } else {
+            "Suramak's own shortcuts (Ctrl+Q, Ctrl+R, Ctrl+E, Ctrl+Shift+S, Ctrl+Shift+M, Ctrl+Z, \
+             Ctrl+Shift+Z) are refused as chords too — a global hotkey would intercept them \
+             everywhere."
+        },
         false,
     );
-    if let Some(owner) = suramak_taps::hotkey::advisory_collision(&state.hud_settings.chord()) {
+    if let Some(owner) =
+        suramak_taps::hotkey::advisory_collision_for(&state.hud_settings.chord(), platform)
+    {
         row_caption(
             ui,
             tokens,
@@ -1406,8 +1652,8 @@ fn compact_hud_section(
         ui,
         tokens,
         "Disclosure: Copy writes the transcript to your clipboard. Insert writes the same text \
-         and presses ⌘V in the app you were in — it needs macOS Accessibility and never reads \
-         your clipboard.",
+         and presses the paste shortcut in the app you were in — on macOS it needs Accessibility \
+         (⌘V), on Windows it uses SendInput (Ctrl+V) and never reads your clipboard.",
         false,
     );
     row_caption(
@@ -1415,7 +1661,7 @@ fn compact_hud_section(
         tokens,
         &format!(
             "Common app shortcuts a global chord would shadow: {}.",
-            crate::hud::settings::AVOIDED_APP_CHORDS
+            crate::hud::settings::avoided_app_chords()
                 .iter()
                 .map(|(chord, owner)| format!("{chord} ({owner})"))
                 .collect::<Vec<_>>()
@@ -1428,15 +1674,23 @@ fn compact_hud_section(
         row_caption(
             ui,
             tokens,
-            "Accessibility is granted — Insert is available.",
+            if cfg!(target_os = "macos") {
+                "Accessibility is granted — Insert is available."
+            } else {
+                "Insert is available (Win32 SendInput; note: elevated windows block injection)."
+            },
             false,
         );
     } else if HUD_SUPPORTED && state.hud_settings.enabled {
         row_caption(
             ui,
             tokens,
-            "Accessibility is not granted — Insert stays disabled and Copy is primary. The card \
-             links straight to System Settings › Privacy & Security › Accessibility.",
+            if cfg!(target_os = "macos") {
+                "Accessibility is not granted — Insert stays disabled and Copy is primary. The card \
+                 links straight to System Settings › Privacy & Security › Accessibility."
+            } else {
+                "Insert is available without additional permissions on Windows."
+            },
             false,
         );
     }
@@ -1734,7 +1988,7 @@ fn text_rules_section(
             dirty = true;
         }
         ui.label(
-            egui::RichText::new("used by ⌘⇧M and the row's Merge")
+            egui::RichText::new(super::copy::merge_separator_hint_here())
                 .size(11.0)
                 .color(tokens.ink_soft),
         );

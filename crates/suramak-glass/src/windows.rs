@@ -30,21 +30,72 @@
 use core::ffi::c_void;
 
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use windows::Win32::Foundation::{HWND, TRUE};
+use windows::core::BOOL;
+use windows::Win32::Foundation::{FALSE, HWND, TRUE};
 use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_MAINWINDOW, DWMSBT_TRANSIENTWINDOW,
-    DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DWMWCP_ROUND,
 };
 use windows::Win32::UI::Controls::MARGINS;
 use winit::window::Window;
 
-use crate::{FloatRect, GlassConfig, GlassError, GlassMode, ThemeMode, WindowsBackdrop};
+use crate::{
+    FloatRect, GlassConfig, GlassError, GlassMode, ThemeMode, WindowsBackdrop, WindowsMaterial,
+};
 
-/// The Windows handle: DWM materials only; no floating glass (the UI's painted
-/// pill is the fallback — M8.5).
-pub struct Handle;
+#[repr(C)]
+struct OsVersionInfoW {
+    dw_os_version_info_size: u32,
+    dw_major_version: u32,
+    dw_minor_version: u32,
+    dw_build_number: u32,
+    dw_platform_id: u32,
+    sz_csd_version: [u16; 128],
+}
+
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn RtlGetVersion(lp_version_information: *mut OsVersionInfoW) -> i32;
+}
+
+/// Reads the true Windows build number via `ntdll!RtlGetVersion` (unaffected by
+/// compatibility manifests). Returns `None` if the call fails.
+pub(crate) fn os_build_number() -> Option<u32> {
+    let mut info = OsVersionInfoW {
+        dw_os_version_info_size: core::mem::size_of::<OsVersionInfoW>() as u32,
+        dw_major_version: 0,
+        dw_minor_version: 0,
+        dw_build_number: 0,
+        dw_platform_id: 0,
+        sz_csd_version: [0; 128],
+    };
+    let status = unsafe { RtlGetVersion(&mut info) };
+    (status == 0).then_some(info.dw_build_number)
+}
+
+/// The Windows handle: stores the `HWND` so live appearance changes update
+/// `DWMWA_USE_IMMERSIVE_DARK_MODE`; no floating glass (the UI's painted pill
+/// is the fallback — M8.5).
+pub struct Handle {
+    hwnd: Option<isize>,
+}
 
 impl Handle {
+    fn from_hwnd(hwnd: HWND) -> Self {
+        Self {
+            hwnd: Some(hwnd.0 as isize),
+        }
+    }
+
+    fn empty() -> Self {
+        Self { hwnd: None }
+    }
+
+    fn hwnd(&self) -> Option<HWND> {
+        self.hwnd.map(|raw| HWND(raw as *mut c_void))
+    }
+
     /// No-op: the UI's painted pill is the fallback material (M8.5).
     pub fn set_float_rect(&mut self, _rect: Option<FloatRect>) {}
 
@@ -53,15 +104,32 @@ impl Handle {
         false
     }
 
-    /// No-op (M9a, compile-checked only like the rest of this file): the
-    /// immersive-dark-mode attribute is set once at `apply`; live appearance
-    /// switching on Windows is not wired up and is documented in the M9a
-    /// report. The app's own token ladder still carries light/dark.
-    pub fn set_appearance(&mut self, _mode: ThemeMode) {}
+    /// Updates `DWMWA_USE_IMMERSIVE_DARK_MODE` on the native Win32 frame when
+    /// the resolved Light/Dark appearance changes (M14c).
+    ///
+    /// `ThemeMode::System` leaves the current attribute untouched; `suramak-ui`
+    /// resolves `System` via winit's `Window::theme()` before calling here.
+    pub fn set_appearance(&mut self, mode: ThemeMode) {
+        let Some(hwnd) = self.hwnd() else {
+            return;
+        };
+        let dark: BOOL = match mode {
+            ThemeMode::Dark => TRUE,
+            ThemeMode::Light => FALSE,
+            ThemeMode::System => return,
+        };
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                core::ptr::from_ref(&dark).cast::<c_void>(),
+                size_of_val(&dark) as u32,
+            );
+        }
+    }
 
-    /// No-op (M9e, compile-checked only): the AppKit terminate veto has no
-    /// Windows equivalent wired up; the window-close path is handled in the
-    /// app itself.
+    /// No-op (M9e): the AppKit terminate veto has no Windows equivalent wired
+    /// up; the window-close path is handled in the app itself.
     pub fn set_terminate_veto(
         &mut self,
         _veto: Option<Box<dyn Fn() -> bool + Send + Sync + 'static>>,
@@ -69,21 +137,17 @@ impl Handle {
     }
 }
 
-/// Applies the DWM backdrop, immersive dark mode and frame extension to `window`.
-pub fn apply(window: &Window, config: GlassConfig) -> Result<Handle, GlassError> {
-    if config.mode == GlassMode::Never {
-        return Ok(Handle);
-    }
+fn extract_hwnd(window: &Window) -> Result<HWND, GlassError> {
     let handle = window.window_handle().map_err(GlassError::NoWindowHandle)?;
     let RawWindowHandle::Win32(win32) = handle.as_raw() else {
         return Err(GlassError::UnsupportedHandle);
     };
-    let hwnd = HWND(win32.hwnd.get() as *mut c_void);
+    Ok(HWND(win32.hwnd.get() as *mut c_void))
+}
 
-    // Immersive dark mode (DWMWA_USE_IMMERSIVE_DARK_MODE = 20, payload BOOL = 1):
-    // the system titlebar and frame chrome follow the shell's dark palette.
-    // Best-effort: builds older than 20H1 reject the attribute and the window
-    // simply keeps its light chrome — not worth failing the whole apply.
+fn apply_dark_and_corners(hwnd: HWND, material: WindowsMaterial) {
+    // Immersive dark mode (DWMWA_USE_IMMERSIVE_DARK_MODE = 20): best-effort so
+    // older builds simply keep their default frame chrome.
     unsafe {
         let _ = DwmSetWindowAttribute(
             hwnd,
@@ -91,6 +155,49 @@ pub fn apply(window: &Window, config: GlassConfig) -> Result<Handle, GlassError>
             core::ptr::from_ref(&TRUE).cast::<c_void>(),
             size_of_val(&TRUE) as u32,
         );
+    }
+    // Rounded corners (DWMWA_WINDOW_CORNER_PREFERENCE = 33, DWMWCP_ROUND = 2):
+    // Windows 11 (build >= 22000) only; best-effort.
+    if material != WindowsMaterial::Unsupported {
+        let corner = DWMWCP_ROUND.0;
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                core::ptr::from_ref(&corner).cast::<c_void>(),
+                size_of_val(&corner) as u32,
+            );
+        }
+    }
+}
+
+/// Applies Win32 frame chrome (rounded corners on Win11 + dark titlebar support)
+/// without enabling a DWM backdrop or extending the frame into the client area.
+/// Safe for opaque DX12/Vulkan swapchains (`CompositeAlphaMode::Opaque`).
+pub fn apply_chrome(window: &Window) -> Result<Handle, GlassError> {
+    let hwnd = extract_hwnd(window)?;
+    let material = os_build_number()
+        .map(WindowsMaterial::for_build)
+        .unwrap_or(WindowsMaterial::Unsupported);
+    apply_dark_and_corners(hwnd, material);
+    Ok(Handle::from_hwnd(hwnd))
+}
+
+/// Applies the DWM backdrop, rounded corners, immersive dark mode, and frame
+/// extension to `window` (when running on Win11 22H2+ and a transparent surface
+/// is active).
+pub fn apply(window: &Window, config: GlassConfig) -> Result<Handle, GlassError> {
+    if config.mode == GlassMode::Never {
+        return Ok(Handle::empty());
+    }
+    let hwnd = extract_hwnd(window)?;
+    let material = os_build_number()
+        .map(WindowsMaterial::for_build)
+        .unwrap_or(WindowsMaterial::Unsupported);
+    apply_dark_and_corners(hwnd, material);
+
+    if material != WindowsMaterial::BackdropCapable {
+        return Ok(Handle::from_hwnd(hwnd));
     }
 
     // System backdrop (DWMWA_SYSTEMBACKDROP_TYPE = 38, payload i32):
@@ -123,5 +230,16 @@ pub fn apply(window: &Window, config: GlassConfig) -> Result<Handle, GlassError>
     unsafe { DwmExtendFrameIntoClientArea(hwnd, &margins) }
         .map_err(|err| GlassError::BackdropFailed(err.code().0))?;
 
-    Ok(Handle)
+    Ok(Handle::from_hwnd(hwnd))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rtl_get_version_returns_nonzero_build_on_windows() {
+        let build = os_build_number().expect("RtlGetVersion should succeed on Windows");
+        assert!(build > 0, "expected a positive Windows build number");
+    }
 }

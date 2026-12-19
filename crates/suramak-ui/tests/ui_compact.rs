@@ -162,6 +162,14 @@ fn fresh_context(app: &CompactApp) -> egui::Context {
     ctx
 }
 
+fn shots_dir() -> std::path::PathBuf {
+    if std::env::var("SURAMAK_UPDATE_SHOTS").as_deref() == Ok("1") {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/ui-compact/shots")
+    } else {
+        std::env::temp_dir().join(format!("suramak-ui-compact-shots-{}", std::process::id()))
+    }
+}
+
 fn render(app: &mut CompactApp, name: &str) -> snapshot::Shot {
     let (_, _, scale) = compact::phone_viewport();
     let screen = compact::phone_screen_rect();
@@ -169,9 +177,7 @@ fn render(app: &mut CompactApp, name: &str) -> snapshot::Shot {
     let shot = snapshot::render(&ctx, screen, scale, |ctx| {
         let _ = compact::ui(ctx, app);
     });
-    let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/ui-compact/shots")
-        .join(format!("{name}.png"));
+    let out = shots_dir().join(format!("{name}.png"));
     snapshot::write_png(&out, &shot).expect("write shot");
     eprintln!("shot: {} ({}x{})", out.display(), shot.width, shot.height);
     shot
@@ -1250,9 +1256,7 @@ fn the_launch_surface_is_the_library_and_the_first_run_card_leads() {
     let shot = snapshot::render(&ctx, screen, scale, |ctx| {
         let _ = compact::ui(ctx, &mut fresh);
     });
-    let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/ui-compact/shots")
-        .join("first-run-download.png");
+    let out = shots_dir().join("first-run-download.png");
     snapshot::write_png(&out, &shot).expect("write shot");
     assert!(shot.painted_fraction(egui::Color32::BLACK) > 0.5);
     let labels: Vec<String> = a11y::controls(&ctx)
@@ -1326,9 +1330,7 @@ fn the_first_run_download_shows_the_jobs_percent_and_the_resume() {
     let shot = snapshot::render(&ctx, screen, scale, |ctx| {
         let _ = compact::ui(ctx, &mut app);
     });
-    let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/ui-compact/shots")
-        .join("download-progress.png");
+    let out = shots_dir().join("download-progress.png");
     snapshot::write_png(&out, &shot).expect("write shot");
     let labels: Vec<String> = a11y::controls(&ctx)
         .into_iter()
@@ -1353,9 +1355,7 @@ fn the_first_run_download_shows_the_jobs_percent_and_the_resume() {
     let shot = snapshot::render(&ctx, screen, scale, |ctx| {
         let _ = compact::ui(ctx, &mut resumed);
     });
-    let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/ui-compact/shots")
-        .join("download-resume.png");
+    let out = shots_dir().join("download-resume.png");
     snapshot::write_png(&out, &shot).expect("write shot");
     let labels: Vec<String> = a11y::controls(&ctx)
         .into_iter()
@@ -1847,9 +1847,7 @@ impl Harness {
         let shot = snapshot::render_at(&ctx, screen, scale, time, |ctx| {
             let _ = compact::ui(ctx, app);
         });
-        let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tests/ui-compact/shots")
-            .join(format!("{name}.png"));
+        let out = shots_dir().join(format!("{name}.png"));
         snapshot::write_png(&out, &shot).expect("write shot");
         shot
     }
@@ -2587,9 +2585,7 @@ fn material_kit_goldens_show_card_sheet_and_dock_in_both_appearances() {
         let shot = snapshot::render(&ctx, screen, scale, |ctx| {
             material_kit_scene(ctx, theme_value);
         });
-        let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tests/ui-compact/shots")
-            .join(format!("{name}.png"));
+        let out = shots_dir().join(format!("{name}.png"));
         snapshot::write_png(&out, &shot).expect("write shot");
         eprintln!("shot: {} ({}x{})", out.display(), shot.width, shot.height);
         assert_eq!(shot.width, 1216);
@@ -2812,8 +2808,7 @@ fn the_voice_note_sheet_is_a_frosted_micro_sheet() {
     let shot = snapshot::render_at(&ctx, screen, scale, 0.6, |ctx| {
         let _ = compact::ui(ctx, &mut app);
     });
-    let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/ui-compact/shots/voice-note-sheet.png");
+    let out = shots_dir().join("voice-note-sheet.png");
     snapshot::write_png(&out, &shot).expect("write shot");
     assert_eq!(app.sheet, Some(Sheet::VoiceNote));
     let painted = shot.painted_fraction(egui::Color32::BLACK);

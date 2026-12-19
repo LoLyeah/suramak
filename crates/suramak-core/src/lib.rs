@@ -9,9 +9,12 @@ pub mod diarization;
 pub mod download;
 pub mod error;
 pub mod export;
+pub mod fs_util;
 pub mod keychain;
 // M26A: device-derived duration caps and the model-fit gate.
 pub mod limits;
+// M17.2-M17.3: optional local SLM subprocess runtime & offline polish backend.
+pub mod local_slm;
 pub mod models;
 // M24B: citation-verified notes (Minutes / Action items / EN↔ID brief).
 pub mod notes;

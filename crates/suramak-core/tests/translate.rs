@@ -31,6 +31,7 @@ fn cfg(base_url: &str) -> PolishSettings {
         base_url: base_url.to_string(),
         model: "mock-model".to_string(),
         send_audio: false,
+        ..PolishSettings::default()
     }
 }
 
