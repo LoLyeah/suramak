@@ -1,7 +1,9 @@
 use std::ffi::OsString;
+#[cfg(any(windows, test))]
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(any(windows, test))]
 use std::time::Duration;
 
 /// Windows Defender / Search Indexer backoff schedule (310 ms total across 5 retries).
