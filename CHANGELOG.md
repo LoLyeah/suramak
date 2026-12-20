@@ -4,6 +4,13 @@ All notable changes to Suramak. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-20
+
+### Added
+- **Record first, transcribe later (Android + Desktop):** Shared `AfterRecording` setting (`TranscribeNow` | `SaveForLater`), first-start mode chooser on Android onboarding and Desktop first-run modal, additive SQLite v16 `pending_recordings` table, model-free recording on Android in `SaveForLater` mode with multi-part M25B2 preservation and crash recovery, Library `"Saved recordings"` section (Play, Transcribe / Transcribe all, Export/Share audio, Delete), and Desktop parity skipping live provisional decode during capture (`docs/WORKORDER-M28.md`).
+- **Optional Ogg-Opus compression for saved recordings:** Crash-atomic 16 kHz mono PCM16 → RFC 7845 Ogg-Opus encoder (`suramak-core::opus_encode`, reusing already-bundled `opusic-sys 0.7.5`) reducing stored audio size ~10× on both Android and Desktop (`compress_saved_audio`, default off).
+- **Android "Auto-transcribe while charging":** Optional `JobScheduler` batch runner (`auto_transcribe_charging`, default off; fixed non-expedited job ID `4199` with `setRequiresCharging(true)` + `setRequiresBatteryNotLow(true)`) that reconciles automatically after saves, launches, deletes, and setting changes.
+
 ## [0.10.0] - 2026-12-20
 
 ### Added

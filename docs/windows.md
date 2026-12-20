@@ -16,8 +16,8 @@ User and developer guide for the Windows (`x86_64-pc-windows-msvc`) build of Sur
 2. Verify the download digest in PowerShell before extracting:
 
    ```powershell
-   Get-FileHash .\suramak-v0.10.0-windows-x86_64.zip -Algorithm SHA256
-   Get-Content .\suramak-v0.10.0-windows-x86_64.zip.sha256
+   Get-FileHash .\suramak-v0.11.0-windows-x86_64.zip -Algorithm SHA256
+   Get-Content .\suramak-v0.11.0-windows-x86_64.zip.sha256
    ```
 
 3. Extract the zip anywhere (for example `%LOCALAPPDATA%\Programs\Suramak\`) and launch `suramak.exe` (`suramak-cli.exe` sits beside it).
