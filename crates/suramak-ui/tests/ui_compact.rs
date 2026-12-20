@@ -60,6 +60,9 @@ fn fixture_settings() -> CompactSettings {
         language: "en".to_string(),
         appearance: Appearance::Dark,
         keep_audio: true,
+        after_recording: suramak_core::settings::AfterRecording::TranscribeNow,
+        auto_transcribe_charging: false,
+        compress_saved_audio: false,
     }
 }
 
@@ -1887,7 +1890,7 @@ fn settings_rows_follow_the_scroll_offset() {
 
     // The one-shot offset is the shell-facing affordance; the same code path a
     // drag drives.
-    h.app.settings_scroll = Some(120.0);
+    h.app.settings_scroll = Some(200.0);
     h.frame();
     h.frame();
 
@@ -1895,7 +1898,7 @@ fn settings_rows_follow_the_scroll_offset() {
     let note_scrolled = h.control(compact::settings::DEVICE_NOTE);
     let moved = language.top() - language_scrolled.top();
     assert!(
-        (moved - 120.0).abs() < 2.0,
+        (moved - 200.0).abs() < 2.0,
         "the rows must move with the scroll offset, moved {moved}"
     );
     assert!(
@@ -3204,4 +3207,141 @@ fn a_failed_job_keeps_a_red_strip_until_dismissed() {
         !texts.iter().any(|text| text.contains("Lecture 4")),
         "Dismiss removes it: {texts:?}"
     );
+}
+
+/// M28: SaveForLater unlocks recording without an installed model, onboarding
+/// offers the choice, and Saved recordings render in the Library & sheet.
+#[test]
+fn save_for_later_unlocks_recording_and_renders_pending_section_and_sheet() {
+    use suramak_core::settings::AfterRecording;
+    use suramak_core::store::{PendingRecording, PendingRecordingPart, PendingRecordingStatus};
+
+    // Without any model installed: TranscribeNow blocks, SaveForLater allows.
+    let mut app = CompactApp::new(fixture_settings());
+    app.seed_device(
+        DeviceProfile::new(6_000_000_000, 2_000_000_000, false, true),
+        &[],
+    );
+    assert!(!app.can_record());
+    app.apply_setting(compact::CompactSetting::AfterRecording(
+        AfterRecording::SaveForLater,
+    ));
+    assert!(
+        app.can_record(),
+        "SaveForLater must unlock Record even without a downloaded model"
+    );
+    assert!(!app.has_installed_model());
+
+    // Onboarding sheet renders both recording-mode pills inside the sheet bounds.
+    app.first_run_seen = false;
+    assert!(app.maybe_begin_onboarding(0.0));
+    app.advance(1.0);
+    let (ctx, output) = editor_frame(&mut app);
+    let texts: Vec<String> = painted_texts(&output)
+        .into_iter()
+        .map(|(text, ..)| text)
+        .collect();
+    assert!(texts.iter().any(|t| t.contains("Transcribe now")));
+    assert!(texts.iter().any(|t| t.contains("Save for later")));
+    assert!(a11y::controls(&ctx)
+        .iter()
+        .any(|c| c.label == "After recording: save for later"));
+
+    // Dismiss onboarding and seed pending recordings on an otherwise empty Library.
+    let _ = app.finish_onboarding(2.0, false);
+    app.advance(3.0);
+    app.set_library(Vec::new());
+    let rec_id = suramak_core::Uuid::new_v4();
+    app.set_pending_recordings(vec![PendingRecording {
+        id: rec_id,
+        title: "Market field notes".to_string(),
+        created_at: suramak_core::Utc::now(),
+        duration_ms: 42_000,
+        bytes: 1_344_044,
+        parts: vec![PendingRecordingPart {
+            path: std::path::PathBuf::from("/tmp/market.wav"),
+            duration_ms: 42_000,
+            bytes: 1_344_044,
+            part_index: 1,
+            part_count: 1,
+        }],
+        status: PendingRecordingStatus::Pending,
+        stop_reason: Some("user".to_string()),
+        note: String::new(),
+        transcript_id: None,
+        session_id: None,
+    }]);
+
+    let (_ctx, output) = editor_frame(&mut app);
+    let texts: Vec<String> = painted_texts(&output)
+        .into_iter()
+        .map(|(text, ..)| text)
+        .collect();
+    assert!(
+        texts.iter().any(|t| t.contains("SAVED RECORDINGS (1)")),
+        "expected Saved recordings heading, got: {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|t| t.contains("Market field notes")),
+        "expected pending recording row title"
+    );
+
+    // Open Sheet::PendingRecording and verify controls render cleanly.
+    app.open_pending_sheet(rec_id, 4.0);
+    app.advance(5.0);
+    let (ctx, output) = editor_frame(&mut app);
+    let texts: Vec<String> = painted_texts(&output)
+        .into_iter()
+        .map(|(text, ..)| text)
+        .collect();
+    assert!(texts.iter().any(|t| t.contains("Market field notes")));
+    assert!(a11y::controls(&ctx)
+        .iter()
+        .any(|c| c.label == "Delete recording"));
+    assert!(a11y::controls(&ctx)
+        .iter()
+        .any(|c| c.label == "Download a model to transcribe"));
+}
+
+#[test]
+fn save_for_later_settings_show_charging_and_compression_toggles() {
+    use suramak_core::settings::AfterRecording;
+
+    let mut app = overflowing_settings();
+    app.apply_setting(compact::CompactSetting::AfterRecording(
+        AfterRecording::SaveForLater,
+    ));
+    let mut h = Harness::new(app);
+    h.frame();
+    h.frame();
+
+    let charging_rect = h.control("Auto-transcribe while charging");
+    let compress_rect = h.control("Compress saved audio");
+    assert!(
+        charging_rect.height() >= 48.0,
+        "charging toggle must be >= 48 dp tall: {charging_rect:?}"
+    );
+    assert!(
+        compress_rect.height() >= 48.0,
+        "compress toggle must be >= 48 dp tall: {compress_rect:?}"
+    );
+
+    assert!(!h.app.settings.auto_transcribe_charging);
+    assert!(!h.app.settings.compress_saved_audio);
+
+    let _ = h.touch(1, egui::TouchPhase::Start, charging_rect.center());
+    let actions = h.touch(1, egui::TouchPhase::End, charging_rect.center());
+    assert!(h.app.settings.auto_transcribe_charging);
+    assert!(actions.iter().any(|action| matches!(
+        action,
+        compact::CompactAction::Setting(compact::CompactSetting::AutoTranscribeCharging(true))
+    )));
+
+    let _ = h.touch(2, egui::TouchPhase::Start, compress_rect.center());
+    let actions = h.touch(2, egui::TouchPhase::End, compress_rect.center());
+    assert!(h.app.settings.compress_saved_audio);
+    assert!(actions.iter().any(|action| matches!(
+        action,
+        compact::CompactAction::Setting(compact::CompactSetting::CompressSavedAudio(true))
+    )));
 }

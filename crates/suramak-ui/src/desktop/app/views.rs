@@ -133,6 +133,9 @@ pub fn draw(ctx: &egui::Context, state: &mut AppState) -> Vec<Effect> {
     // modal: the pill is disabled and the scrim absorbs clicks behind it).
     super::quit_confirm::ui(ctx, &tokens, &motion, state, &mut effects);
 
+    // M28: first-start recording-mode chooser modal.
+    super::first_run::ui(ctx, &tokens, &motion, state, &mut effects);
+
     effects
 }
 

@@ -20,6 +20,9 @@ sha2 = { workspace = true }
 symphonia = { workspace = true }
 # M10C: Opus decoding (webm/opus, mkv-opus, raw Ogg-Opus) — bundled libopus via cc.
 symphonia-adapter-libopus = { workspace = true }
+# M28 follow-up: reuse the already-bundled libopus (pinned in Cargo.lock via
+# symphonia-adapter-libopus) to encode saved-for-later recordings as Ogg-Opus.
+opusic-sys = "0.7.5"
 rubato = { workspace = true }
 hound = { workspace = true }
 base64 = { workspace = true }

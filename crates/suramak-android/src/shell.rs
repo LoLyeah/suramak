@@ -55,6 +55,10 @@ const ACTION_DOWNLOAD: &str = "app.suramak.action.COMPACT_DOWNLOAD";
 const ACTION_QUIT: &str = "app.suramak.action.COMPACT_QUIT";
 const ACTION_FINISH: &str = "app.suramak.action.COMPACT_FINISH";
 const ACTION_SHARE_CRASH: &str = "app.suramak.action.COMPACT_SHARE_CRASH";
+const ACTION_TRANSCRIBE_PENDING: &str = "app.suramak.action.COMPACT_TRANSCRIBE_PENDING";
+const ACTION_TRANSCRIBE_ALL_PENDING: &str = "app.suramak.action.COMPACT_TRANSCRIBE_ALL_PENDING";
+const ACTION_SHARE_AUDIO: &str = "app.suramak.action.COMPACT_SHARE_AUDIO";
+const ACTION_SYNC_CHARGING_BATCH: &str = "app.suramak.action.COMPACT_SYNC_CHARGING_BATCH";
 const ACTION_VOICE_NOTE_ACCEPT: &str = "app.suramak.action.VOICE_NOTE_ACCEPT";
 const ACTION_VOICE_NOTE_CANCEL: &str = "app.suramak.action.VOICE_NOTE_CANCEL";
 /// M24B: the Notes sheet's Copy (the Activity owns the clipboard).
@@ -533,9 +537,15 @@ impl CompactShell {
         self.last_route_was_library = on_library;
         let shown = host.with_app(|app| app.rows.len()).unwrap_or(0);
         let stored = host.stored_transcript_count();
-        if stored != shown {
+        let shown_pending = host
+            .with_app(|app| app.pending_recordings.len())
+            .unwrap_or(0);
+        let stored_pending = host.stored_pending_count();
+        if stored != shown || stored_pending != shown_pending {
             let reply = host.dispatch(r#"{"op":"library"}"#);
-            log::info!("library moved ({shown} shown, {stored} stored); rows re-read");
+            log::info!(
+                "library moved ({shown}->{stored} transcripts, {shown_pending}->{stored_pending} pending); rows re-read"
+            );
             log_reply("library refresh", &reply);
         }
     }
@@ -631,6 +641,57 @@ impl CompactShell {
                 }
             }
             CompactAction::StopRecording => send_intent(ACTION_STOP_RECORDING, &[]),
+            CompactAction::TranscribePending { id, language } => {
+                send_intent(
+                    ACTION_TRANSCRIBE_PENDING,
+                    &[
+                        ("recording_id", Extra::Str(&id.to_string())),
+                        ("language", Extra::Str(&language)),
+                    ],
+                );
+            }
+            CompactAction::TranscribeAllPending { language } => {
+                send_intent(
+                    ACTION_TRANSCRIBE_ALL_PENDING,
+                    &[("language", Extra::Str(&language))],
+                );
+            }
+            CompactAction::PlayPending { id, path } => {
+                if let Err(err) = self.playback.play_file(path) {
+                    host.with_app(|app| {
+                        app.playing_pending_id = None;
+                        app.status = Some((format!("Could not play recording: {err}"), true));
+                    });
+                } else {
+                    host.with_app(|app| app.playing_pending_id = Some(id));
+                }
+            }
+            CompactAction::StopPendingPlayback => {
+                self.playback.stop_file();
+                host.with_app(|app| app.playing_pending_id = None);
+            }
+            CompactAction::SharePendingAudio { path, title, .. } => {
+                let path_str = path.to_string_lossy();
+                send_intent(
+                    ACTION_SHARE_AUDIO,
+                    &[
+                        ("path", Extra::Str(path_str.as_ref())),
+                        ("title", Extra::Str(&title)),
+                    ],
+                );
+            }
+            CompactAction::DeletePending(id) => {
+                self.playback.stop_file();
+                let reply = host.dispatch(
+                    &serde_json::json!({
+                        "op": "delete_pending_recording",
+                        "recording_id": id.to_string(),
+                    })
+                    .to_string(),
+                );
+                log_reply("delete pending recording", &reply);
+                send_intent(ACTION_SYNC_CHARGING_BATCH, &[]);
+            }
             CompactAction::Export {
                 format,
                 bilingual,
@@ -911,7 +972,21 @@ impl CompactShell {
             CompactSetting::WatchEnabled(enabled) => {
                 ("watch_enabled", serde_json::Value::Bool(enabled))
             }
+            CompactSetting::AfterRecording(mode) => (
+                "after_recording",
+                serde_json::Value::String(mode.as_str().to_string()),
+            ),
+            CompactSetting::AutoTranscribeCharging(enabled) => {
+                ("auto_transcribe_charging", serde_json::Value::Bool(enabled))
+            }
+            CompactSetting::CompressSavedAudio(enabled) => {
+                ("compress_saved_audio", serde_json::Value::Bool(enabled))
+            }
         };
+        let sync_charging = matches!(
+            setting,
+            CompactSetting::AutoTranscribeCharging(_) | CompactSetting::AfterRecording(_)
+        );
         let reply = host.dispatch(
             &serde_json::json!({
                 "op": "setting",
@@ -921,6 +996,9 @@ impl CompactShell {
             .to_string(),
         );
         log_reply("setting", &reply);
+        if sync_charging {
+            send_intent(ACTION_SYNC_CHARGING_BATCH, &[]);
+        }
     }
 
     /// The mic host's recording state, so the Library's Record becomes Stop

@@ -22,7 +22,8 @@ use suramak_core::notes::NotePreset;
 use suramak_core::segment_edit::{
     EditKind, SegmentHistory, SegmentRow, SegmentSnapshot, MIN_SEGMENT_DURATION_MS, UNDO_DEPTH,
 };
-use suramak_core::settings::{Appearance, EngineSetting, RecordSource};
+use suramak_core::settings::{AfterRecording, Appearance, EngineSetting, RecordSource};
+use suramak_core::store::PendingRecording;
 use suramak_core::store::{SessionIdentity, WordAlignment};
 use suramak_core::textrules::{
     CleanOptions, ExportPreview, PromptBudget, PromptMeasurement, TextSettings,
@@ -62,6 +63,7 @@ pub mod dropdown;
 pub mod editor;
 pub mod export;
 pub mod fast_engine;
+pub mod first_run;
 pub mod home;
 pub mod keymap;
 pub mod library;
@@ -1392,6 +1394,17 @@ pub struct AppState {
     pub polish_warnings: Vec<String>,
     /// In-app updater status (Settings → Updates).
     pub update_status: crate::updates::UpdateUiStatus,
+    /// M28: current post-recording mode mirrored from `settings.recording.after_recording`.
+    pub after_recording: AfterRecording,
+    /// M28: first-start mode chooser modal (`Some` while open).
+    pub first_run_prompt: Option<AfterRecording>,
+    /// M28: saved, untranscribed recordings shown in the Library sidebar.
+    pub pending_recordings: Vec<PendingRecording>,
+    /// M28: which saved recording is currently preview-playing.
+    pub playing_pending: Option<Uuid>,
+    /// M28: maps submitted WAV path -> `(pending_recording_id, part_count)` so
+    /// completion marks the `pending_recordings` row `Transcribed` and respects `keep_audio`.
+    pub pending_job_map: std::collections::HashMap<PathBuf, (Uuid, u32)>,
 }
 
 /// M24A: what the Library's watch row says.
@@ -1457,6 +1470,18 @@ pub enum Effect {
     LoadTranscript(Box<Transcript>),
     /// Reload the library list from the store.
     RefreshLibrary,
+    /// M28: persist the user's first-start recording mode choice and mark onboarding seen.
+    CompleteFirstRun { after_recording: AfterRecording },
+    /// M28: queue a saved recording's WAV part(s) for transcription.
+    TranscribePending { id: Uuid },
+    /// M28: queue all pending/failed saved recordings for transcription.
+    TranscribeAllPending,
+    /// M28: mark a pending recording transcribed after all its parts finish saving.
+    MarkPendingTranscribed { id: Uuid, transcript_id: Uuid },
+    /// M28: reveal a saved recording's WAV file in the OS file manager.
+    RevealPending { path: PathBuf },
+    /// M28: delete a saved recording row and unlink its WAV file(s).
+    DeletePending { id: Uuid },
     /// Render + write one export file.
     Export {
         transcript: Box<Transcript>,
@@ -1781,7 +1806,45 @@ impl AppState {
             polish_gate_reason: Some(polish::POLISH_SETUP_NOTE.to_string()),
             polish_warnings: Vec::new(),
             update_status: crate::updates::UpdateUiStatus::default(),
+            after_recording: AfterRecording::default(),
+            first_run_prompt: None,
+            pending_recordings: Vec::new(),
+            playing_pending: None,
+            pending_job_map: std::collections::HashMap::new(),
         }
+    }
+
+    /// M28: opens the desktop first-start mode chooser modal.
+    pub fn open_first_run(&mut self, initial: AfterRecording) {
+        self.first_run_prompt = Some(initial);
+    }
+
+    /// M28: confirms the first-start mode chooser and persists it.
+    pub fn complete_first_run(&mut self, after_recording: AfterRecording) -> Vec<Effect> {
+        self.first_run_prompt = None;
+        self.after_recording = after_recording;
+        self.settings_form.after_recording = after_recording;
+        vec![Effect::CompleteFirstRun { after_recording }]
+    }
+
+    /// M28: updates the sidebar's saved recordings list.
+    pub fn on_pending_loaded(&mut self, items: Vec<PendingRecording>) {
+        if let Some(playing) = self.playing_pending {
+            if !items.iter().any(|rec| rec.id == playing) {
+                self.playing_pending = None;
+            }
+        }
+        self.pending_recordings = items;
+    }
+
+    /// M28: marks a saved recording stopped cleanly without starting transcription.
+    pub fn on_recording_saved_for_later(&mut self, title: &str) {
+        self.record = RecordState::Idle;
+        self.route = Route::Home;
+        self.set_status(
+            format!("{title} saved for later — click Transcribe in the sidebar when ready"),
+            false,
+        );
     }
 
     /// M17.2: updates both `polish_gate_reason` and `polish_configured` in lockstep.
@@ -3458,6 +3521,16 @@ impl AppState {
             {
                 let path = self.pending_recording_cleanup.remove(index);
                 effects.push(Effect::DiscardRecording { path });
+            }
+            if let Some((rec_id, _)) = self.pending_job_map.remove(path) {
+                let remaining = self.pending_job_map.values().any(|(id, _)| *id == rec_id);
+                if !remaining {
+                    self.pending_recordings.retain(|rec| rec.id != rec_id);
+                    effects.push(Effect::MarkPendingTranscribed {
+                        id: rec_id,
+                        transcript_id: transcript.id,
+                    });
+                }
             }
         }
         // M9e (P1-1): the save completes a pending transcription that
@@ -7553,5 +7626,81 @@ mod tests {
                 speaker_id: 0,
             }] if *transcript_id == tid
         ));
+    }
+
+    // ---- M28: record first, transcribe later (desktop) ----------------------
+
+    #[test]
+    fn first_run_chooser_and_saved_for_later_flow() {
+        let mut state = AppState::new();
+        assert_eq!(state.first_run_prompt, None);
+        state.open_first_run(AfterRecording::TranscribeNow);
+        assert_eq!(state.first_run_prompt, Some(AfterRecording::TranscribeNow));
+
+        let effects = state.complete_first_run(AfterRecording::SaveForLater);
+        assert_eq!(state.first_run_prompt, None);
+        assert_eq!(state.after_recording, AfterRecording::SaveForLater);
+        assert_eq!(
+            state.settings_form.after_recording,
+            AfterRecording::SaveForLater
+        );
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::CompleteFirstRun {
+                after_recording: AfterRecording::SaveForLater
+            }]
+        ));
+
+        // Stopping in SaveForLater returns to Home with no SubmitJob.
+        state.on_recording_saved_for_later("Interview");
+        assert!(matches!(state.record, RecordState::Idle));
+        assert_eq!(state.route, Route::Home);
+        assert!(state
+            .status
+            .as_ref()
+            .is_some_and(|s| s.text.contains("saved for later")));
+
+        // Completing a pending recording's final part marks it transcribed.
+        let rec_id = Uuid::new_v4();
+        let wav_path = PathBuf::from("/tmp/interview-m28.wav");
+        state.on_pending_loaded(vec![PendingRecording {
+            id: rec_id,
+            title: "Interview".to_string(),
+            created_at: chrono::Utc::now(),
+            duration_ms: 10_000,
+            bytes: 320_044,
+            parts: vec![suramak_core::store::PendingRecordingPart {
+                path: wav_path.clone(),
+                duration_ms: 10_000,
+                bytes: 320_044,
+                part_index: 1,
+                part_count: 1,
+            }],
+            status: suramak_core::store::PendingRecordingStatus::Queued,
+            stop_reason: Some("user".to_string()),
+            note: String::new(),
+            transcript_id: None,
+            session_id: None,
+        }]);
+        state.pending_job_map.insert(wav_path.clone(), (rec_id, 1));
+        let transcript = Transcript::new(
+            "Interview".to_string(),
+            Source::File {
+                name: "interview-m28.wav".to_string(),
+            },
+            "tiny".to_string(),
+            Some("en".to_string()),
+            Some(wav_path),
+            Vec::new(),
+        );
+        let tid = transcript.id;
+        let saved_effects = state.on_transcript_saved(transcript, Ok(()));
+        assert!(state.pending_recordings.is_empty());
+        assert!(state.pending_job_map.is_empty());
+        assert!(saved_effects.iter().any(|eff| matches!(
+            eff,
+            Effect::MarkPendingTranscribed { id, transcript_id }
+                if *id == rec_id && *transcript_id == tid
+        )));
     }
 }

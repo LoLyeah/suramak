@@ -40,6 +40,7 @@ object MicBridge {
         title: String,
         model: String,
         language: String,
+        mode: String = "transcribe_now",
     ): JSONObject = dispatch(
         JSONObject()
             .put("op", "start")
@@ -47,7 +48,8 @@ object MicBridge {
             .put("permission", permission)
             .put("title", title)
             .put("model", model)
-            .put("language", language),
+            .put("language", language)
+            .put("mode", mode),
     )
 
     /** A clean stop. `reason` is one of the Rust host's spellings. */

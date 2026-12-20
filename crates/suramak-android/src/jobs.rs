@@ -61,8 +61,8 @@ use suramak_asr::{
     ResumeOutcome, ThreadedPrefetch, Worker,
 };
 use suramak_core::models;
-use suramak_core::settings::{EngineSetting, LangMode};
-use suramak_core::store::Store;
+use suramak_core::settings::{EngineSetting, LangMode, Settings};
+use suramak_core::store::{PendingRecordingStatus, Store};
 use suramak_core::transcript::{Source, Transcript};
 
 /// Copy progress is forwarded to the host at most once per this many bytes —
@@ -281,6 +281,12 @@ pub struct JobRecord {
     /// Set only after `import_done` verified the copy; an interrupted copy is
     /// never resumable (the SAF grant died with the process).
     pub copy_complete: bool,
+    /// M28: set when this job transcribes one part of a `pending_recordings` row.
+    #[serde(default)]
+    pub pending_recording_id: Option<String>,
+    /// M28: total parts queued for `pending_recording_id`.
+    #[serde(default)]
+    pub pending_part_count: u32,
     #[serde(skip)]
     pub queue_id: Option<u64>,
     #[serde(skip)]
@@ -327,6 +333,8 @@ impl JobRecord {
             bytes_done: 0,
             bytes_total,
             copy_complete: false,
+            pending_recording_id: None,
+            pending_part_count: 0,
             queue_id: None,
             transcript_id: None,
             message: String::new(),
@@ -1140,6 +1148,236 @@ impl<B: InferenceBackend + Send + 'static, P: Prefetcher + Send + 'static> JobHo
         Ok(())
     }
 
+    /// M28: queues one saved `pending_recordings` entry (all of its parts) for
+    /// transcription with the selected installed model and language.
+    /// Returns the number of parts enqueued.
+    pub fn transcribe_pending_recording(
+        &self,
+        recording_id: &str,
+        model_id: &str,
+        language: &str,
+    ) -> Result<usize, String> {
+        let rec_uuid = uuid_parse(recording_id)
+            .ok_or_else(|| format!("'{recording_id}' is not a valid recording id"))?;
+        let info =
+            models::find_model(model_id).ok_or_else(|| format!("unknown model '{model_id}'"))?;
+        let model_path = self.shared.dirs.models_dir.join(info.hf_file);
+        if !model_path.is_file() {
+            return Err(format!(
+                "the {model_id} model is not installed on this phone yet"
+            ));
+        }
+        let store = Store::open(&self.shared.dirs.db_path)
+            .map_err(|err| format!("the library could not be opened: {err}"))?;
+        let rec = store
+            .get_pending_recording(rec_uuid)
+            .map_err(|err| format!("saved recording not found: {err}"))?;
+        if rec.parts.is_empty() {
+            return Err("this saved recording has no audio files".to_string());
+        }
+        for part in &rec.parts {
+            if !part.path.is_file() {
+                return Err(format!("missing audio file: {}", part.path.display()));
+            }
+        }
+        store
+            .set_pending_recording_status(
+                rec_uuid,
+                PendingRecordingStatus::Queued,
+                None,
+                None,
+                None,
+            )
+            .map_err(|err| format!("could not update saved recording status: {err}"))?;
+
+        let total_parts = rec.parts.len() as u32;
+        let mut keys = Vec::with_capacity(rec.parts.len());
+        {
+            let mut state = self.shared.state.lock().expect("job state lock");
+            state.prune();
+            for (index, part) in rec.parts.iter().enumerate() {
+                let key = if total_parts == 1 {
+                    format!("pend-{rec_uuid}")
+                } else {
+                    format!("pend-{rec_uuid}-p{}", index + 1)
+                };
+                if let Some(existing) = state.job(&key) {
+                    if existing.phase.is_live() {
+                        continue;
+                    }
+                }
+                let size = fs::metadata(&part.path)
+                    .map(|m| m.len())
+                    .unwrap_or(part.bytes);
+                let source_name = part
+                    .path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| {
+                        if total_parts > 1 {
+                            format!(
+                                "{} — Part {} of {}",
+                                rec.title, part.part_index, total_parts
+                            )
+                        } else {
+                            format!("{}.wav", rec.title)
+                        }
+                    });
+                let mut job = JobRecord::new(
+                    key.clone(),
+                    rec.title.clone(),
+                    source_name,
+                    "recording",
+                    None,
+                    part.path.clone(),
+                    model_id.to_string(),
+                    language.to_string(),
+                    size,
+                );
+                job.copy_complete = true;
+                job.bytes_done = size;
+                job.percent = 100;
+                job.phase = Phase::Queued;
+                job.pending_recording_id = Some(rec_uuid.to_string());
+                job.pending_part_count = total_parts;
+                state.total += 1;
+                state.jobs.retain(|existing| existing.key != key);
+                state.jobs.push(job);
+                keys.push(key);
+            }
+            self.shared.persist(&state);
+        }
+        let mut sent = 0usize;
+        for key in keys {
+            if self.send(Command::Accept(key)) {
+                sent += 1;
+            }
+        }
+        if sent == 0 {
+            return Err("could not queue any parts for transcription".to_string());
+        }
+        Ok(sent)
+    }
+
+    /// M28: queues all `pending` and `failed` saved recordings for transcription.
+    /// Returns the total number of parts enqueued.
+    pub fn transcribe_all_pending(&self, model_id: &str, language: &str) -> Result<usize, String> {
+        let store = Store::open(&self.shared.dirs.db_path)
+            .map_err(|err| format!("the library could not be opened: {err}"))?;
+        let pending = store
+            .list_pending_recordings()
+            .map_err(|err| format!("could not list saved recordings: {err}"))?;
+        let mut total_parts = 0usize;
+        let mut last_err = None;
+        for rec in pending {
+            if matches!(
+                rec.status,
+                PendingRecordingStatus::Pending | PendingRecordingStatus::Failed
+            ) {
+                match self.transcribe_pending_recording(&rec.id.to_string(), model_id, language) {
+                    Ok(count) => total_parts += count,
+                    Err(err) => last_err = Some(err),
+                }
+            }
+        }
+        if total_parts == 0 {
+            if let Some(err) = last_err {
+                return Err(err);
+            }
+        }
+        Ok(total_parts)
+    }
+
+    /// M28 follow-up: reports whether the charging batch job should be scheduled
+    /// and with which language.
+    pub fn charging_batch_plan(&self) -> serde_json::Value {
+        let settings = self
+            .shared
+            .dirs
+            .db_path
+            .parent()
+            .map(|root| root.join("settings.toml"))
+            .and_then(|path| Settings::load(&path).ok())
+            .unwrap_or_default();
+        let eligible_count = Store::open(&self.shared.dirs.db_path)
+            .ok()
+            .and_then(|store| store.list_pending_recordings().ok())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter(|rec| {
+                        matches!(
+                            rec.status,
+                            PendingRecordingStatus::Pending | PendingRecordingStatus::Failed
+                        )
+                    })
+                    .count()
+            })
+            .unwrap_or(0);
+        let schedule = settings.recording.auto_transcribe_charging && eligible_count > 0;
+        let language = match settings.asr.language {
+            LangMode::Auto => "auto".to_string(),
+            LangMode::Fixed(code) => code,
+        };
+        json!({
+            "ok": true,
+            "schedule": schedule,
+            "pending_count": eligible_count,
+            "language": language,
+        })
+    }
+
+    /// M28 follow-up: runs the charging batch if enabled and pending takes exist.
+    pub fn run_charging_batch(&self, model_id: &str, language: &str) -> serde_json::Value {
+        let settings = self
+            .shared
+            .dirs
+            .db_path
+            .parent()
+            .map(|root| root.join("settings.toml"))
+            .and_then(|path| Settings::load(&path).ok())
+            .unwrap_or_default();
+        if !settings.recording.auto_transcribe_charging {
+            return json!({
+                "ok": true,
+                "skipped": "disabled",
+                "parts": 0,
+            });
+        }
+        let has_eligible = Store::open(&self.shared.dirs.db_path)
+            .ok()
+            .and_then(|store| store.list_pending_recordings().ok())
+            .is_some_and(|items| {
+                items.iter().any(|rec| {
+                    matches!(
+                        rec.status,
+                        PendingRecordingStatus::Pending | PendingRecordingStatus::Failed
+                    )
+                })
+            });
+        if !has_eligible {
+            return json!({
+                "ok": true,
+                "skipped": "empty",
+                "parts": 0,
+            });
+        }
+        let fallback_lang = match settings.asr.language {
+            LangMode::Auto => "auto".to_string(),
+            LangMode::Fixed(code) => code,
+        };
+        let effective_lang = if language.trim().is_empty() {
+            fallback_lang.as_str()
+        } else {
+            language
+        };
+        match self.transcribe_all_pending(model_id, effective_lang) {
+            Ok(parts) => json!({ "ok": true, "parts": parts }),
+            Err(reason) => json!({ "ok": false, "refused": reason }),
+        }
+    }
+
     /// Recovery: discard a journaled job and its copy.
     pub fn discard(&self, key: &str) {
         let mut state = self.shared.state.lock().expect("job state lock");
@@ -1349,6 +1587,24 @@ impl<B: InferenceBackend + Send + 'static, P: Prefetcher + Send + 'static> JobHo
                 Ok(()) => json!({ "ok": true }).to_string(),
                 Err(reason) => json!({ "ok": false, "error": reason }).to_string(),
             },
+            "transcribe_pending" => match self.transcribe_pending_recording(
+                text("recording_id"),
+                text("model"),
+                text("language"),
+            ) {
+                Ok(parts) => json!({ "ok": true, "parts": parts }).to_string(),
+                Err(reason) => json!({ "ok": false, "refused": reason }).to_string(),
+            },
+            "transcribe_all_pending" => {
+                match self.transcribe_all_pending(text("model"), text("language")) {
+                    Ok(parts) => json!({ "ok": true, "parts": parts }).to_string(),
+                    Err(reason) => json!({ "ok": false, "refused": reason }).to_string(),
+                }
+            }
+            "charging_batch_plan" => self.charging_batch_plan().to_string(),
+            "charging_batch" => self
+                .run_charging_batch(text("model"), text("language"))
+                .to_string(),
             "voice_note" => {
                 let id = text("transcript_id");
                 let page = number("page") as usize;
@@ -1916,7 +2172,7 @@ fn stop_running<B: InferenceBackend + Send + 'static, P: Prefetcher + Send + 'st
 
 fn fail(shared: &Arc<Shared>, key: &str, reason: &str) {
     let mut state = shared.state.lock().expect("job state lock");
-    let Some((job_key, title, kind, sender)) = state.job_mut(key).and_then(|job| {
+    let Some((job_key, title, kind, sender, pending_id)) = state.job_mut(key).and_then(|job| {
         if job.phase.is_terminal() {
             return None;
         }
@@ -1927,6 +2183,7 @@ fn fail(shared: &Arc<Shared>, key: &str, reason: &str) {
             job.title.clone(),
             job.kind.clone(),
             job.sender.clone(),
+            job.pending_recording_id.clone(),
         ))
     }) else {
         return;
@@ -1941,6 +2198,20 @@ fn fail(shared: &Arc<Shared>, key: &str, reason: &str) {
         sender,
     });
     shared.persist(&state);
+    drop(state);
+    if let Some(pending_id) = pending_id {
+        if let Some(uuid) = uuid_parse(&pending_id) {
+            if let Ok(store) = Store::open(&shared.dirs.db_path) {
+                let _ = store.set_pending_recording_status(
+                    uuid,
+                    PendingRecordingStatus::Failed,
+                    None,
+                    None,
+                    Some(reason),
+                );
+            }
+        }
+    }
 }
 
 fn apply_event(shared: &Arc<Shared>, store: &mut Option<Store>, event: QueueEvent) {
@@ -2008,7 +2279,7 @@ fn apply_event(shared: &Arc<Shared>, store: &mut Option<Store>, event: QueueEven
         }
         QueueEvent::Failed { id, reason, .. } => {
             let mut state = shared.state.lock().expect("job state lock");
-            let Some((key, title, kind, sender)) = state.by_queue_mut(id).map(|job| {
+            let Some((key, title, kind, sender, pending_id)) = state.by_queue_mut(id).map(|job| {
                 job.phase = Phase::Failed;
                 job.message = reason.clone();
                 // M22B: the copy stays. Retry re-queues this same job, so a
@@ -2018,6 +2289,7 @@ fn apply_event(shared: &Arc<Shared>, store: &mut Option<Store>, event: QueueEven
                     job.title.clone(),
                     job.kind.clone(),
                     job.sender.clone(),
+                    job.pending_recording_id.clone(),
                 )
             }) else {
                 return;
@@ -2030,8 +2302,22 @@ fn apply_event(shared: &Arc<Shared>, store: &mut Option<Store>, event: QueueEven
                 sender,
             });
             state.failed += 1;
-            state.message = reason;
+            state.message = reason.clone();
             shared.persist(&state);
+            drop(state);
+            if let Some(pending_id) = pending_id {
+                if let Some(uuid) = uuid_parse(&pending_id) {
+                    if let Ok(store) = Store::open(&shared.dirs.db_path) {
+                        let _ = store.set_pending_recording_status(
+                            uuid,
+                            PendingRecordingStatus::Failed,
+                            None,
+                            None,
+                            Some(&reason),
+                        );
+                    }
+                }
+            }
         }
         QueueEvent::Cancelled { id, .. } => {
             let mut state = shared.state.lock().expect("job state lock");
@@ -2061,7 +2347,7 @@ fn finish(
     mut transcript: Transcript,
     words: &[suramak_core::transcript::WordTiming],
 ) {
-    let (key, title, source_name, media, model, kind, sender) = {
+    let (key, title, source_name, media, model, kind, sender, pending_id, pending_parts) = {
         let state = shared.state.lock().expect("job state lock");
         let Some(job) = state.by_queue(id) else {
             return;
@@ -2074,6 +2360,8 @@ fn finish(
             job.model.clone(),
             job.kind.clone(),
             job.sender.clone(),
+            job.pending_recording_id.clone(),
+            job.pending_part_count,
         )
     };
     // The worker's transcript is named after the copied file (`<key>.opus`).
@@ -2134,6 +2422,63 @@ fn finish(
             });
             state.last_failed = None;
             shared.persist(&state);
+            let pending_done = if let Some(ref pid) = pending_id {
+                let done_count = state
+                    .jobs
+                    .iter()
+                    .filter(|j| {
+                        j.pending_recording_id.as_deref() == Some(pid.as_str())
+                            && j.phase == Phase::Done
+                    })
+                    .count() as u32;
+                let expected = pending_parts.max(1);
+                if done_count >= expected {
+                    let first_tid = state
+                        .jobs
+                        .iter()
+                        .find(|j| j.pending_recording_id.as_deref() == Some(pid.as_str()))
+                        .and_then(|j| j.transcript_id.as_deref())
+                        .and_then(uuid_parse)
+                        .unwrap_or(transcript.id);
+                    let paths: Vec<PathBuf> = state
+                        .jobs
+                        .iter()
+                        .filter(|j| j.pending_recording_id.as_deref() == Some(pid.as_str()))
+                        .map(|j| j.media_path.clone())
+                        .collect();
+                    Some((pid.clone(), first_tid, paths))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            drop(state);
+            if let Some((pid, first_tid, paths)) = pending_done {
+                if let Some(uuid) = uuid_parse(&pid) {
+                    let _ = library.set_pending_recording_status(
+                        uuid,
+                        PendingRecordingStatus::Transcribed,
+                        Some(first_tid),
+                        None,
+                        None,
+                    );
+                    let keep_audio = shared
+                        .dirs
+                        .db_path
+                        .parent()
+                        .map(|root| root.join("settings.toml"))
+                        .filter(|path| path.is_file())
+                        .and_then(|path| Settings::load(&path).ok())
+                        .map(|settings| settings.storage.keep_audio)
+                        .unwrap_or(true);
+                    if !keep_audio {
+                        for path in paths {
+                            let _ = fs::remove_file(path);
+                        }
+                    }
+                }
+            }
         }
         Err(err) => fail(
             shared,

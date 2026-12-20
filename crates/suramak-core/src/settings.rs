@@ -130,6 +130,50 @@ pub enum AudioSource {
     SystemAudio,
 }
 
+/// What happens when a recording stops (`settings.recording.after_recording`).
+///
+/// `TranscribeNow` is the historical default (transcribe immediately on Stop);
+/// `SaveForLater` saves the audio only and lets the user transcribe on demand
+/// from the Library.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AfterRecording {
+    #[default]
+    TranscribeNow,
+    SaveForLater,
+}
+
+impl AfterRecording {
+    /// Every variant, in the order UI selectors offer them.
+    pub const ALL: [AfterRecording; 2] =
+        [AfterRecording::TranscribeNow, AfterRecording::SaveForLater];
+
+    /// Stable lowercase identifier for TOML, JSON bridges, and logs.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AfterRecording::TranscribeNow => "transcribe_now",
+            AfterRecording::SaveForLater => "save_for_later",
+        }
+    }
+
+    /// Parses the canonical string spelling (`transcribe_now` | `save_for_later`).
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "transcribe_now" => Some(AfterRecording::TranscribeNow),
+            "save_for_later" => Some(AfterRecording::SaveForLater),
+            _ => None,
+        }
+    }
+
+    /// Short human label for segmented controls and summaries.
+    pub fn label(self) -> &'static str {
+        match self {
+            AfterRecording::TranscribeNow => "Transcribe now",
+            AfterRecording::SaveForLater => "Save for later",
+        }
+    }
+}
+
 /// Recording settings (M3; multi-source list added in M6). Missing in older
 /// settings files → all defaults.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -144,6 +188,17 @@ pub struct RecordingSettings {
     /// legacy `audio_source` is the effective list.
     #[serde(default)]
     pub sources: Vec<RecordSource>,
+    /// What happens when a recording stops (`transcribe_now` | `save_for_later`).
+    #[serde(default)]
+    pub after_recording: AfterRecording,
+    /// M28 follow-up: on Android, schedule a charging-only batch transcription
+    /// job (`JobScheduler` `setRequiresCharging(true)`) for saved recordings.
+    #[serde(default)]
+    pub auto_transcribe_charging: bool,
+    /// M28 follow-up: compress saved-for-later recordings as Ogg-Opus (~10x
+    /// smaller than PCM16 WAV) using the already-bundled libopus encoder.
+    #[serde(default)]
+    pub compress_saved_audio: bool,
 }
 
 impl RecordingSettings {
@@ -1109,5 +1164,86 @@ font_scale = 1.0
         assert_eq!(bp.backend, PolishBackendKind::LocalSlm);
         assert_eq!(bp.local_model_id.as_deref(), Some("qwen2.5-1.5b-q4"));
         assert!(bp.local_translation_enabled);
+    }
+
+    #[test]
+    fn after_recording_roundtrips_and_defaults_to_transcribe_now() {
+        assert_eq!(AfterRecording::default(), AfterRecording::TranscribeNow);
+        assert_eq!(
+            AfterRecording::ALL,
+            [AfterRecording::TranscribeNow, AfterRecording::SaveForLater]
+        );
+        assert_eq!(
+            AfterRecording::parse("transcribe_now"),
+            Some(AfterRecording::TranscribeNow)
+        );
+        assert_eq!(
+            AfterRecording::parse("save_for_later"),
+            Some(AfterRecording::SaveForLater)
+        );
+        assert_eq!(AfterRecording::parse("unknown"), None);
+
+        for mode in AfterRecording::ALL {
+            let mut settings = Settings::default();
+            settings.recording.after_recording = mode;
+            let text = toml::to_string_pretty(&settings).expect("serialize settings");
+            assert!(
+                text.contains(&format!("after_recording = \"{}\"", mode.as_str())),
+                "unexpected TOML: {text}"
+            );
+            let back: Settings = toml::from_str(&text).expect("deserialize settings");
+            assert_eq!(back.recording.after_recording, mode);
+            assert_eq!(AfterRecording::parse(mode.as_str()), Some(mode));
+        }
+
+        // Legacy TOML without `after_recording` defaults to TranscribeNow.
+        let legacy = r#"
+[asr]
+model_id = "tiny"
+language = "auto"
+translate_to_english = false
+
+[storage]
+keep_audio = false
+
+[ui]
+glass = "auto"
+font_scale = 1.0
+"#;
+        let parsed: Settings = toml::from_str(legacy).expect("legacy settings load");
+        assert_eq!(
+            parsed.recording.after_recording,
+            AfterRecording::TranscribeNow
+        );
+    }
+
+    #[test]
+    fn follow_up_recording_settings_default_false_and_roundtrip() {
+        let legacy = r#"
+[asr]
+model_id = "tiny"
+language = "auto"
+translate_to_english = false
+
+[storage]
+keep_audio = false
+
+[ui]
+glass = "auto"
+font_scale = 1.0
+"#;
+        let parsed: Settings = toml::from_str(legacy).expect("legacy settings load");
+        assert!(!parsed.recording.auto_transcribe_charging);
+        assert!(!parsed.recording.compress_saved_audio);
+
+        for (charging, compress) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut settings = Settings::default();
+            settings.recording.auto_transcribe_charging = charging;
+            settings.recording.compress_saved_audio = compress;
+            let text = toml::to_string_pretty(&settings).expect("serialize settings");
+            let back: Settings = toml::from_str(&text).expect("deserialize settings");
+            assert_eq!(back.recording.auto_transcribe_charging, charging);
+            assert_eq!(back.recording.compress_saved_audio, compress);
+        }
     }
 }

@@ -99,6 +99,38 @@ object TranscribeBridge {
     /** M22B — retry the failed job that still owns its copied audio. */
     fun retry(key: String): JSONObject = dispatch(JSONObject().put("op", "retry").put("key", key))
 
+    /** M28 — queue one saved (deferred) recording for transcription. */
+    fun transcribePending(recordingId: String, model: String, language: String): JSONObject =
+        dispatch(
+            JSONObject()
+                .put("op", "transcribe_pending")
+                .put("recording_id", recordingId)
+                .put("model", model)
+                .put("language", language),
+        )
+
+    /** M28 — queue all saved (deferred) recordings for transcription. */
+    fun transcribeAllPending(model: String, language: String): JSONObject =
+        dispatch(
+            JSONObject()
+                .put("op", "transcribe_all_pending")
+                .put("model", model)
+                .put("language", language),
+        )
+
+    /** M28 follow-up — check whether the charging batch job should be scheduled. */
+    fun chargingBatchPlan(): JSONObject =
+        dispatch(JSONObject().put("op", "charging_batch_plan"))
+
+    /** M28 follow-up — queue pending recordings if charging auto-batch is enabled. */
+    fun chargingBatch(model: String, language: String): JSONObject =
+        dispatch(
+            JSONObject()
+                .put("op", "charging_batch")
+                .put("model", model)
+                .put("language", language),
+        )
+
     /**
      * M24C — the Open Transcribe request parse. The rules (required
      * `content://` uri, the import's mime matrix, `auto` for an unusable

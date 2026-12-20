@@ -1065,3 +1065,158 @@ fn a_failed_voice_note_keeps_its_copy_and_can_be_retried() {
     assert!(dest.exists(), "the retried job still owns its copy");
     let _ = std::fs::remove_dir_all(dirs.db_path.parent().unwrap());
 }
+
+/// M28 — `transcribe_pending_recording` queues saved WAVs through the normal
+/// job host, marks the `pending_recordings` row `Transcribed`, and removes the
+/// WAV when `settings.toml` has `keep_audio = false`.
+#[test]
+fn transcribe_pending_recording_queues_completes_and_respects_keep_audio() {
+    let dirs = dirs("pending-transcribe");
+    let root = dirs.db_path.parent().unwrap().to_path_buf();
+    // Persist keep_audio = false so the post-transcription cleanup runs.
+    let mut settings = suramak_core::settings::Settings::default();
+    settings.storage.keep_audio = false;
+    settings.save(&root.join("settings.toml")).unwrap();
+
+    let source = fixtures().join("speech-en.opus");
+    std::fs::create_dir_all(&dirs.media_dir).unwrap();
+    let wav_path = dirs.media_dir.join("deferred-one.opus");
+    std::fs::copy(&source, &wav_path).unwrap();
+    let bytes = std::fs::metadata(&wav_path).unwrap().len();
+
+    let rec_id = suramak_core::Uuid::new_v4();
+    let store = suramak_core::store::Store::open(&dirs.db_path).unwrap();
+    store
+        .insert_pending_recording(&suramak_core::store::PendingRecording {
+            id: rec_id,
+            title: "Saved interview".to_string(),
+            created_at: suramak_core::Utc::now(),
+            duration_ms: 1_500,
+            bytes,
+            parts: vec![suramak_core::store::PendingRecordingPart {
+                path: wav_path.clone(),
+                duration_ms: 1_500,
+                bytes,
+                part_index: 1,
+                part_count: 1,
+            }],
+            status: suramak_core::store::PendingRecordingStatus::Pending,
+            stop_reason: Some("user".to_string()),
+            note: String::new(),
+            transcript_id: None,
+            session_id: None,
+        })
+        .unwrap();
+
+    let (backend, _tx, _ctl) = FakeBackend::new(true);
+    let host = JobHost::with_prefetcher(
+        backend,
+        ThreadedPrefetch::new(Box::new(FileDecoder)),
+        dirs.clone(),
+    );
+
+    let queued = host
+        .transcribe_pending_recording(&rec_id.to_string(), "tiny", "auto")
+        .expect("transcribe_pending_recording accepted");
+    assert_eq!(queued, 1);
+
+    wait_until("the pending recording to finish", || {
+        host.status().done == 1
+    });
+
+    let store = suramak_core::store::Store::open(&dirs.db_path).unwrap();
+    assert!(
+        store.list_pending_recordings().unwrap().is_empty(),
+        "transcribed pending recording must leave the pending list"
+    );
+    let fetched = store.get_pending_recording(rec_id).unwrap();
+    assert_eq!(
+        fetched.status,
+        suramak_core::store::PendingRecordingStatus::Transcribed
+    );
+    assert!(fetched.transcript_id.is_some());
+    assert!(
+        !wav_path.exists(),
+        "keep_audio=false must remove the WAV after transcription finishes"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn charging_batch_respects_setting_and_queues_pending_recordings() {
+    let dirs = dirs("charging-batch");
+    let root = dirs.db_path.parent().unwrap().to_path_buf();
+    let settings_path = root.join("settings.toml");
+    let mut settings = suramak_core::settings::Settings::default();
+    settings.recording.auto_transcribe_charging = false;
+    settings.asr.language = suramak_core::settings::LangMode::Fixed("id".to_string());
+    settings.save(&settings_path).unwrap();
+
+    let source = fixtures().join("speech-en.opus");
+    std::fs::create_dir_all(&dirs.media_dir).unwrap();
+    let media_path = dirs.media_dir.join("deferred-charge.opus");
+    std::fs::copy(&source, &media_path).unwrap();
+    let bytes = std::fs::metadata(&media_path).unwrap().len();
+
+    let rec_id = suramak_core::Uuid::new_v4();
+    let store = suramak_core::store::Store::open(&dirs.db_path).unwrap();
+    store
+        .insert_pending_recording(&suramak_core::store::PendingRecording {
+            id: rec_id,
+            title: "Charging take".to_string(),
+            created_at: suramak_core::Utc::now(),
+            duration_ms: 1_500,
+            bytes,
+            parts: vec![suramak_core::store::PendingRecordingPart {
+                path: media_path.clone(),
+                duration_ms: 1_500,
+                bytes,
+                part_index: 1,
+                part_count: 1,
+            }],
+            status: suramak_core::store::PendingRecordingStatus::Pending,
+            stop_reason: Some("user".to_string()),
+            note: String::new(),
+            transcript_id: None,
+            session_id: None,
+        })
+        .unwrap();
+
+    let (backend, _tx, _ctl) = FakeBackend::new(true);
+    let host = JobHost::with_prefetcher(
+        backend,
+        ThreadedPrefetch::new(Box::new(FileDecoder)),
+        dirs.clone(),
+    );
+
+    let plan_off = host.charging_batch_plan();
+    assert_eq!(plan_off["schedule"], false);
+    assert_eq!(plan_off["pending_count"], 1);
+    let run_off = host.run_charging_batch("tiny", "");
+    assert_eq!(run_off["skipped"], "disabled");
+    assert_eq!(run_off["parts"], 0);
+
+    settings.recording.auto_transcribe_charging = true;
+    settings.save(&settings_path).unwrap();
+
+    let plan_on = host.charging_batch_plan();
+    assert_eq!(plan_on["schedule"], true);
+    assert_eq!(plan_on["pending_count"], 1);
+    assert_eq!(plan_on["language"], "id");
+
+    let run_on = host.run_charging_batch("tiny", "");
+    assert_eq!(run_on["ok"], true);
+    assert_eq!(run_on["parts"], 1);
+
+    wait_until("the charging batch job to finish", || {
+        host.status().done == 1
+    });
+
+    let fetched = store.get_pending_recording(rec_id).unwrap();
+    assert_eq!(
+        fetched.status,
+        suramak_core::store::PendingRecordingStatus::Transcribed
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}

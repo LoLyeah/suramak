@@ -20,6 +20,7 @@ pub mod local_slm;
 pub mod models;
 // M24B: citation-verified notes (Minutes / Action items / EN↔ID brief).
 pub mod notes;
+pub mod opus_encode;
 pub mod paths;
 pub mod pcm;
 pub mod polish;

@@ -61,6 +61,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use suramak_asr::capture_stream::{self, StreamedWav};
+use suramak_core::settings::AfterRecording;
+use suramak_core::store::{PendingRecording, PendingRecordingPart, PendingRecordingStatus, Store};
+use suramak_core::{DateTime, Utc, Uuid};
 
 /// The mic journal's schema version.
 pub const MIC_JOURNAL_VERSION: u32 = 1;
@@ -378,6 +381,14 @@ pub struct MicSession {
     pub bytes: u64,
     /// `true` once the WAV was adopted into the M13E job inbox.
     pub handed_off: bool,
+    /// M28: `true` when the take was started in `SaveForLater` mode (no model
+    /// required, and stop/recovery must save to `pending_recordings` instead of
+    /// auto-queuing transcription).
+    #[serde(default)]
+    pub save_for_later: bool,
+    /// M28: `true` once the WAV(s) were persisted into `pending_recordings`.
+    #[serde(default)]
+    pub deferred: bool,
     pub note: String,
 }
 
@@ -530,6 +541,15 @@ impl MicJournal {
         self.save()
     }
 
+    /// M28: marks a take as saved into `pending_recordings` (deferred).
+    pub fn mark_deferred(&mut self, id: &str) -> io::Result<()> {
+        let Some(session) = self.find_mut(id) else {
+            return Ok(());
+        };
+        session.deferred = true;
+        self.save()
+    }
+
     /// Appends a diagnostic note (Doze pressure, a trim warning, …) to a take.
     pub fn append_note(&mut self, id: &str, text: &str) -> io::Result<()> {
         let Some(session) = self.find_mut(id) else {
@@ -578,7 +598,7 @@ impl MicJournal {
             .iter()
             .enumerate()
             .filter(|(_, session)| {
-                (session.state.is_terminal() && session.handed_off)
+                (session.state.is_terminal() && (session.handed_off || session.deferred))
                     // A failed start with no audio is never hand-off material;
                     // keeping it forever would grow the journal without bound.
                     || (session.state == SessionState::Failed && session.frames == 0)
@@ -840,6 +860,8 @@ pub struct MicDirs {
     pub media_dir: PathBuf,
     pub models_dir: PathBuf,
     pub journal_path: PathBuf,
+    /// M28: library database where `SaveForLater` takes are persisted.
+    pub db_path: PathBuf,
 }
 
 impl MicDirs {
@@ -848,6 +870,7 @@ impl MicDirs {
             media_dir: root.join("media"),
             models_dir: root.join("models"),
             journal_path: root.join("mic").join("journal.json"),
+            db_path: root.join("suramak.db"),
         }
     }
 
@@ -872,6 +895,10 @@ pub struct StoppedTake {
     pub frames: u64,
     pub bytes: u64,
     pub handed_off: bool,
+    /// M28: `true` when the take was saved into `pending_recordings` for later.
+    pub saved_for_later: bool,
+    /// M28: the `pending_recordings.id` when `saved_for_later` is `true`.
+    pub pending_recording_id: Option<String>,
     pub note: String,
 }
 
@@ -886,6 +913,10 @@ pub struct RecoveredTake {
     pub frames: u64,
     pub bytes: u64,
     pub handed_off: bool,
+    /// M28: `true` when the recovered take was saved into `pending_recordings`.
+    pub saved_for_later: bool,
+    /// M28: the `pending_recordings.id` when `saved_for_later` is `true`.
+    pub pending_recording_id: Option<String>,
     pub note: String,
 }
 
@@ -1004,7 +1035,7 @@ impl MicHost {
     pub fn with_parts(dirs: MicDirs, spawner: CaptureSpawner, inbox: InboxFn) -> Self {
         let _ = dirs.ensure();
         let mut journal = MicJournal::load(&dirs.journal_path);
-        let recovered = recover_sessions(&mut journal, &inbox);
+        let recovered = recover_sessions(&mut journal, &inbox, &dirs.db_path);
         Self {
             dirs,
             inner: Mutex::new(Inner {
@@ -1069,6 +1100,29 @@ impl MicHost {
         model_id: &str,
         language: &str,
     ) -> Result<MicStatus, String> {
+        self.start_with_mode(
+            foreground,
+            permission_granted,
+            title,
+            model_id,
+            language,
+            AfterRecording::TranscribeNow,
+        )
+    }
+
+    /// M28: starts a take with an explicit post-recording mode.
+    ///
+    /// In [`AfterRecording::SaveForLater`], no speech model is required to start
+    /// recording; the finalized WAV(s) are stored in `pending_recordings`.
+    pub fn start_with_mode(
+        &self,
+        foreground: bool,
+        permission_granted: bool,
+        title: &str,
+        model_id: &str,
+        language: &str,
+        mode: AfterRecording,
+    ) -> Result<MicStatus, String> {
         if !foreground {
             return Err(
                 "the microphone service must start from the foreground (Android 14+ \
@@ -1082,12 +1136,15 @@ impl MicHost {
                     .to_string(),
             );
         }
-        let info = suramak_core::models::find_model(model_id)
-            .ok_or_else(|| format!("unknown model '{model_id}'"))?;
-        if !self.dirs.models_dir.join(info.hf_file).is_file() {
-            return Err(format!(
-                "the {model_id} model is not installed on this phone yet"
-            ));
+        let save_for_later = mode == AfterRecording::SaveForLater;
+        if !save_for_later {
+            let info = suramak_core::models::find_model(model_id)
+                .ok_or_else(|| format!("unknown model '{model_id}'"))?;
+            if !self.dirs.models_dir.join(info.hf_file).is_file() {
+                return Err(format!(
+                    "the {model_id} model is not installed on this phone yet"
+                ));
+            }
         }
 
         let id = new_key();
@@ -1115,6 +1172,8 @@ impl MicHost {
             frames: 0,
             bytes: 0,
             handed_off: false,
+            save_for_later,
+            deferred: false,
             note: String::new(),
         };
 
@@ -1270,66 +1329,96 @@ impl MicHost {
         };
 
         let mut handed_off = false;
+        let mut saved_for_later = false;
+        let mut pending_recording_id: Option<String> = None;
         let mut handoff_error: Option<String> = None;
         let mut note = reason.note().to_string();
+        let (is_deferred_mode, started_unix_ms) = {
+            let inner = self.inner.lock().expect("mic state lock");
+            inner
+                .session
+                .as_ref()
+                .map(|session| (session.save_for_later, session.started_unix_ms))
+                .unwrap_or((false, unix_ms()))
+        };
         if let Some(wav) = &outcome {
             if wav.frames > 0 {
-                let model = {
-                    let inner = self.inner.lock().expect("mic state lock");
-                    inner
-                        .session
-                        .as_ref()
-                        .map(|session| session.model.clone())
-                        .unwrap_or_default()
-                };
-                let language = {
-                    let inner = self.inner.lock().expect("mic state lock");
-                    inner
-                        .session
-                        .as_ref()
-                        .map(|session| session.language.clone())
-                        .unwrap_or_else(|| "auto".to_string())
-                };
-                // M25B2: every part is its own ordinary job. A one-part take
-                // keeps exactly the M13F hand-off (the reserved key and name);
-                // a rotated take gives each part a distinct key and the part
-                // file name, so the library can read `Part N of M` from it.
-                let handoffs: Vec<(String, String, PathBuf)> = if wav.parts.len() <= 1 {
-                    vec![(id.clone(), format!("{title}.wav"), wav.path.clone())]
-                } else {
-                    wav.parts
-                        .iter()
-                        .enumerate()
-                        .map(|(index, part)| {
-                            let key = if index == 0 {
-                                id.clone()
-                            } else {
-                                format!("{id}-p{}", index + 1)
-                            };
-                            let source_name = part
-                                .path
-                                .file_name()
-                                .and_then(|name| name.to_str())
-                                .map(str::to_string)
-                                .unwrap_or_else(|| format!("{title} — {}", part.info.label()));
-                            (key, source_name, part.path.clone())
-                        })
-                        .collect()
-                };
-                let handoff_total = handoffs.len();
-                let mut adopted = 0usize;
-                for (key, source_name, path) in handoffs {
-                    match (self.inbox)(&key, &title, &source_name, &path, &model, &language) {
-                        Ok(()) => adopted += 1,
+                if is_deferred_mode {
+                    match save_deferred_recording(
+                        &self.dirs.db_path,
+                        &title,
+                        started_unix_ms,
+                        wav,
+                        Some(reason.as_str()),
+                        &note,
+                    ) {
+                        Ok(rec_id) => {
+                            saved_for_later = true;
+                            pending_recording_id = Some(rec_id.to_string());
+                        }
                         Err(err) => {
                             handoff_error = Some(err.clone());
-                            note = format!(
-                                "{note} It could not be queued for transcription yet: {err}"
-                            );
+                            note = format!("{note} Could not save to Saved recordings: {err}");
                         }
                     }
+                } else {
+                    let model = {
+                        let inner = self.inner.lock().expect("mic state lock");
+                        inner
+                            .session
+                            .as_ref()
+                            .map(|session| session.model.clone())
+                            .unwrap_or_default()
+                    };
+                    let language = {
+                        let inner = self.inner.lock().expect("mic state lock");
+                        inner
+                            .session
+                            .as_ref()
+                            .map(|session| session.language.clone())
+                            .unwrap_or_else(|| "auto".to_string())
+                    };
+                    // M25B2: every part is its own ordinary job. A one-part take
+                    // keeps exactly the M13F hand-off (the reserved key and name);
+                    // a rotated take gives each part a distinct key and the part
+                    // file name, so the library can read `Part N of M` from it.
+                    let handoffs: Vec<(String, String, PathBuf)> = if wav.parts.len() <= 1 {
+                        vec![(id.clone(), format!("{title}.wav"), wav.path.clone())]
+                    } else {
+                        wav.parts
+                            .iter()
+                            .enumerate()
+                            .map(|(index, part)| {
+                                let key = if index == 0 {
+                                    id.clone()
+                                } else {
+                                    format!("{id}-p{}", index + 1)
+                                };
+                                let source_name = part
+                                    .path
+                                    .file_name()
+                                    .and_then(|name| name.to_str())
+                                    .map(str::to_string)
+                                    .unwrap_or_else(|| format!("{title} — {}", part.info.label()));
+                                (key, source_name, part.path.clone())
+                            })
+                            .collect()
+                    };
+                    let handoff_total = handoffs.len();
+                    let mut adopted = 0usize;
+                    for (key, source_name, path) in handoffs {
+                        match (self.inbox)(&key, &title, &source_name, &path, &model, &language) {
+                            Ok(()) => adopted += 1,
+                            Err(err) => {
+                                handoff_error = Some(err.clone());
+                                note = format!(
+                                    "{note} It could not be queued for transcription yet: {err}"
+                                );
+                            }
+                        }
+                    }
+                    handed_off = adopted == handoff_total;
                 }
-                handed_off = adopted == handoff_total;
             } else {
                 note = format!("{}. Nothing was captured.", reason.note());
             }
@@ -1348,6 +1437,9 @@ impl MicHost {
         } else {
             SessionState::Failed
         };
+        if saved_for_later {
+            let _ = inner.journal.mark_deferred(&id);
+        }
         let _ = inner.journal.close(
             &id,
             state,
@@ -1388,13 +1480,17 @@ impl MicHost {
             frames,
             bytes,
             handed_off,
+            saved_for_later,
+            pending_recording_id,
             note: note.clone(),
         };
         inner.last_stop = Some(stopped.clone());
         inner.bytes = bytes;
         inner.capture = None;
         inner.started = None;
-        inner.message = if handed_off {
+        inner.message = if saved_for_later {
+            format!("{title} saved for later.")
+        } else if handed_off {
             format!("{title} is saved and queued for transcription.")
         } else if frames > 0 {
             format!("{title} is saved. {note}")
@@ -1462,11 +1558,30 @@ impl MicHost {
                 .journal
                 .sessions()
                 .iter()
-                .filter(|session| !session.handed_off && session.frames > 0)
+                .filter(|session| !session.handed_off && !session.deferred && session.frames > 0)
                 .cloned()
                 .collect()
         };
         for session in pending {
+            if session.save_for_later {
+                if let Ok(wav) = capture_stream::repair_take(&session.path) {
+                    if wav.frames > 0
+                        && save_deferred_recording(
+                            &self.dirs.db_path,
+                            &session.title,
+                            session.started_unix_ms,
+                            &wav,
+                            session.stop_reason.map(StopReason::as_str),
+                            &session.note,
+                        )
+                        .is_ok()
+                    {
+                        let mut inner = self.inner.lock().expect("mic state lock");
+                        let _ = inner.journal.mark_deferred(&session.id);
+                    }
+                }
+                continue;
+            }
             let source_name = session.source_name.clone();
             if (self.inbox)(
                 &session.id,
@@ -1557,16 +1672,24 @@ impl MicHost {
         };
         match op {
             "status" => with_ok(self.status()),
-            "start" => match self.start(
-                flag("foreground"),
-                flag("permission"),
-                text("title"),
-                text("model"),
-                text("language"),
-            ) {
-                Ok(status) => with_ok(status),
-                Err(reason) => json!({ "ok": false, "refused": reason }).to_string(),
-            },
+            "start" => {
+                let mode = value
+                    .get("mode")
+                    .and_then(Value::as_str)
+                    .and_then(AfterRecording::parse)
+                    .unwrap_or(AfterRecording::TranscribeNow);
+                match self.start_with_mode(
+                    flag("foreground"),
+                    flag("permission"),
+                    text("title"),
+                    text("model"),
+                    text("language"),
+                    mode,
+                ) {
+                    Ok(status) => with_ok(status),
+                    Err(reason) => json!({ "ok": false, "refused": reason }).to_string(),
+                }
+            }
             "stop" => {
                 let reason = StopReason::parse(text("reason")).unwrap_or(StopReason::User);
                 match self.stop(reason) {
@@ -1598,45 +1721,152 @@ impl MicHost {
     }
 }
 
+/// Persists a finalized (or recovered) take into `pending_recordings`.
+fn save_deferred_recording(
+    db_path: &Path,
+    title: &str,
+    started_unix_ms: u64,
+    wav: &StreamedWav,
+    stop_reason: Option<&str>,
+    note: &str,
+) -> Result<Uuid, String> {
+    let store = Store::open(db_path).map_err(|err| format!("could not open library: {err}"))?;
+    let id = Uuid::new_v4();
+    let created_at =
+        DateTime::<Utc>::from_timestamp_millis(started_unix_ms as i64).unwrap_or_else(Utc::now);
+    let mut parts: Vec<PendingRecordingPart> = if wav.parts.is_empty() {
+        vec![PendingRecordingPart {
+            path: wav.path.clone(),
+            duration_ms: frames_to_ms(wav.frames),
+            bytes: wav.bytes,
+            part_index: 1,
+            part_count: 1,
+        }]
+    } else {
+        let total = wav.parts.len() as u32;
+        wav.parts
+            .iter()
+            .enumerate()
+            .map(|(idx, part)| PendingRecordingPart {
+                path: part.path.clone(),
+                duration_ms: frames_to_ms(part.frames),
+                bytes: part.bytes,
+                part_index: part.info.index.max((idx + 1) as u32),
+                part_count: part.info.count.max(total),
+            })
+            .collect()
+    };
+    let compress = db_path
+        .parent()
+        .map(|d| d.join("settings.toml"))
+        .and_then(|p| suramak_core::settings::Settings::load(&p).ok())
+        .is_some_and(|s| s.recording.compress_saved_audio);
+    if compress {
+        for part in &mut parts {
+            match suramak_core::opus_encode::compress_wav_to_opus(&part.path) {
+                Ok((opus_path, opus_bytes)) => {
+                    part.path = opus_path;
+                    part.bytes = opus_bytes;
+                }
+                Err(err) => {
+                    log::warn!(
+                        "could not compress deferred recording {}: {err}; keeping WAV",
+                        part.path.display()
+                    );
+                }
+            }
+        }
+    }
+    let total_bytes: u64 = parts.iter().map(|part| part.bytes).sum();
+    let rec = PendingRecording {
+        id,
+        title: title.to_string(),
+        created_at,
+        duration_ms: frames_to_ms(wav.frames),
+        bytes: total_bytes,
+        parts,
+        status: PendingRecordingStatus::Pending,
+        stop_reason: stop_reason.map(str::to_string),
+        note: note.to_string(),
+        transcript_id: None,
+        session_id: None,
+    };
+    store
+        .insert_pending_recording(&rec)
+        .map_err(|err| format!("could not store saved recording: {err}"))?;
+    Ok(id)
+}
+
+fn frames_to_ms(frames: u64) -> i64 {
+    ((frames.saturating_mul(1_000)) / 16_000) as i64
+}
+
 /// Replays open takes after a process death and adopts everything the inbox has
 /// not seen yet. Returns the recovery list the UI shows.
-fn recover_sessions(journal: &mut MicJournal, inbox: &InboxFn) -> Vec<RecoveredTake> {
+fn recover_sessions(
+    journal: &mut MicJournal,
+    inbox: &InboxFn,
+    db_path: &Path,
+) -> Vec<RecoveredTake> {
     let replayed = journal.replay_open().unwrap_or_default();
     let mut recovered = Vec::new();
     let candidates: Vec<MicSession> = journal
         .sessions()
         .iter()
         // Only this launch's replays and takes still waiting for the inbox are
-        // surfaced/retried; an old, already-adopted take is not a new notice.
+        // surfaced/retried; an old, already-adopted or deferred take is not a
+        // new notice.
         .filter(|session| {
-            replayed.contains(&session.id) || (!session.handed_off && session.frames > 0)
+            replayed.contains(&session.id)
+                || (!session.handed_off && !session.deferred && session.frames > 0)
         })
         .cloned()
         .collect();
     for session in candidates {
         let mut entry = session.clone();
+        let mut saved_for_later = false;
+        let mut pending_recording_id: Option<String> = None;
         if entry.state == SessionState::Abrupt {
-            match capture_stream::repair(&entry.path) {
+            match capture_stream::repair_take(&entry.path) {
                 Ok(wav) => {
                     entry.frames = wav.frames;
                     entry.bytes = wav.bytes;
                     if wav.frames == 0 {
                         entry.note = format!("{}. The file held no audio.", entry.note);
-                    } else {
-                        if !entry.handed_off {
-                            match inbox(
-                                &entry.id,
+                    } else if entry.save_for_later {
+                        if !entry.deferred {
+                            match save_deferred_recording(
+                                db_path,
                                 &entry.title,
-                                &entry.source_name,
-                                &entry.path,
-                                &entry.model,
-                                &entry.language,
+                                entry.started_unix_ms,
+                                &wav,
+                                entry.stop_reason.map(StopReason::as_str),
+                                &entry.note,
                             ) {
-                                Ok(()) => entry.handed_off = true,
+                                Ok(rec_id) => {
+                                    entry.deferred = true;
+                                    saved_for_later = true;
+                                    pending_recording_id = Some(rec_id.to_string());
+                                }
                                 Err(err) => {
                                     entry.note =
-                                        format!("{} It could not be queued yet: {err}", entry.note);
+                                        format!("{} It could not be saved yet: {err}", entry.note);
                                 }
+                            }
+                        }
+                    } else if !entry.handed_off {
+                        match inbox(
+                            &entry.id,
+                            &entry.title,
+                            &entry.source_name,
+                            &entry.path,
+                            &entry.model,
+                            &entry.language,
+                        ) {
+                            Ok(()) => entry.handed_off = true,
+                            Err(err) => {
+                                entry.note =
+                                    format!("{} It could not be queued yet: {err}", entry.note);
                             }
                         }
                     }
@@ -1652,10 +1882,30 @@ fn recover_sessions(journal: &mut MicJournal, inbox: &InboxFn) -> Vec<RecoveredT
                 stored.frames = entry.frames;
                 stored.bytes = entry.bytes;
                 stored.handed_off = entry.handed_off;
+                stored.deferred = entry.deferred;
                 stored.note = entry.note.clone();
             }
             let _ = journal.save();
-        } else if !entry.handed_off
+        } else if entry.save_for_later && !entry.deferred && entry.frames > 0 {
+            if let Ok(wav) = capture_stream::repair_take(&entry.path) {
+                if wav.frames > 0 {
+                    if let Ok(rec_id) = save_deferred_recording(
+                        db_path,
+                        &entry.title,
+                        entry.started_unix_ms,
+                        &wav,
+                        entry.stop_reason.map(StopReason::as_str),
+                        &entry.note,
+                    ) {
+                        entry.deferred = true;
+                        saved_for_later = true;
+                        pending_recording_id = Some(rec_id.to_string());
+                        let _ = journal.mark_deferred(&entry.id);
+                    }
+                }
+            }
+        } else if !entry.save_for_later
+            && !entry.handed_off
             && entry.frames > 0
             && inbox(
                 &entry.id,
@@ -1683,6 +1933,8 @@ fn recover_sessions(journal: &mut MicJournal, inbox: &InboxFn) -> Vec<RecoveredT
             frames: entry.frames,
             bytes: entry.bytes,
             handed_off: entry.handed_off,
+            saved_for_later,
+            pending_recording_id,
             note: entry.note,
         });
     }
@@ -1829,6 +2081,8 @@ mod tests {
             frames: 0,
             bytes: 0,
             handed_off: false,
+            save_for_later: false,
+            deferred: false,
             note: String::new(),
         }
     }

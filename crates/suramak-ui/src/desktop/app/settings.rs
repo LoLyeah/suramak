@@ -460,6 +460,50 @@ fn transcription_section_tail(
         }
     });
 
+    // M28: after_recording mode.
+    row(ui, tokens, "After recording", |ui| {
+        ui.horizontal(|ui| {
+            for mode in suramak_core::settings::AfterRecording::ALL {
+                let selected = form.after_recording == mode;
+                if ui
+                    .selectable_label(selected, mode.label())
+                    .on_hover_text(match mode {
+                        suramak_core::settings::AfterRecording::TranscribeNow => {
+                            "Live preview while recording and final transcript right after Stop"
+                        }
+                        suramak_core::settings::AfterRecording::SaveForLater => {
+                            "Skip live transcription and save the audio in your library until you transcribe it"
+                        }
+                    })
+                    .clicked()
+                    && !selected
+                {
+                    form.after_recording = mode;
+                    dirty = true;
+                }
+            }
+        });
+    });
+    if form.after_recording == suramak_core::settings::AfterRecording::SaveForLater {
+        row_caption(
+            ui,
+            tokens,
+            "Save for later skips live transcription and keeps the audio in your library until you click Transcribe.",
+            false,
+        );
+        row(ui, tokens, "Saved audio", |ui| {
+            if ui
+                .checkbox(
+                    &mut form.compress_saved_audio,
+                    "compress as Opus (~10× smaller than WAV)",
+                )
+                .changed()
+            {
+                dirty = true;
+            }
+        });
+    }
+
     // Recordings folder display.
     let recordings_path = suramak_core::paths::recordings_dir().ok();
     row(ui, tokens, "Recordings folder", |ui| {

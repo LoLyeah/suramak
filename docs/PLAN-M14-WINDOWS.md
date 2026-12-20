@@ -1,7 +1,7 @@
 # M14 — Suramak for Windows: Milestone Plan
 
-Status: draft for owner review. No workorder is cut until this plan is approved.
-Drafted by **claude-opus-5.5** (via OpenRouter) at the owner's request, 2026-10-16; grounded and reviewed by Hermes against the live repo. Items marked ASSUMPTION are unverified at planning time.
+Status: **COMPLETED / SURPASSED (shipped across v0.4.2, v0.9.0, and v0.10.0).** Retained as the Windows launch decision record (v0.10.0 also added Inno Setup packaging, delay-loaded Parakeet/diarization DLLs, and an Ed25519-signed native updater). Remaining follow-ups (Vulkan GPU acceleration, SignPath Authenticode, file associations) now live in `docs/PLAN-M28-M31.md`.
+Originally drafted by **claude-opus-5.5** (via OpenRouter) at the owner's request, 2026-10-16; grounded and reviewed by Hermes against the live repo. Items marked ASSUMPTION were unverified at original planning time.
 Scope: a first-class `windows-x86_64` desktop build of the existing app, with the same Deck UI, pipeline and invariants, verified on the owner's Windows PC.
 
 ---

@@ -1,7 +1,7 @@
 # M13 — Suramak for Android: Milestone Plan
 
-Status: draft for owner review. No workorder is cut until approved.
-Drafted by **claude-opus-5.5** (via OpenRouter) at the owner's request, 2026-10-16; grounded and reviewed by Hermes against the live repo. Items marked ASSUMPTION are unverified at planning time.
+Status: **COMPLETED / HISTORICAL (shipped across v0.4.1–v0.10.0).** Retained as the Android launch decision record; remaining Android follow-ups (16 KB diarization re-gate, update check, F-Droid) now live in `docs/PLAN-M28-M31.md`.
+Originally drafted by **claude-opus-5.5** (via OpenRouter) at the owner's request, 2026-10-16; grounded and reviewed by Hermes against the live repo. Items marked ASSUMPTION were unverified at original planning time.
 Scope baseline: Suramak v0.3.0 (desktop), with M13 following the currently queued work.
 
 ---

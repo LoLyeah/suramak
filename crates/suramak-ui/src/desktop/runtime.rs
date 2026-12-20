@@ -57,9 +57,12 @@ use suramak_core::polish::{
 };
 use suramak_core::resample;
 use suramak_core::settings::{
-    EngineSetting, LangMode, PolishBackendKind, PolishSettings, RecordSource, Settings,
+    AfterRecording, EngineSetting, LangMode, PolishBackendKind, PolishSettings, RecordSource,
+    Settings,
 };
-use suramak_core::store::{NoteRecord, Store};
+use suramak_core::store::{
+    NoteRecord, PendingRecording, PendingRecordingPart, PendingRecordingStatus, Store,
+};
 use suramak_core::textrules::{
     build_prompt, EstimatedTokens, PromptBudget, PromptMeasurement, TextSettings,
 };
@@ -1000,6 +1003,16 @@ impl Runtime {
         self.settings.updates.auto_check
     }
 
+    /// M28: whether the desktop first-start mode chooser has already been shown.
+    pub fn first_run_seen(&self) -> bool {
+        self.settings.ui.first_run_seen
+    }
+
+    /// M28: current post-recording mode (`TranscribeNow` | `SaveForLater`).
+    pub fn after_recording(&self) -> AfterRecording {
+        self.settings.recording.after_recording
+    }
+
     /// The model-manager table for the current models dir + default id.
     ///
     /// Used by the normal `Effect::RefreshModels` path and by the M9c smoke
@@ -1252,7 +1265,78 @@ impl Runtime {
                     let (items, error) = self.list();
                     state.on_library_loaded(items, error);
                     state.on_people_loaded(self.people_list());
+                    state.on_pending_loaded(self.pending_list());
                     self.sync_slm_state(state);
+                }
+                Effect::CompleteFirstRun { after_recording } => {
+                    self.settings.recording.after_recording = after_recording;
+                    self.settings.ui.first_run_seen = true;
+                    state.after_recording = after_recording;
+                    state.settings_form.after_recording = after_recording;
+                    if let Ok(path) = paths::settings_path() {
+                        if let Err(err) = self.settings.save(&path) {
+                            tracing::warn!(error = %err, "could not persist first-run choice");
+                        }
+                    }
+                }
+                Effect::TranscribePending { id } => {
+                    queue.extend(self.transcribe_pending_desktop(id, state));
+                }
+                Effect::TranscribeAllPending => {
+                    let ids: Vec<Uuid> = state
+                        .pending_recordings
+                        .iter()
+                        .filter(|rec| {
+                            matches!(
+                                rec.status,
+                                PendingRecordingStatus::Pending | PendingRecordingStatus::Failed
+                            )
+                        })
+                        .map(|rec| rec.id)
+                        .collect();
+                    for id in ids {
+                        queue.extend(self.transcribe_pending_desktop(id, state));
+                    }
+                }
+                Effect::MarkPendingTranscribed { id, transcript_id } => {
+                    if let Some(store) = &self.store {
+                        let _ = store.set_pending_recording_status(
+                            id,
+                            PendingRecordingStatus::Transcribed,
+                            Some(transcript_id),
+                            None,
+                            None,
+                        );
+                    }
+                    state.on_pending_loaded(self.pending_list());
+                }
+                Effect::RevealPending { path } => {
+                    if let Err(err) = crate::desktop::reveal::reveal_in_folder(&path) {
+                        state.set_status(format!("Could not reveal file: {err}"), true);
+                    }
+                }
+                Effect::DeletePending { id } => {
+                    if state.playing_pending == Some(id) {
+                        self.playback_command(None, PlaybackCommand::Stop);
+                        state.playing_pending = None;
+                    }
+                    if let Some(store) = &self.store {
+                        match store.delete_pending_recording(id) {
+                            Ok(Some(rec)) => {
+                                for part in rec.parts {
+                                    let _ = std::fs::remove_file(part.path);
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(err) => {
+                                state.set_status(
+                                    format!("Could not delete saved recording: {err}"),
+                                    true,
+                                );
+                            }
+                        }
+                    }
+                    state.on_pending_loaded(self.pending_list());
                 }
                 // M15.7: one bounded FTS5 query on the UI thread (measured at
                 // ~12 ms for 10k segments on this VPS), debounced by the state
@@ -1585,6 +1669,7 @@ impl Runtime {
                         .map(|measurement| measurement.budget())
                         .unwrap_or_else(PromptBudget::unmeasured);
                     state.on_settings_saved(result);
+                    state.after_recording = self.settings.recording.after_recording;
                     // The budget changed; the plan shown must follow. The form's
                     // text fields are not touched here — their own save path
                     // owns them.
@@ -2580,9 +2665,13 @@ impl Runtime {
                     state.set_status(warnings.join(" · "), false);
                 }
                 self.session = Some(session);
-                // M7: live partials ride the session just opened (best-effort —
-                // a recording without them is still a working recording).
-                self.start_live();
+                // M7/M28: live partials ride the session just opened, except in
+                // SaveForLater mode where we skip inference to save battery/CPU.
+                if self.settings.recording.after_recording == AfterRecording::SaveForLater {
+                    tracing::info!("after_recording=save_for_later: skipping live transcription");
+                } else {
+                    self.start_live();
+                }
             }
             Err(err) => state.record_failed(err.to_string()),
         }
@@ -3004,18 +3093,143 @@ impl Runtime {
         if self.live.take().is_some() {
             tracing::info!("live transcription: recording stopped — provisional content discarded");
         }
-        let keep = self.settings.storage.keep_audio;
-        match self.finalize_capture(title, keep, state) {
-            Ok(Some(paths)) => state.on_recording_stopped_parts(paths, keep),
-            Ok(None) => {
-                state.record_failed("no recording in progress".to_string());
-                Vec::new()
+        if self.settings.recording.after_recording == AfterRecording::SaveForLater {
+            match self.finalize_capture(title, true, state) {
+                Ok(Some(paths)) => {
+                    let total_parts = paths.len() as u32;
+                    let mut parts = Vec::with_capacity(paths.len());
+                    let mut total_ms: i64 = 0;
+                    let mut total_bytes: u64 = 0;
+                    for (idx, mut path) in paths.into_iter().enumerate() {
+                        let wav_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                        let duration_ms = suramak_core::decode::probe_duration_ms(&path)
+                            .map(|ms| ms as i64)
+                            .unwrap_or_else(|| {
+                                wav_bytes.saturating_sub(44).saturating_mul(1_000) as i64 / 32_000
+                            });
+                        let mut bytes = wav_bytes;
+                        if self.settings.recording.compress_saved_audio {
+                            match suramak_core::opus_encode::compress_wav_to_opus(&path) {
+                                Ok((opus_path, opus_bytes)) => {
+                                    path = opus_path;
+                                    bytes = opus_bytes;
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        "could not compress saved recording {}: {err}; keeping WAV",
+                                        path.display()
+                                    );
+                                }
+                            }
+                        }
+                        total_ms = total_ms.saturating_add(duration_ms);
+                        total_bytes = total_bytes.saturating_add(bytes);
+                        parts.push(PendingRecordingPart {
+                            path,
+                            duration_ms,
+                            bytes,
+                            part_index: (idx + 1) as u32,
+                            part_count: total_parts,
+                        });
+                    }
+                    let rec = PendingRecording {
+                        id: Uuid::new_v4(),
+                        title: title.to_string(),
+                        created_at: chrono::Utc::now(),
+                        duration_ms: total_ms,
+                        bytes: total_bytes,
+                        parts,
+                        status: PendingRecordingStatus::Pending,
+                        stop_reason: Some("user".to_string()),
+                        note: String::new(),
+                        transcript_id: None,
+                        session_id: None,
+                    };
+                    if let Some(store) = &self.store {
+                        if let Err(err) = store.insert_pending_recording(&rec) {
+                            state.record_failed(format!("could not save recording: {err}"));
+                            return Vec::new();
+                        }
+                    }
+                    state.on_pending_loaded(self.pending_list());
+                    state.on_recording_saved_for_later(title);
+                    Vec::new()
+                }
+                Ok(None) => {
+                    state.record_failed("no recording in progress".to_string());
+                    Vec::new()
+                }
+                Err(message) => {
+                    state.record_failed(message);
+                    Vec::new()
+                }
             }
-            Err(message) => {
-                state.record_failed(message);
-                Vec::new()
+        } else {
+            let keep = self.settings.storage.keep_audio;
+            match self.finalize_capture(title, keep, state) {
+                Ok(Some(paths)) => state.on_recording_stopped_parts(paths, keep),
+                Ok(None) => {
+                    state.record_failed("no recording in progress".to_string());
+                    Vec::new()
+                }
+                Err(message) => {
+                    state.record_failed(message);
+                    Vec::new()
+                }
             }
         }
+    }
+
+    /// M28: lists pending (untranscribed) recordings from the store.
+    fn pending_list(&self) -> Vec<PendingRecording> {
+        self.store
+            .as_ref()
+            .and_then(|store| store.list_pending_recordings().ok())
+            .unwrap_or_default()
+    }
+
+    /// M28: queues one saved recording's WAV part(s) through the existing import queue.
+    fn transcribe_pending_desktop(&mut self, id: Uuid, state: &mut AppState) -> Vec<Effect> {
+        let Some(store) = &self.store else {
+            state.set_status("library database unavailable".to_string(), true);
+            return Vec::new();
+        };
+        let rec = match store.get_pending_recording(id) {
+            Ok(rec) => rec,
+            Err(err) => {
+                state.set_status(format!("saved recording unavailable: {err}"), true);
+                return Vec::new();
+            }
+        };
+        let paths: Vec<PathBuf> = rec.parts.iter().map(|part| part.path.clone()).collect();
+        if paths.is_empty() || paths.iter().any(|p| !p.is_file()) {
+            let _ = store.set_pending_recording_status(
+                id,
+                PendingRecordingStatus::Failed,
+                None,
+                None,
+                Some("audio file is missing"),
+            );
+            state.on_pending_loaded(self.pending_list());
+            state.set_status("saved recording audio file is missing".to_string(), true);
+            return Vec::new();
+        }
+        let _ = store.set_pending_recording_status(
+            id,
+            PendingRecordingStatus::Queued,
+            None,
+            None,
+            None,
+        );
+        let part_count = paths.len() as u32;
+        for path in &paths {
+            state.pending_job_map.insert(path.clone(), (id, part_count));
+            if !self.settings.storage.keep_audio {
+                state.pending_recording_cleanup.push(path.clone());
+            }
+        }
+        state.on_pending_loaded(self.pending_list());
+        state.begin_imports(paths)
     }
 
     /// Stops the capture session (if one is live) and writes the mixed wav:

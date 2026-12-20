@@ -1828,6 +1828,10 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 // The settings screen opens on the persisted values (M3).
                 shell.app.settings_form = runtime.settings_form();
+                shell.app.after_recording = runtime.after_recording();
+                if self.smoke.is_none() && !runtime.first_run_seen() {
+                    shell.app.open_first_run(runtime.after_recording());
+                }
                 // M16B: seed the HUD's settings/permission snapshot before the
                 // first frame (the section reads them, the card needs them).
                 shell

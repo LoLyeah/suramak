@@ -398,20 +398,43 @@ fn recording_body(
         },
     );
 
-    // ---- live provisional transcript (M7) ------------------------------------
-    draw_provisional(
-        ui,
-        tokens,
-        motion,
-        left,
-        right,
-        rect,
-        controls_top + 64.0,
-        provisional,
-        arrivals,
-        provisional_skipped,
-        stopping,
-    );
+    // ---- live provisional transcript (M7) / audio-only notice (M28) ---------
+    if state.after_recording == suramak_core::settings::AfterRecording::SaveForLater {
+        let height = (rect.bottom() - 14.0 - (controls_top + 64.0)).min(88.0);
+        if height >= 48.0 {
+            let card =
+                Rect::from_min_size(pos2(left, controls_top + 64.0), vec2(right - left, height));
+            paint_card(&painter, card, tokens);
+            painter.text(
+                pos2(card.left() + 18.0, card.top() + 16.0),
+                Align2::LEFT_TOP,
+                "Save for later — audio only",
+                FontId::new(12.0, FontFamily::Proportional),
+                tokens.ink,
+            );
+            painter.text(
+                pos2(card.left() + 18.0, card.top() + 38.0),
+                Align2::LEFT_TOP,
+                "Live transcription is paused to save battery and CPU. Click Stop to save this recording to your library.",
+                FontId::new(11.0, FontFamily::Proportional),
+                tokens.ink_soft,
+            );
+        }
+    } else {
+        draw_provisional(
+            ui,
+            tokens,
+            motion,
+            left,
+            right,
+            rect,
+            controls_top + 64.0,
+            provisional,
+            arrivals,
+            provisional_skipped,
+            stopping,
+        );
+    }
 }
 
 /// The live transcript card: clearly labeled **provisional**, auto-scrolling as

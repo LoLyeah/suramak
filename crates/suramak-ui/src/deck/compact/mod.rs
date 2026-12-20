@@ -42,8 +42,8 @@ pub use model::{
     CompactApp, CompactEditor, CompactExportFormat, CompactRoute, CompactSetting, CompactSettings,
     CompactSpeakers, CrashBanner, DiagnosticsView, DownloadState, DownloadView, ExportPhase,
     ExportSession, FlingProbe, Insets, JobView, LastJobLine, LibraryFacets, LibraryHit, LibraryRow,
-    ModelRow, ModelState, SegmentEdit, Sheet, SpeakerSheetState, TurnScope, TurnStripState,
-    UndoToast, VoiceNoteView, WatchView, UNDO_TOAST_SECS,
+    ModelRow, ModelState, PendingRecordingRow, SegmentEdit, Sheet, SpeakerSheetState, TurnScope,
+    TurnStripState, UndoToast, VoiceNoteView, WatchView, UNDO_TOAST_SECS,
 };
 
 /// Paints one frame of the compact app and returns everything the host must do.
@@ -173,6 +173,10 @@ pub fn ui(ctx: &egui::Context, state: &mut CompactApp) -> Vec<CompactAction> {
             chrome::sheet_sized(&mut sheet_ui, &tokens, screen, slide, 600.0)
         } else if sheet == Sheet::Session {
             chrome::sheet_sized(&mut sheet_ui, &tokens, screen, slide, 560.0)
+        } else if sheet == Sheet::Onboarding {
+            chrome::sheet_sized(&mut sheet_ui, &tokens, screen, slide, 520.0)
+        } else if sheet == Sheet::PendingRecording {
+            chrome::sheet_sized(&mut sheet_ui, &tokens, screen, slide, 400.0)
         } else {
             chrome::sheet(&mut sheet_ui, &tokens, screen, slide)
         };
@@ -237,16 +241,38 @@ pub fn ui(ctx: &egui::Context, state: &mut CompactApp) -> Vec<CompactAction> {
                 None => {}
             },
             Sheet::Onboarding => {
-                let choice = onboarding::sheet(&mut sheet_ui, &tokens, &motion, sheet_rect);
+                let choice = onboarding::sheet(
+                    &mut sheet_ui,
+                    &tokens,
+                    &motion,
+                    &mut state.onboarding_mode,
+                    sheet_rect,
+                );
                 match choice {
                     onboarding::OnboardingChoice::Start => {
+                        let mode = state.onboarding_mode;
+                        state.apply_setting(CompactSetting::AfterRecording(mode));
+                        actions.push(CompactAction::Setting(CompactSetting::AfterRecording(mode)));
                         actions.push(state.finish_onboarding(now, false));
                     }
                     onboarding::OnboardingChoice::Skip => {
+                        let mode = state.onboarding_mode;
+                        state.apply_setting(CompactSetting::AfterRecording(mode));
+                        actions.push(CompactAction::Setting(CompactSetting::AfterRecording(mode)));
                         actions.push(state.finish_onboarding(now, true));
                     }
                     onboarding::OnboardingChoice::None => {}
                 }
+            }
+            Sheet::PendingRecording => {
+                actions.extend(library::pending_recording_sheet(
+                    &mut sheet_ui,
+                    &tokens,
+                    &motion,
+                    state,
+                    now,
+                    sheet_rect,
+                ));
             }
             Sheet::VoiceNote => {
                 let choice = state.voice_note.as_mut().and_then(|view| {

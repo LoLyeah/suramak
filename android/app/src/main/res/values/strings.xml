@@ -85,6 +85,7 @@
     <string name="mic_doze_body">Doze is active — the foreground service keeps recording.</string>
     <string name="mic_saved_title">%1$s saved</string>
     <string name="mic_saved_queued">%1$s Saved and queued for transcription.</string>
+    <string name="mic_saved_for_later">%1$s Saved for later. Open Suramak to review or transcribe.</string>
     <string name="mic_saved">%1$s Saved.</string>
     <string name="mic_saved_empty">%1$s Nothing was captured.</string>
     <string name="mic_permission_title">Microphone permission is off</string>

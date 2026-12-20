@@ -27,7 +27,7 @@ use suramak_core::device::DeviceProfile;
 use suramak_core::diarization::{speaker_for_segments, SpeakerHistory, TimeRange};
 use suramak_core::export::ExportSpeakers;
 use suramak_core::notes::{generate_notes, NotePreset};
-use suramak_core::settings::{LangMode, PolishSettings, Settings};
+use suramak_core::settings::{AfterRecording, LangMode, PolishSettings, Settings};
 use suramak_core::store::Store;
 use suramak_ui::deck::compact::{
     CompactAction, CompactApp, CompactExportFormat, CompactRoute, CompactSetting, CompactSettings,
@@ -132,6 +132,18 @@ impl CompactHost {
             .unwrap_or(0)
     }
 
+    /// M28: how many untranscribed recordings are waiting in `pending_recordings`.
+    pub fn stored_pending_count(&self) -> usize {
+        let Ok(inner) = self.inner.lock() else {
+            return 0;
+        };
+        Store::open(&inner.dirs.db_path)
+            .ok()
+            .and_then(|store| store.list_pending_recordings().ok())
+            .map(|items| items.len())
+            .unwrap_or(0)
+    }
+
     /// Runs `f` against the one app state (the Android shell draws it directly;
     /// the JNI ops mutate the same object, so the phone never has two routes).
     pub fn with_app<R>(&self, f: impl FnOnce(&mut CompactApp) -> R) -> Option<R> {
@@ -218,6 +230,7 @@ impl CompactHost {
             "remove_speaker_label" => inner.remove_speaker_label(&value),
             "clear_speakers" => inner.clear_speakers(),
             "undo_speakers" => inner.undo_speakers(),
+            "delete_pending_recording" => inner.delete_pending_recording(&value),
             "quit" => inner.quit(),
             "version" => json!({ "ok": true, "version": env!("CARGO_PKG_VERSION") }).to_string(),
             other => error(&format!("unknown op '{other}'")),
@@ -277,8 +290,10 @@ impl Inner {
                             )
                         })
                         .collect();
+                    let pending = store.list_pending_recordings().unwrap_or_default();
                     self.app.set_library_with_sessions(items, identities);
                     self.app.set_library_facets(facets);
+                    self.app.set_pending_recordings(pending);
                 }
                 Err(err) => self.app.set_library_error(err.to_string()),
             },
@@ -369,6 +384,7 @@ impl Inner {
                 Some(Sheet::TurnStrip) => "turn_strip",
                 Some(Sheet::Notes) => "notes",
                 Some(Sheet::Session) => "session",
+                Some(Sheet::PendingRecording) => "pending_recording",
                 None => "none",
             },
             "status": self.app.status.as_ref().map(|(text, error)| json!({"text": text, "error": error})),
@@ -397,6 +413,11 @@ impl Inner {
             "speaker_button": self.app.speakers_button_label(),
             "export_speakers": self.app.export_speakers,
             "first_run_seen": self.app.first_run_seen,
+            "after_recording": self.app.settings.after_recording.as_str(),
+            "auto_transcribe_charging": self.app.settings.auto_transcribe_charging,
+            "compress_saved_audio": self.app.settings.compress_saved_audio,
+            "language": self.app.settings.language,
+            "pending_recordings": self.app.pending_recordings.len(),
             "recording": self.app.recording,
             "model_id": self.app.settings.model_id,
             "model_label": model_label,
@@ -634,6 +655,27 @@ impl Inner {
                 self.app
                     .apply_setting(CompactSetting::WatchEnabled(enabled));
             }
+            "after_recording" => {
+                let raw = value
+                    .get("value")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let mode = AfterRecording::parse(raw).unwrap_or(AfterRecording::TranscribeNow);
+                settings.recording.after_recording = mode;
+                self.app.apply_setting(CompactSetting::AfterRecording(mode));
+            }
+            "auto_transcribe_charging" => {
+                let enabled = value.get("value").and_then(Value::as_bool).unwrap_or(false);
+                settings.recording.auto_transcribe_charging = enabled;
+                self.app
+                    .apply_setting(CompactSetting::AutoTranscribeCharging(enabled));
+            }
+            "compress_saved_audio" => {
+                let enabled = value.get("value").and_then(Value::as_bool).unwrap_or(false);
+                settings.recording.compress_saved_audio = enabled;
+                self.app
+                    .apply_setting(CompactSetting::CompressSavedAudio(enabled));
+            }
             other => return error(&format!("unknown setting '{other}'")),
         }
         if let Err(err) = settings.save(&self.settings_path) {
@@ -837,6 +879,30 @@ impl Inner {
     }
 
     // ---- M23A: manual speaker tagging ------------------------------------
+
+    fn delete_pending_recording(&mut self, value: &Value) -> String {
+        let raw_id = value
+            .get("recording_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let Ok(id) = uuid::Uuid::parse_str(raw_id) else {
+            return error("invalid recording_id");
+        };
+        match Store::open(&self.dirs.db_path) {
+            Ok(store) => match store.delete_pending_recording(id) {
+                Ok(Some(rec)) => {
+                    for part in rec.parts {
+                        let _ = std::fs::remove_file(part.path);
+                    }
+                    self.reload_library();
+                    self.snapshot()
+                }
+                Ok(None) => self.snapshot(),
+                Err(err) => error(&err.to_string()),
+            },
+            Err(err) => error(&err.to_string()),
+        }
+    }
 
     fn current_transcript_id(&self) -> Option<uuid::Uuid> {
         self.app.editor.as_ref().map(|editor| editor.transcript.id)
@@ -1509,6 +1575,9 @@ fn compact_settings(settings: &Settings) -> CompactSettings {
         },
         appearance: settings.ui.appearance,
         keep_audio: settings.storage.keep_audio,
+        after_recording: settings.recording.after_recording,
+        auto_transcribe_charging: settings.recording.auto_transcribe_charging,
+        compress_saved_audio: settings.recording.compress_saved_audio,
     }
 }
 

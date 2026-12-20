@@ -235,6 +235,34 @@ impl CompactPlaybackBridge {
         }
     }
 
+    /// M28: plays a standalone WAV file (for previewing a saved recording).
+    pub fn play_file(&mut self, path: PathBuf) -> Result<(), String> {
+        let needs_open = self
+            .active
+            .as_ref()
+            .is_none_or(|(open_path, _)| open_path != &path);
+        if needs_open {
+            if let Some((_, old)) = self.active.take() {
+                let _ = old.send(Command::Stop);
+            }
+            let engine = self.factory.start(path.clone())?;
+            self.active = Some((path, engine));
+        }
+        if let Some((_, engine)) = &self.active {
+            engine.send(Command::Play { from_ms: 0 })?;
+        }
+        self.playing = true;
+        Ok(())
+    }
+
+    /// M28: stops standalone preview playback.
+    pub fn stop_file(&mut self) {
+        if let Some((_, engine)) = self.active.take() {
+            let _ = engine.send(Command::Stop);
+        }
+        self.playing = false;
+    }
+
     /// Releases the audio engine when the Android Activity pauses or resumes
     /// from background so audio focus / Oboe streams never leak.
     pub fn on_lifecycle_pause(&mut self, app: Option<&mut CompactApp>) {

@@ -1,6 +1,6 @@
 # M15–M18 — Post-launch milestone plans
 
-Status: owner-review draft (2026-10-19). No workorder is cut from this document until approved slice by slice.
+Status: **MOSTLY COMPLETED / SUPERSEDED AS ACTIVE ROADMAP (as of `v0.10.0`, 2026-12-20).** M15 (closed), M16.1–3/5–7, M17.2–4, and M18.1/2-PNG/4 shipped; M16.4 chunk-only VAD hit STOP (`docs/reports/M16d1-vad-join-gate.md`) and M18.3 acoustic events remains on Hold (`docs/reports/M18c-acoustic-events-gate.md`). Remaining follow-ups and open gates are consolidated in `docs/PLAN-M28-M31.md`.
 Provenance: drafted by **openai/gpt-6.1-sol** (OpenRouter) at the owner's request from the verified competitive research (2026-10-19: drafted by an agy teamwork run, salvaged and verified by Hermes — the research itself is kept out of the repo by owner request) and grounded/edited by Hermes against the live repo. M13 Android and M14 Windows remain the owner-approved launches; their research-derived refinements live as addenda in their own plan docs.
 
 ## Decision

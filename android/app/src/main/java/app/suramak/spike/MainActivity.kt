@@ -330,6 +330,10 @@ class MainActivity : GameActivity() {
         const val ACTION_COMPACT_QUIT = "app.suramak.action.COMPACT_QUIT"
         const val ACTION_COMPACT_FINISH = "app.suramak.action.COMPACT_FINISH"
         const val ACTION_COMPACT_SHARE_CRASH = "app.suramak.action.COMPACT_SHARE_CRASH"
+        const val ACTION_COMPACT_TRANSCRIBE_PENDING = "app.suramak.action.COMPACT_TRANSCRIBE_PENDING"
+        const val ACTION_COMPACT_TRANSCRIBE_ALL_PENDING = "app.suramak.action.COMPACT_TRANSCRIBE_ALL_PENDING"
+        const val ACTION_COMPACT_SHARE_AUDIO = "app.suramak.action.COMPACT_SHARE_AUDIO"
+        const val ACTION_COMPACT_SYNC_CHARGING_BATCH = "app.suramak.action.COMPACT_SYNC_CHARGING_BATCH"
 
         /** M22B — the micro-sheet's two answers, from the compact shell. */
         const val ACTION_VOICE_NOTE_ACCEPT = "app.suramak.action.VOICE_NOTE_ACCEPT"
@@ -365,6 +369,9 @@ class MainActivity : GameActivity() {
         private const val EXTRA_SPEAKERS = "speakers"
         private const val EXTRA_MODEL = "model"
         private const val EXTRA_LANGUAGE = "language"
+        private const val EXTRA_RECORDING_ID = "recording_id"
+        private const val EXTRA_PATH = "path"
+        private const val EXTRA_TITLE = "title"
         private const val EXTRA_SENDER = "app.suramak.extra.SENDER"
 
         /** M13e — the POST_NOTIFICATIONS request code. */
@@ -453,6 +460,7 @@ class MainActivity : GameActivity() {
             null
         }
         micStatus?.let { showRecoveredRecording(it) }
+        TranscriptionJobService.syncChargingBatch(this)
         requestNotificationPermission()
         handleLaunchIntent(intent)
         offerRecovery()
@@ -521,6 +529,7 @@ class MainActivity : GameActivity() {
         // M13g3: the compact surface reads the host's status; there is no
         // second Kotlin record bar to refresh.
         logToRust("mic: status is owned by the compact host")
+        TranscriptionJobService.syncChargingBatch(this)
         // A crash recorded by Rust while the surface was dead only becomes
         // readable here if the overlay missed it.
         showCrashOverlayIfPresent("resume", force = false)
@@ -661,6 +670,18 @@ class MainActivity : GameActivity() {
             ACTION_COMPACT_QUIT -> quitApp()
             ACTION_COMPACT_FINISH -> finishAndRemoveTask()
             ACTION_COMPACT_SHARE_CRASH -> shareCrashLog()
+            ACTION_COMPACT_TRANSCRIBE_PENDING -> transcribePendingFromCompact(
+                intent.getStringExtra(EXTRA_RECORDING_ID).orEmpty(),
+                intent.getStringExtra(EXTRA_LANGUAGE) ?: "auto",
+            )
+            ACTION_COMPACT_TRANSCRIBE_ALL_PENDING -> transcribeAllPendingFromCompact(
+                intent.getStringExtra(EXTRA_LANGUAGE) ?: "auto",
+            )
+            ACTION_COMPACT_SHARE_AUDIO -> shareAudioFromCompact(
+                intent.getStringExtra(EXTRA_PATH).orEmpty(),
+                intent.getStringExtra(EXTRA_TITLE).orEmpty(),
+            )
+            ACTION_COMPACT_SYNC_CHARGING_BATCH -> TranscriptionJobService.syncChargingBatch(this)
             ACTION_VOICE_NOTE_ACCEPT -> acceptVoiceNote(
                 intent.getStringExtra(EXTRA_LANGUAGE).orEmpty(),
             )
@@ -1624,6 +1645,75 @@ class MainActivity : GameActivity() {
      * device with no share target must leave the banner usable, so each failure
      * becomes a toast plus a line in the event ring rather than an exception.
      */
+    private fun transcribePendingFromCompact(recordingId: String, language: String) {
+        if (recordingId.isEmpty()) return
+        val model = ModelChoice.forJob(this, language)
+        if (model == null) {
+            Toast.makeText(this, getString(R.string.transcribe_no_model_body), Toast.LENGTH_LONG)
+                .show()
+            logToRust("pending: no installed model to transcribe $recordingId")
+            return
+        }
+        val reply = TranscribeBridge.transcribePending(recordingId, model, language)
+        if (reply.optBoolean("ok", false)) {
+            TranscriptionJobService.resumePending(this)
+            logToRust("pending: queued $recordingId ($language, $model)")
+        } else {
+            val reason = reply.optString("refused")
+                .ifEmpty { reply.optString("error") }
+                .ifEmpty { getString(R.string.transcribe_failed_body) }
+            Toast.makeText(this, reason, Toast.LENGTH_LONG).show()
+            logToRust("pending: refused $recordingId — $reason")
+        }
+    }
+
+    private fun transcribeAllPendingFromCompact(language: String) {
+        val model = ModelChoice.forJob(this, language)
+        if (model == null) {
+            Toast.makeText(this, getString(R.string.transcribe_no_model_body), Toast.LENGTH_LONG)
+                .show()
+            logToRust("pending: no installed model to transcribe all")
+            return
+        }
+        val reply = TranscribeBridge.transcribeAllPending(model, language)
+        if (reply.optBoolean("ok", false)) {
+            TranscriptionJobService.resumePending(this)
+            logToRust("pending: queued all (${reply.optInt("parts", 0)} part(s), $language, $model)")
+        } else {
+            val reason = reply.optString("refused")
+                .ifEmpty { reply.optString("error") }
+                .ifEmpty { getString(R.string.transcribe_failed_body) }
+            Toast.makeText(this, reason, Toast.LENGTH_LONG).show()
+            logToRust("pending: refused transcribe all — $reason")
+        }
+    }
+
+    private fun shareAudioFromCompact(path: String, title: String) {
+        if (path.isEmpty()) return
+        val file = java.io.File(path)
+        if (!file.isFile) {
+            Toast.makeText(this, "Audio file is missing", Toast.LENGTH_LONG).show()
+            return
+        }
+        try {
+            val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+            val send = Intent(Intent.ACTION_SEND).apply {
+                type = if (file.name.endsWith(".opus", ignoreCase = true)) {
+                    "audio/ogg"
+                } else {
+                    "audio/wav"
+                }
+                putExtra(Intent.EXTRA_STREAM, uri)
+                if (title.isNotEmpty()) putExtra(Intent.EXTRA_SUBJECT, title)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(Intent.createChooser(send, title.ifEmpty { "Share recording" }))
+        } catch (t: Throwable) {
+            Toast.makeText(this, "Could not share audio: ${t.message}", Toast.LENGTH_LONG).show()
+            logToRust("pending: share failed — ${t.message}")
+        }
+    }
+
     private fun shareCrashLog() {
         val file = CrashFiles.shareableFile(this)
         if (file == null) {

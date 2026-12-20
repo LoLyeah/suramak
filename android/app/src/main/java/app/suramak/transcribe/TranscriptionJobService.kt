@@ -120,6 +120,7 @@ class TranscriptionJobService : JobService() {
         val uris = sharedUris(params)
         val mode = params.extras.getString(KEY_MODE) ?: MODE_IMPORT
         val resume = mode == MODE_RESUME
+        val chargingBatch = mode == MODE_CHARGING_BATCH
         val kind = params.extras.getString(KEY_KIND).orEmpty()
         voiceNote = kind == KIND_VOICE_NOTE
         voiceNoteSender = params.extras.getString(KEY_SENDER)?.takeIf { it.isNotEmpty() }
@@ -127,6 +128,20 @@ class TranscriptionJobService : JobService() {
         openTranscribeReply = params.extras.getString(KEY_REPLY)?.takeIf { it.isNotEmpty() }
         openTranscribeReplied = false
         openTranscribeKey = null
+
+        if (chargingBatch) {
+            val model = ModelChoice.forJob(this, language) ?: return false
+            val queued = TranscribeBridge.chargingBatch(model, language)
+            if (!queued.optBoolean("ok", false) || queued.optInt("parts", 0) <= 0) {
+                return false
+            }
+            doneBaseline = TranscribeBridge.status().optInt("done", 0)
+            promoteToForeground(getString(R.string.transcribe_starting), 0, 0, null)
+            acquireWakeLock()
+            worker = Thread({ runJob(emptyList(), model, language) }, "suramak-transcribe-charging")
+                .also { it.start() }
+            return true
+        }
 
         if (!resume && uris.isEmpty()) {
             // Nothing to import and nothing to resume: a replaced job's echo.
@@ -678,6 +693,8 @@ class TranscriptionJobService : JobService() {
         private const val TAG = "SuramakTranscribe"
         /** Distinct job ids: JobScheduler replaces a job with the same id. */
         private val NEXT_JOB_ID = java.util.concurrent.atomic.AtomicInteger(4200)
+        /** Fixed job id for charging-only batch transcription (outside NEXT_JOB_ID). */
+        private const val CHARGING_BATCH_JOB_ID = 4199
         private val NEXT_NOTIFICATION_ID = java.util.concurrent.atomic.AtomicInteger(4201)
         private const val KEY_URIS = "uris"
         private const val KEY_LANGUAGE = "language"
@@ -688,6 +705,7 @@ class TranscriptionJobService : JobService() {
         private const val KEY_REPLY = "reply"
         private const val MODE_IMPORT = "import"
         private const val MODE_RESUME = "resume"
+        private const val MODE_CHARGING_BATCH = "charging_batch"
         /** M22B: this job came from a share intent's voice note. */
         const val KIND_VOICE_NOTE = "voice_note"
         /** M24C: this job came from an Open Transcribe request. */
@@ -825,6 +843,66 @@ class TranscriptionJobService : JobService() {
             val job = request(context, Bundle(), extras) ?: return false
             val scheduler = context.getSystemService(JobScheduler::class.java) ?: return false
             return scheduler.schedule(job) == JobScheduler.RESULT_SUCCESS
+        }
+
+        /**
+         * M28 follow-up: builds the charging-only batch job request.
+         * Never sets `setExpedited` or `setOverrideDeadline`, which are mutually
+         * exclusive with charging constraints on API 31+.
+         */
+        private fun chargingBatchRequest(context: Context, language: String): JobInfo? {
+            val extras = PersistableBundle().apply {
+                putString(KEY_MODE, MODE_CHARGING_BATCH)
+                putString(KEY_LANGUAGE, language)
+            }
+            val builder = JobInfo.Builder(
+                CHARGING_BATCH_JOB_ID,
+                ComponentName(context, TranscriptionJobService::class.java),
+            )
+                .setRequiresCharging(true)
+                .setRequiresBatteryNotLow(true)
+                .setPersisted(false)
+                .setExtras(extras)
+            return try {
+                builder.build()
+            } catch (error: IllegalArgumentException) {
+                Log.w(TAG, "charging batch job rejected — ${error.message}")
+                null
+            }
+        }
+
+        /** Dry-run validator for the charging batch request (mirrors [validateRequest]). */
+        fun validateChargingBatchRequest(context: Context): String =
+            if (chargingBatchRequest(context, "auto") != null) "ok" else "rejected"
+
+        fun scheduleChargingBatch(context: Context, language: String = "auto"): Boolean {
+            val job = chargingBatchRequest(context, language) ?: return false
+            val scheduler = context.getSystemService(JobScheduler::class.java) ?: return false
+            return scheduler.schedule(job) == JobScheduler.RESULT_SUCCESS
+        }
+
+        fun cancelChargingBatch(context: Context) {
+            try {
+                context.getSystemService(JobScheduler::class.java)?.cancel(CHARGING_BATCH_JOB_ID)
+            } catch (t: Throwable) {
+                Log.w(TAG, "could not cancel charging batch job", t)
+            }
+        }
+
+        /** Reconciles the scheduled charging job with settings, model availability, and pending rows. */
+        fun syncChargingBatch(context: Context) {
+            TranscribeBridge.init(context)
+            val plan = TranscribeBridge.chargingBatchPlan()
+            if (plan.optBoolean("schedule", false)) {
+                val language = plan.optString("language").ifEmpty { "auto" }
+                if (ModelChoice.forJob(context, language) != null) {
+                    scheduleChargingBatch(context, language)
+                } else {
+                    cancelChargingBatch(context)
+                }
+            } else {
+                cancelChargingBatch(context)
+            }
         }
     }
 }

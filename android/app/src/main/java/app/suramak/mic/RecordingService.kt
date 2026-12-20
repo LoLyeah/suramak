@@ -25,6 +25,7 @@ import app.suramak.transcribe.ModelChoice
 import app.suramak.transcribe.Notify
 import app.suramak.transcribe.TranscribeBridge
 import app.suramak.transcribe.TranscriptionJobService
+import app.suramak.ui.UiBridge
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -121,19 +122,27 @@ class RecordingService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
-        val model = ModelChoice.forJob(this, "auto")
-        if (model == null) {
-            Notify.show(
-                this,
-                Notify.STATUS_ID,
-                Notify.micStatus(
+        val uiState = runCatching { UiBridge.route() }.getOrNull()
+        val mode = uiState?.optString("after_recording")?.takeIf { it.isNotEmpty() }
+            ?: "transcribe_now"
+        val saveForLater = mode == "save_for_later"
+        val language = uiState?.optString("language")?.takeIf { it.isNotEmpty() } ?: "auto"
+        val model = if (saveForLater) {
+            ""
+        } else {
+            ModelChoice.forJob(this, language) ?: run {
+                Notify.show(
                     this,
-                    getString(R.string.transcribe_no_model_title),
-                    getString(R.string.transcribe_no_model_body),
-                ),
-            )
-            stopSelf()
-            return START_NOT_STICKY
+                    Notify.STATUS_ID,
+                    Notify.micStatus(
+                        this,
+                        getString(R.string.transcribe_no_model_title),
+                        getString(R.string.transcribe_no_model_body),
+                    ),
+                )
+                stopSelf()
+                return START_NOT_STICKY
+            }
         }
 
         val stamp = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date())
@@ -195,7 +204,8 @@ class RecordingService : Service() {
             permission = true,
             title = currentTitle,
             model = model,
-            language = "auto",
+            language = language,
+            mode = mode,
         )
         if (!reply.optBoolean("ok", false)) {
             val reason = reply.optString("refused").ifEmpty {
@@ -258,6 +268,7 @@ class RecordingService : Service() {
         val stopped = reply.optJSONObject("last_stop")
         val title = stopped?.optString("title")?.takeIf { it.isNotEmpty() } ?: currentTitle
         val handed = stopped?.optBoolean("handed_off") == true
+        val savedForLater = stopped?.optBoolean("saved_for_later") == true
         val frames = stopped?.optLong("frames", 0) ?: 0
         val reasonText = reasonText(reason)
         val note = stopped?.optString("note").orEmpty()
@@ -266,6 +277,7 @@ class RecordingService : Service() {
             // M25B2: the 12-part ceiling is a named refusal; show its sentence
             // rather than hiding it behind "saved".
             note.contains("session_too_long") -> note
+            savedForLater -> getString(R.string.mic_saved_for_later, reasonText)
             handed -> getString(R.string.mic_saved_queued, reasonText)
             else -> getString(R.string.mic_saved, reasonText)
         }
@@ -274,10 +286,13 @@ class RecordingService : Service() {
             Notify.STATUS_ID,
             Notify.micStatus(this, getString(R.string.mic_saved_title, title), body),
         )
-        if (handed) {
+        if (handed && !savedForLater) {
             // The WAV is already a queued job in the M13E host; this is the
             // exact pump the import path uses after `import_done`.
             TranscriptionJobService.resumePending(this)
+        } else if (savedForLater && frames > 0L) {
+            // M28 follow-up: arm or disarm the charging-only batch job.
+            TranscriptionJobService.syncChargingBatch(this)
         }
     }
 

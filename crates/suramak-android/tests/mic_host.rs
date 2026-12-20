@@ -462,6 +462,8 @@ fn a_killed_take_replays_repairs_and_adopts_once() {
             frames: 0,
             bytes: 0,
             handed_off: false,
+            save_for_later: false,
+            deferred: false,
             note: String::new(),
         })
         .unwrap();
@@ -842,5 +844,171 @@ fn a_take_that_hits_the_part_ceiling_keeps_every_part_and_says_why() {
         let bytes = std::fs::metadata(path).unwrap().len();
         assert!(bytes > 44, "{} must hold audio", path.display());
     }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+// ---------------------------------------------------------------------------
+// M28: Record first, transcribe later
+// ---------------------------------------------------------------------------
+
+#[test]
+fn save_for_later_starts_without_model_and_persists_without_handoff() {
+    let root = root("save-for-later");
+    let mic_dirs = MicDirs::under(&root);
+    // Deliberately leave `models_dir` empty — SaveForLater must NOT require a model.
+    std::fs::create_dir_all(&mic_dirs.models_dir).unwrap();
+    let log = Arc::new(InboxLog::default());
+    let samples = sine(16_000, 0.5, 220.0);
+    let spawner = writer_spawner(samples, 48_000);
+    let host = MicHost::with_parts(mic_dirs.clone(), spawner, log_inbox(Arc::clone(&log)));
+
+    host.start_with_mode(
+        true,
+        true,
+        "Deferred take",
+        "",
+        "auto",
+        suramak_core::settings::AfterRecording::SaveForLater,
+    )
+    .expect("SaveForLater must start without an installed model");
+
+    let status = host.stop(StopReason::User).expect("stop");
+    let stopped = status.last_stop.expect("last_stop");
+    assert!(stopped.saved_for_later);
+    assert!(!stopped.handed_off);
+    assert!(stopped.pending_recording_id.is_some());
+    assert!(
+        log.calls.lock().unwrap().is_empty(),
+        "SaveForLater must never auto-handoff to the transcription inbox"
+    );
+
+    let store = suramak_core::store::Store::open(&mic_dirs.db_path).expect("open store");
+    let pending = store.list_pending_recordings().expect("list pending");
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].title, "Deferred take");
+    assert_eq!(pending[0].parts.len(), 1);
+    assert!(pending[0].parts[0].path.is_file());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn save_for_later_process_kill_recovers_into_pending_without_handoff() {
+    let root = root("save-for-later-recover");
+    let mic_dirs = MicDirs::under(&root);
+    std::fs::create_dir_all(&mic_dirs.media_dir).unwrap();
+    std::fs::create_dir_all(&mic_dirs.models_dir).unwrap();
+
+    // Write a raw PCM16 WAV with a valid header length > 44.
+    let wav_path = mic_dirs.media_dir.join("killed-deferred.wav");
+    {
+        let mut writer = StreamingWav::create(&wav_path, 16_000).unwrap();
+        let samples = sine(16_000, 0.25, 440.0);
+        writer.push(&samples).unwrap();
+        drop(writer);
+    }
+
+    let mut journal = MicJournal::load(&mic_dirs.journal_path);
+    journal
+        .open(MicSession {
+            id: "killed-deferred".to_string(),
+            title: "Killed deferred take".to_string(),
+            source_name: "Killed deferred take.wav".to_string(),
+            path: wav_path.clone(),
+            model: String::new(),
+            language: "auto".to_string(),
+            state: SessionState::Recording,
+            stop_reason: None,
+            started_unix_ms: 1_700_000_000_000,
+            elapsed_ms: 250,
+            device_rate: 16_000,
+            device_name: "Synthetic".to_string(),
+            frames: 0,
+            bytes: 0,
+            handed_off: false,
+            save_for_later: true,
+            deferred: false,
+            note: String::new(),
+        })
+        .unwrap();
+
+    let log = Arc::new(InboxLog::default());
+    let host = MicHost::with_parts(
+        mic_dirs.clone(),
+        writer_spawner(Vec::new(), 16_000),
+        log_inbox(Arc::clone(&log)),
+    );
+    assert!(
+        log.calls.lock().unwrap().is_empty(),
+        "recovery of a SaveForLater take must not auto-handoff to inbox"
+    );
+    let recovered = host.status().recovered;
+    assert_eq!(recovered.len(), 1);
+    assert!(recovered[0].saved_for_later);
+    assert!(!recovered[0].handed_off);
+    assert!(recovered[0].pending_recording_id.is_some());
+
+    let store = suramak_core::store::Store::open(&mic_dirs.db_path).expect("open store");
+    let pending = store.list_pending_recordings().expect("list pending");
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].title, "Killed deferred take");
+
+    // Relaunching a second time must not duplicate or hand off.
+    let log2 = Arc::new(InboxLog::default());
+    let host2 = MicHost::with_parts(
+        MicDirs::under(&root),
+        writer_spawner(Vec::new(), 16_000),
+        log_inbox(Arc::clone(&log2)),
+    );
+    assert!(log2.calls.lock().unwrap().is_empty());
+    assert!(host2.status().recovered.is_empty());
+    assert_eq!(store.list_pending_recordings().unwrap().len(), 1);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn save_for_later_compresses_to_opus_when_enabled() {
+    let root = root("save-for-later-opus");
+    let mic_dirs = MicDirs::under(&root);
+    std::fs::create_dir_all(&mic_dirs.models_dir).unwrap();
+    let mut settings = suramak_core::settings::Settings::default();
+    settings.recording.after_recording = suramak_core::settings::AfterRecording::SaveForLater;
+    settings.recording.compress_saved_audio = true;
+    settings.save(&root.join("settings.toml")).unwrap();
+
+    let log = Arc::new(InboxLog::default());
+    let samples = sine(48_000, 2.0, 220.0);
+    let spawner = writer_spawner(samples, 48_000);
+    let host = MicHost::with_parts(mic_dirs.clone(), spawner, log_inbox(Arc::clone(&log)));
+
+    host.start_with_mode(
+        true,
+        true,
+        "Compressed deferred take",
+        "",
+        "auto",
+        suramak_core::settings::AfterRecording::SaveForLater,
+    )
+    .expect("SaveForLater must start without an installed model");
+
+    let status = host.stop(StopReason::User).expect("stop");
+    let stopped = status.last_stop.expect("last_stop");
+    assert!(stopped.saved_for_later);
+    assert!(!stopped.handed_off);
+    assert!(log.calls.lock().unwrap().is_empty());
+
+    let store = suramak_core::store::Store::open(&mic_dirs.db_path).expect("open store");
+    let pending = store.list_pending_recordings().expect("list pending");
+    assert_eq!(pending.len(), 1);
+    let part_path = &pending[0].parts[0].path;
+    assert_eq!(part_path.extension().and_then(|s| s.to_str()), Some("opus"));
+    assert!(part_path.is_file(), "compressed .opus should exist");
+    assert!(
+        !part_path.with_extension("wav").exists(),
+        "original .wav should be removed after compression"
+    );
+    let disk_bytes = std::fs::metadata(part_path).unwrap().len();
+    assert_eq!(pending[0].bytes, disk_bytes);
+    let decoded = suramak_core::decode::decode_file(part_path).expect("decode compressed opus");
+    assert!(!decoded.samples.is_empty());
     let _ = std::fs::remove_dir_all(&root);
 }

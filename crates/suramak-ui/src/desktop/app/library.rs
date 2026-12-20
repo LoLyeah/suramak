@@ -115,7 +115,16 @@ pub fn ui(
         return;
     }
 
-    if state.library.items.is_empty() && state.library.leaving.is_empty() {
+    // M28: saved (untranscribed) recordings section above the transcript list.
+    if !state.pending_recordings.is_empty() {
+        saved_recordings_section(&mut body, tokens, motion, state, effects);
+        body.add_space(6.0);
+    }
+
+    if state.library.items.is_empty()
+        && state.library.leaving.is_empty()
+        && state.pending_recordings.is_empty()
+    {
         // `available_rect_before_wrap`, not `max_rect`: the field above already
         // consumed the top of the panel.
         let rect = body.available_rect_before_wrap();
@@ -916,4 +925,134 @@ pub(super) fn leaving_row(
         FontId::new(11.0, FontFamily::Proportional),
         tokens.ink_soft.gamma_multiply(alpha),
     );
+}
+
+/// M28: compact "Saved recordings" block at the top of the Library sidebar.
+fn saved_recordings_section(
+    ui: &mut egui::Ui,
+    tokens: &Tokens,
+    motion: &Motion,
+    state: &mut AppState,
+    effects: &mut Vec<Effect>,
+) {
+    let count = state.pending_recordings.len();
+    ui.horizontal(|ui| {
+        ui.add_space(12.0);
+        ui.label(
+            egui::RichText::new(format!("Saved recordings ({count})"))
+                .font(FontId::new(11.0, crate::theme::sans_semibold()))
+                .color(tokens.ink_soft),
+        );
+        if count >= 2 {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_space(10.0);
+                if ui
+                    .small_button(
+                        egui::RichText::new("Transcribe all")
+                            .size(10.5)
+                            .color(tokens.accent),
+                    )
+                    .clicked()
+                {
+                    effects.push(Effect::TranscribeAllPending);
+                }
+            });
+        }
+    });
+    ui.add_space(4.0);
+    let rows = state.pending_recordings.clone();
+    for rec in rows {
+        let is_playing = state.playing_pending == Some(rec.id);
+        let first_path = rec.parts.first().map(|p| p.path.clone());
+        let dur = fmt_timestamp(rec.duration_ms.max(0));
+        let mb = rec.bytes as f64 / (1024.0 * 1024.0);
+        let meta = if rec.parts.len() > 1 {
+            format!("{dur} · {mb:.1} MB · {} parts", rec.parts.len())
+        } else {
+            format!("{dur} · {mb:.1} MB")
+        };
+        let status_label = match rec.status {
+            suramak_core::store::PendingRecordingStatus::Queued => " · Queued",
+            suramak_core::store::PendingRecordingStatus::Failed => " · Failed",
+            _ => "",
+        };
+        ui.scope(|ui| {
+            ui.horizontal(|ui| {
+                ui.add_space(10.0);
+                ui.vertical(|ui| {
+                    ui.set_max_width((ui.available_width() - 12.0).max(120.0));
+                    ui.label(
+                        egui::RichText::new(&rec.title)
+                            .font(FontId::new(12.0, crate::theme::sans_medium()))
+                            .color(tokens.ink),
+                    );
+                    ui.label(
+                        egui::RichText::new(format!("{meta}{status_label}"))
+                            .font(FontId::new(10.5, FontFamily::Proportional))
+                            .color(
+                                if rec.status == suramak_core::store::PendingRecordingStatus::Failed
+                                {
+                                    tokens.record_red_text
+                                } else {
+                                    tokens.ink_soft
+                                },
+                            ),
+                    );
+                    ui.horizontal(|ui| {
+                        let _ = motion;
+                        if let Some(path) = &first_path {
+                            let play_lbl = if is_playing { "Stop" } else { "Play" };
+                            if ui
+                                .small_button(egui::RichText::new(play_lbl).size(10.5))
+                                .clicked()
+                            {
+                                if is_playing {
+                                    state.playing_pending = None;
+                                    effects.push(Effect::Playback {
+                                        source: None,
+                                        command: suramak_playback::Command::Stop,
+                                    });
+                                } else {
+                                    state.playing_pending = Some(rec.id);
+                                    effects.push(Effect::Playback {
+                                        source: Some(path.clone()),
+                                        command: suramak_playback::Command::Play { from_ms: 0 },
+                                    });
+                                }
+                            }
+                        }
+                        if ui
+                            .small_button(
+                                egui::RichText::new("Transcribe")
+                                    .size(10.5)
+                                    .color(tokens.accent),
+                            )
+                            .clicked()
+                        {
+                            effects.push(Effect::TranscribePending { id: rec.id });
+                        }
+                        if let Some(path) = &first_path {
+                            if ui
+                                .small_button(egui::RichText::new("Reveal").size(10.5))
+                                .clicked()
+                            {
+                                effects.push(Effect::RevealPending { path: path.clone() });
+                            }
+                        }
+                        if ui
+                            .small_button(
+                                egui::RichText::new("Delete")
+                                    .size(10.5)
+                                    .color(tokens.record_red_text),
+                            )
+                            .clicked()
+                        {
+                            effects.push(Effect::DeletePending { id: rec.id });
+                        }
+                    });
+                });
+            });
+        });
+        ui.add_space(4.0);
+    }
 }

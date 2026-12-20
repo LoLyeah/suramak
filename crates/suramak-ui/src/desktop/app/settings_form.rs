@@ -6,7 +6,8 @@
 //! applies it (toml write + keychain on macOS/Windows).
 
 use suramak_core::settings::{
-    Appearance, EngineSetting, LangMode, PolishBackendKind, PolishSettings, RecordSource, Settings,
+    AfterRecording, Appearance, EngineSetting, LangMode, PolishBackendKind, PolishSettings,
+    RecordSource, Settings,
 };
 
 /// Language selector values offered in the UI (PLAN-NOTES §4 — Indonesian needs a
@@ -142,6 +143,9 @@ pub struct SettingsForm {
     /// Free-text draft for the custom language code; validated on save.
     pub language_draft: String,
     pub keep_audio: bool,
+    /// M28: what happens when a recording stops (`TranscribeNow` | `SaveForLater`).
+    pub after_recording: AfterRecording,
+    pub compress_saved_audio: bool,
     /// M9a: System | Light | Dark — persisted as `settings.ui.appearance` and
     /// applied live by the shell when the form saves.
     pub appearance: Appearance,
@@ -222,6 +226,8 @@ impl SettingsForm {
             language_custom,
             language_draft,
             keep_audio: settings.storage.keep_audio,
+            after_recording: settings.recording.after_recording,
+            compress_saved_audio: settings.recording.compress_saved_audio,
             appearance: settings.ui.appearance,
             sources,
             polish_backend: match &settings.polish {
@@ -411,6 +417,8 @@ impl SettingsForm {
             settings.asr.language = lang_mode(&code);
         }
         settings.storage.keep_audio = self.keep_audio;
+        settings.recording.after_recording = self.after_recording;
+        settings.recording.compress_saved_audio = self.compress_saved_audio;
         settings.ui.appearance = self.appearance;
         if self.sources_problem().is_none() {
             settings.recording.sources = self.sources.clone();

@@ -32,7 +32,7 @@ use egui::{
 use std::time::{Duration, Instant};
 
 use suramak_core::device::PhoneTier;
-use suramak_core::settings::Appearance;
+use suramak_core::settings::{AfterRecording, Appearance};
 
 use crate::deck::icons::{self, Icon};
 use crate::deck::material::{self, Plane};
@@ -154,8 +154,10 @@ pub fn ui(
         let mut y = top + 8.0;
 
         // ---- Transcription -------------------------------------------
+        let save_for_later = state.settings.after_recording == AfterRecording::SaveForLater;
+        let card_rows = if save_for_later { 6.0 } else { 4.0 };
         y = section(ui, tokens, x, y, "Transcription");
-        let card = Rect::from_min_size(pos2(x, y), vec2(width, ROW_H * 3.0));
+        let card = Rect::from_min_size(pos2(x, y), vec2(width, ROW_H * card_rows));
         material::frosted_panel(ui, tokens, card, tokens.radius.card, Plane::Card);
 
         let language = Rect::from_min_size(pos2(x, card.top()), vec2(width, ROW_H));
@@ -216,13 +218,89 @@ pub fn ui(
             None,
             true,
             Affordance::Toggle(keep),
-            false,
+            true,
         )
         .clicked()
         {
             let next = !keep;
             state.apply_setting(CompactSetting::KeepAudio(next));
             clicks.push(CompactAction::Setting(CompactSetting::KeepAudio(next)));
+        }
+
+        let defer_row = Rect::from_min_size(pos2(x, card.top() + ROW_H * 3.0), vec2(width, ROW_H));
+        if card_row(
+            ui,
+            tokens,
+            motion,
+            defer_row,
+            "settings-save-for-later",
+            "Record first, transcribe later",
+            "Save audio now and transcribe when ready",
+            None,
+            true,
+            Affordance::Toggle(save_for_later),
+            save_for_later,
+        )
+        .clicked()
+        {
+            let next = if save_for_later {
+                AfterRecording::TranscribeNow
+            } else {
+                AfterRecording::SaveForLater
+            };
+            state.apply_setting(CompactSetting::AfterRecording(next));
+            clicks.push(CompactAction::Setting(CompactSetting::AfterRecording(next)));
+        }
+        if save_for_later {
+            let charging = state.settings.auto_transcribe_charging;
+            let charging_row =
+                Rect::from_min_size(pos2(x, card.top() + ROW_H * 4.0), vec2(width, ROW_H));
+            if card_row(
+                ui,
+                tokens,
+                motion,
+                charging_row,
+                "settings-auto-charging",
+                "Auto-transcribe while charging",
+                "Transcribe saved takes when plugged in",
+                None,
+                true,
+                Affordance::Toggle(charging),
+                true,
+            )
+            .clicked()
+            {
+                let next = !charging;
+                state.apply_setting(CompactSetting::AutoTranscribeCharging(next));
+                clicks.push(CompactAction::Setting(
+                    CompactSetting::AutoTranscribeCharging(next),
+                ));
+            }
+
+            let compress = state.settings.compress_saved_audio;
+            let compress_row =
+                Rect::from_min_size(pos2(x, card.top() + ROW_H * 5.0), vec2(width, ROW_H));
+            if card_row(
+                ui,
+                tokens,
+                motion,
+                compress_row,
+                "settings-compress-saved",
+                "Compress saved audio",
+                "Save ~10× smaller Opus files instead of WAV",
+                None,
+                true,
+                Affordance::Toggle(compress),
+                false,
+            )
+            .clicked()
+            {
+                let next = !compress;
+                state.apply_setting(CompactSetting::CompressSavedAudio(next));
+                clicks.push(CompactAction::Setting(CompactSetting::CompressSavedAudio(
+                    next,
+                )));
+            }
         }
         y = card.bottom() + SECTION_GAP;
 

@@ -77,6 +77,7 @@
     <string name="mic_doze_body">Doze aktif — layanan latar depan tetap merekam.</string>
     <string name="mic_saved_title">%1$s disimpan</string>
     <string name="mic_saved_queued">%1$s Disimpan dan masuk antrean transkripsi.</string>
+    <string name="mic_saved_for_later">%1$s Disimpan untuk nanti. Buka Suramak untuk memutar atau mentranskripsi.</string>
     <string name="mic_saved">%1$s Disimpan.</string>
     <string name="mic_saved_empty">%1$s Tidak ada audio yang terekam.</string>
     <string name="mic_permission_title">Izin mikrofon mati</string>

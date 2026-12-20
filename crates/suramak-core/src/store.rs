@@ -2,8 +2,9 @@ use chrono::{DateTime, Utc};
 use rusqlite::{
     params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
 };
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 use crate::diarization::{
@@ -172,7 +173,68 @@ pub const WAVEFORM_BARS: usize = 28;
 /// - **v15** — M18.1, additive only: `people` (the manual speaker directory:
 ///   human-typed names + optional notes, zero voice embeddings) and nullable
 ///   `speakers.person_id` + `speakers.pre_link_label` for explicit user links.
-pub const SCHEMA_VERSION: i64 = 15;
+/// - **v16** — M28, additive only: `pending_recordings` for "record first,
+///   transcribe later" takes (single or multi-part WAVs saved before
+///   transcription runs).
+pub const SCHEMA_VERSION: i64 = 16;
+
+/// Lifecycle state for a saved, untranscribed recording (`pending_recordings`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PendingRecordingStatus {
+    Pending,
+    Queued,
+    Transcribed,
+    Failed,
+}
+
+impl PendingRecordingStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PendingRecordingStatus::Pending => "pending",
+            PendingRecordingStatus::Queued => "queued",
+            PendingRecordingStatus::Transcribed => "transcribed",
+            PendingRecordingStatus::Failed => "failed",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "pending" => Some(PendingRecordingStatus::Pending),
+            "queued" => Some(PendingRecordingStatus::Queued),
+            "transcribed" => Some(PendingRecordingStatus::Transcribed),
+            "failed" => Some(PendingRecordingStatus::Failed),
+            _ => None,
+        }
+    }
+}
+
+/// One WAV file belonging to a saved, untranscribed recording.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingRecordingPart {
+    pub path: PathBuf,
+    pub duration_ms: i64,
+    pub bytes: u64,
+    /// 1-based part index.
+    pub part_index: u32,
+    pub part_count: u32,
+}
+
+/// A recording saved for later transcription (single file or rotated parts).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingRecording {
+    pub id: Uuid,
+    pub title: String,
+    pub created_at: DateTime<Utc>,
+    pub duration_ms: i64,
+    pub bytes: u64,
+    pub parts: Vec<PendingRecordingPart>,
+    pub status: PendingRecordingStatus,
+    pub stop_reason: Option<String>,
+    pub note: String,
+    pub transcript_id: Option<Uuid>,
+    pub session_id: Option<Uuid>,
+}
 
 /// SQLite-backed transcript library with WAL mode.
 pub struct Store {
@@ -819,7 +881,23 @@ impl Store {
                  created_at        TEXT NOT NULL,
                  session_id        TEXT,
                  PRIMARY KEY (transcript_id, preset, session_id)
-             );",
+             );
+             -- M28 (schema v16): recordings saved before transcription runs.
+             CREATE TABLE IF NOT EXISTS pending_recordings (
+                 id            TEXT PRIMARY KEY,
+                 title         TEXT NOT NULL,
+                 created_at    TEXT NOT NULL,
+                 duration_ms   INTEGER NOT NULL DEFAULT 0,
+                 bytes         INTEGER NOT NULL DEFAULT 0,
+                 parts_json    TEXT NOT NULL,
+                 status        TEXT NOT NULL DEFAULT 'pending',
+                 stop_reason   TEXT,
+                 note          TEXT NOT NULL DEFAULT '',
+                 transcript_id TEXT,
+                 session_id    TEXT
+             );
+             CREATE INDEX IF NOT EXISTS pending_recordings_status
+                 ON pending_recordings(status, created_at);",
         )?;
         self.migrate()?;
         self.recover_job_checkpoints()?;
@@ -925,6 +1003,9 @@ impl Store {
         }
         if version < 15 {
             self.upgrade_to_v15()?;
+        }
+        if version < 16 {
+            self.upgrade_to_v16()?;
         }
         Ok(())
     }
@@ -1394,6 +1475,183 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// v15 → v16, one transaction, additive only: `pending_recordings` for
+    /// "record first, transcribe later" takes.
+    fn upgrade_to_v16(&self) -> Result<(), SuramakError> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS pending_recordings (
+                 id            TEXT PRIMARY KEY,
+                 title         TEXT NOT NULL,
+                 created_at    TEXT NOT NULL,
+                 duration_ms   INTEGER NOT NULL DEFAULT 0,
+                 bytes         INTEGER NOT NULL DEFAULT 0,
+                 parts_json    TEXT NOT NULL,
+                 status        TEXT NOT NULL DEFAULT 'pending',
+                 stop_reason   TEXT,
+                 note          TEXT NOT NULL DEFAULT '',
+                 transcript_id TEXT,
+                 session_id    TEXT
+             );
+             CREATE INDEX IF NOT EXISTS pending_recordings_status
+                 ON pending_recordings(status, created_at);",
+        )?;
+        tx.execute(
+            "INSERT INTO meta(key, value) VALUES ('schema_version', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![SCHEMA_VERSION.to_string()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    // ---- M28: saved / pending recordings -----------------------------------
+
+    fn decode_pending_recording(row: &rusqlite::Row<'_>) -> rusqlite::Result<PendingRecording> {
+        let id: String = row.get(0)?;
+        let created_at: String = row.get(2)?;
+        let bytes: i64 = row.get(4)?;
+        let parts_json: String = row.get(5)?;
+        let status: String = row.get(6)?;
+        let transcript_id: Option<String> = row.get(9)?;
+        let session_id: Option<String> = row.get(10)?;
+        let parts: Vec<PendingRecordingPart> =
+            serde_json::from_str(&parts_json).unwrap_or_default();
+        Ok(PendingRecording {
+            id: Uuid::parse_str(&id).unwrap_or_else(|_| Uuid::nil()),
+            title: row.get(1)?,
+            created_at: DateTime::parse_from_rfc3339(&created_at)
+                .map(|dt| dt.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now()),
+            duration_ms: row.get(3)?,
+            bytes: u64::try_from(bytes).unwrap_or(0),
+            parts,
+            status: PendingRecordingStatus::parse(&status)
+                .unwrap_or(PendingRecordingStatus::Pending),
+            stop_reason: row.get(7)?,
+            note: row.get(8)?,
+            transcript_id: transcript_id.and_then(|s| Uuid::parse_str(&s).ok()),
+            session_id: session_id.and_then(|s| Uuid::parse_str(&s).ok()),
+        })
+    }
+
+    /// Inserts (or replaces) a saved, untranscribed recording.
+    pub fn insert_pending_recording(&self, rec: &PendingRecording) -> Result<(), SuramakError> {
+        let parts_json = serde_json::to_string(&rec.parts)?;
+        let bytes = i64::try_from(rec.bytes).unwrap_or(i64::MAX);
+        self.conn.execute(
+            "INSERT INTO pending_recordings(
+                 id, title, created_at, duration_ms, bytes, parts_json,
+                 status, stop_reason, note, transcript_id, session_id
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(id) DO UPDATE SET
+                 title = excluded.title,
+                 duration_ms = excluded.duration_ms,
+                 bytes = excluded.bytes,
+                 parts_json = excluded.parts_json,
+                 status = excluded.status,
+                 stop_reason = excluded.stop_reason,
+                 note = excluded.note,
+                 transcript_id = excluded.transcript_id,
+                 session_id = excluded.session_id",
+            params![
+                rec.id.to_string(),
+                rec.title,
+                rec.created_at.to_rfc3339(),
+                rec.duration_ms,
+                bytes,
+                parts_json,
+                rec.status.as_str(),
+                rec.stop_reason,
+                rec.note,
+                rec.transcript_id.map(|id| id.to_string()),
+                rec.session_id.map(|id| id.to_string()),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Lists recordings still waiting for transcription (`pending`, `queued`, `failed`),
+    /// newest first. Completed (`transcribed`) rows are excluded.
+    pub fn list_pending_recordings(&self) -> Result<Vec<PendingRecording>, SuramakError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, title, created_at, duration_ms, bytes, parts_json,
+                    status, stop_reason, note, transcript_id, session_id
+             FROM pending_recordings
+             WHERE status IN ('pending', 'queued', 'failed')
+             ORDER BY created_at DESC",
+        )?;
+        let rows = stmt
+            .query_map([], Self::decode_pending_recording)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Fetches one pending recording by id.
+    pub fn get_pending_recording(&self, id: Uuid) -> Result<PendingRecording, SuramakError> {
+        let rec = self.conn.query_row(
+            "SELECT id, title, created_at, duration_ms, bytes, parts_json,
+                    status, stop_reason, note, transcript_id, session_id
+             FROM pending_recordings
+             WHERE id = ?1",
+            params![id.to_string()],
+            Self::decode_pending_recording,
+        )?;
+        Ok(rec)
+    }
+
+    /// Updates a pending recording's status and optional links/note.
+    pub fn set_pending_recording_status(
+        &self,
+        id: Uuid,
+        status: PendingRecordingStatus,
+        transcript_id: Option<Uuid>,
+        session_id: Option<Uuid>,
+        note: Option<&str>,
+    ) -> Result<(), SuramakError> {
+        self.conn.execute(
+            "UPDATE pending_recordings
+             SET status = ?2,
+                 transcript_id = COALESCE(?3, transcript_id),
+                 session_id = COALESCE(?4, session_id),
+                 note = COALESCE(?5, note)
+             WHERE id = ?1",
+            params![
+                id.to_string(),
+                status.as_str(),
+                transcript_id.map(|u| u.to_string()),
+                session_id.map(|u| u.to_string()),
+                note,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Deletes a pending recording row and returns it (so callers can unlink WAV files).
+    pub fn delete_pending_recording(
+        &self,
+        id: Uuid,
+    ) -> Result<Option<PendingRecording>, SuramakError> {
+        let existing = self
+            .conn
+            .query_row(
+                "SELECT id, title, created_at, duration_ms, bytes, parts_json,
+                        status, stop_reason, note, transcript_id, session_id
+                 FROM pending_recordings
+                 WHERE id = ?1",
+                params![id.to_string()],
+                Self::decode_pending_recording,
+            )
+            .optional()?;
+        if existing.is_some() {
+            self.conn.execute(
+                "DELETE FROM pending_recordings WHERE id = ?1",
+                params![id.to_string()],
+            )?;
+        }
+        Ok(existing)
     }
 
     // ---- M24B: citation-verified notes -------------------------------------
@@ -9377,7 +9635,7 @@ mod tests {
         }
         let store = Store::open(&path).expect("v12 upgrades");
         assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
-        assert_eq!(SCHEMA_VERSION, 15);
+        assert_eq!(SCHEMA_VERSION, 16);
         // The existing row is untouched and still has no session.
         let old = store.get_transcript(id).unwrap();
         assert_eq!(old.title, "old meeting");
@@ -9703,5 +9961,93 @@ mod tests {
         assert_eq!(survivors[0].label, "Sari");
         assert_eq!(survivors[0].person_id, Some(sari.id));
         assert_eq!(store.person(sari.id).unwrap().unwrap().linked_count, 1);
+    }
+
+    // ---- M28: pending_recordings (schema v16) ------------------------------
+
+    #[test]
+    fn v15_database_upgrades_to_v16_and_pending_recordings_crud_roundtrips() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v15.db");
+        {
+            let store = Store::open(&path).unwrap();
+            store
+                .conn
+                .execute_batch(
+                    "DROP TABLE pending_recordings;
+                     UPDATE meta SET value = '15' WHERE key = 'schema_version';",
+                )
+                .unwrap();
+        }
+
+        let store = Store::open(&path).expect("v15 upgrades cleanly to v16");
+        assert_eq!(store.schema_version().unwrap(), 16);
+        assert!(store.list_pending_recordings().unwrap().is_empty());
+
+        let rec_id = Uuid::new_v4();
+        let t1 = Utc::now();
+        let rec = PendingRecording {
+            id: rec_id,
+            title: "Field interview".to_string(),
+            created_at: t1,
+            duration_ms: 95_000,
+            bytes: 3_040_088,
+            parts: vec![
+                PendingRecordingPart {
+                    path: PathBuf::from("/tmp/rec-p1.wav"),
+                    duration_ms: 60_000,
+                    bytes: 1_920_044,
+                    part_index: 1,
+                    part_count: 2,
+                },
+                PendingRecordingPart {
+                    path: PathBuf::from("/tmp/rec-p2.wav"),
+                    duration_ms: 35_000,
+                    bytes: 1_120_044,
+                    part_index: 2,
+                    part_count: 2,
+                },
+            ],
+            status: PendingRecordingStatus::Pending,
+            stop_reason: Some("user".to_string()),
+            note: "Saved for later.".to_string(),
+            transcript_id: None,
+            session_id: None,
+        };
+        store.insert_pending_recording(&rec).unwrap();
+
+        let listed = store.list_pending_recordings().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].parts.len(), 2);
+        assert_eq!(listed[0].parts[1].part_index, 2);
+
+        store
+            .set_pending_recording_status(rec_id, PendingRecordingStatus::Queued, None, None, None)
+            .unwrap();
+        assert_eq!(
+            store.get_pending_recording(rec_id).unwrap().status,
+            PendingRecordingStatus::Queued
+        );
+
+        let tid = Uuid::new_v4();
+        store
+            .set_pending_recording_status(
+                rec_id,
+                PendingRecordingStatus::Transcribed,
+                Some(tid),
+                None,
+                Some("Done"),
+            )
+            .unwrap();
+        // Transcribed rows are excluded from list_pending_recordings().
+        assert!(store.list_pending_recordings().unwrap().is_empty());
+        let fetched = store.get_pending_recording(rec_id).unwrap();
+        assert_eq!(fetched.status, PendingRecordingStatus::Transcribed);
+        assert_eq!(fetched.transcript_id, Some(tid));
+        assert_eq!(fetched.note, "Done");
+
+        let deleted = store.delete_pending_recording(rec_id).unwrap();
+        assert!(deleted.is_some());
+        assert!(store.delete_pending_recording(rec_id).unwrap().is_none());
     }
 }

@@ -163,4 +163,8 @@ pub enum SuramakError {
     /// M21 #8: desktop shared-queue CLI IPC error.
     #[error("IPC error: {0}")]
     Ipc(String),
+
+    /// M28 follow-up: Ogg-Opus compression error for saved-for-later recordings.
+    #[error("audio encode error: {0}")]
+    AudioEncode(String),
 }

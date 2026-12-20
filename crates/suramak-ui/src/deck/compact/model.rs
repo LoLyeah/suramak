@@ -9,13 +9,14 @@
 //! executes against the real store; nothing here writes to disk.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use chrono::{DateTime, Local};
 use suramak_core::device::{self, DeviceProfile, PhoneTier};
 use suramak_core::models::{ModelFileState, MODELS};
 use suramak_core::notes::{NotePreset, NotesOutcome};
-use suramak_core::settings::Appearance;
-use suramak_core::store::WordAlignment;
+use suramak_core::settings::{AfterRecording, Appearance};
+use suramak_core::store::{PendingRecording, PendingRecordingStatus, WordAlignment};
 use suramak_core::transcript::{Segment, Transcript, WordTiming};
 use uuid::Uuid;
 
@@ -535,6 +536,58 @@ pub enum CompactSetting {
     /// on without a folder opens the tree picker instead (the host only
     /// persists `true` once a folder exists).
     WatchEnabled(bool),
+    /// M28: what happens when a recording stops (`transcribe_now` | `save_for_later`).
+    AfterRecording(AfterRecording),
+    AutoTranscribeCharging(bool),
+    CompressSavedAudio(bool),
+}
+
+/// M28: one saved, untranscribed recording row in the compact Library.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingRecordingRow {
+    pub id: Uuid,
+    pub title: String,
+    pub created_at: DateTime<Local>,
+    pub duration_ms: i64,
+    pub bytes: u64,
+    pub part_count: usize,
+    pub audio_path: Option<PathBuf>,
+    pub status: PendingRecordingStatus,
+    pub note: String,
+}
+
+impl PendingRecordingRow {
+    pub fn from_pending(rec: &PendingRecording) -> Self {
+        Self {
+            id: rec.id,
+            title: rec.title.clone(),
+            created_at: rec.created_at.with_timezone(&Local),
+            duration_ms: rec.duration_ms,
+            bytes: rec.bytes,
+            part_count: rec.parts.len().max(1),
+            audio_path: rec.parts.first().map(|part| part.path.clone()),
+            status: rec.status,
+            note: rec.note.clone(),
+        }
+    }
+
+    pub fn meta(&self) -> String {
+        let mut line = format!(
+            "{} · {} · {}",
+            self.created_at.format("%-d %b"),
+            clock(self.duration_ms),
+            bytes_label(self.bytes),
+        );
+        if self.part_count > 1 {
+            line.push_str(&format!(" · {} parts", self.part_count));
+        }
+        match self.status {
+            PendingRecordingStatus::Queued => line.push_str(" · Queued"),
+            PendingRecordingStatus::Failed => line.push_str(" · Failed"),
+            PendingRecordingStatus::Pending | PendingRecordingStatus::Transcribed => {}
+        }
+        line
+    }
 }
 
 /// M24A: the Library's watch status row (the host fills it from the ledger).
@@ -1055,6 +1108,30 @@ pub enum CompactAction {
     Quit,
     /// Back at the root: the host finishes the Activity.
     Finish,
+    /// M28: queue one saved recording for transcription in the chosen language.
+    TranscribePending {
+        id: Uuid,
+        language: String,
+    },
+    /// M28: queue all pending/failed saved recordings for transcription.
+    TranscribeAllPending {
+        language: String,
+    },
+    /// M28: preview a saved recording's WAV audio.
+    PlayPending {
+        id: Uuid,
+        path: PathBuf,
+    },
+    /// M28: stop preview playback of a saved recording.
+    StopPendingPlayback,
+    /// M28: share a saved recording's raw WAV via Android's share chooser.
+    SharePendingAudio {
+        id: Uuid,
+        path: PathBuf,
+        title: String,
+    },
+    /// M28: delete a saved recording row and its WAV file(s).
+    DeletePending(Uuid),
 }
 
 /// Which compact sheet is open above the stack.
@@ -1076,6 +1153,8 @@ pub enum Sheet {
     Notes,
     /// M25C: the parts of one multi-part session, behind a collapsed row.
     Session,
+    /// M28: review/transcribe/share/delete sheet for a saved recording.
+    PendingRecording,
 }
 
 impl Sheet {
@@ -1710,6 +1789,18 @@ pub struct CompactApp {
     pub version: String,
     /// Deep link that arrived before the library row could be loaded.
     pub pending_open: Option<Uuid>,
+    /// M28: recordings saved for later transcription (`pending_recordings`).
+    pub pending_recordings: Vec<PendingRecordingRow>,
+    /// M28: which saved recording is currently open in `Sheet::PendingRecording`.
+    pub selected_pending: Option<Uuid>,
+    /// M28: language pill selected inside `Sheet::PendingRecording`.
+    pub pending_language: String,
+    /// M28: two-tap delete confirmation state inside `Sheet::PendingRecording`.
+    pub pending_confirm_delete: bool,
+    /// M28: id of the saved recording currently playing back, if any.
+    pub playing_pending_id: Option<Uuid>,
+    /// M28: selected mode inside the first-start onboarding sheet.
+    pub onboarding_mode: AfterRecording,
 }
 
 /// Window insets, in logical points.
@@ -1726,6 +1817,9 @@ pub struct CompactSettings {
     pub language: String,
     pub appearance: Appearance,
     pub keep_audio: bool,
+    pub after_recording: AfterRecording,
+    pub auto_transcribe_charging: bool,
+    pub compress_saved_audio: bool,
 }
 
 impl Default for CompactSettings {
@@ -1736,6 +1830,9 @@ impl Default for CompactSettings {
             language: "auto".to_string(),
             appearance: defaults.ui.appearance,
             keep_audio: defaults.storage.keep_audio,
+            after_recording: defaults.recording.after_recording,
+            auto_transcribe_charging: defaults.recording.auto_transcribe_charging,
+            compress_saved_audio: defaults.recording.compress_saved_audio,
         }
     }
 }
@@ -1743,6 +1840,8 @@ impl Default for CompactSettings {
 impl CompactApp {
     /// A new compact app on the Library root, static on its first frame.
     pub fn new(settings: CompactSettings) -> Self {
+        let onboarding_mode = settings.after_recording;
+        let pending_language = settings.language.clone();
         Self {
             nav: NavStack::new(CompactRoute::Library),
             transcripts: Vec::new(),
@@ -1800,6 +1899,12 @@ impl CompactApp {
             theme: AppTheme::Dark,
             version: env!("CARGO_PKG_VERSION").to_string(),
             pending_open: None,
+            pending_recordings: Vec::new(),
+            selected_pending: None,
+            pending_language,
+            pending_confirm_delete: false,
+            playing_pending_id: None,
+            onboarding_mode,
         }
     }
 
@@ -1869,7 +1974,47 @@ impl CompactApp {
     /// block". A phone with a verified file that is not the configured model
     /// gets [`Self::record_block_reason`]'s "choose" line instead.
     pub fn can_record(&self) -> bool {
-        self.models.is_empty() || self.configured_model().is_some_and(|row| row.installed)
+        self.settings.after_recording == AfterRecording::SaveForLater
+            || self.models.is_empty()
+            || self.configured_model().is_some_and(|row| row.installed)
+    }
+
+    /// M28: whether any verified model is installed (required to transcribe, even
+    /// when `SaveForLater` unlocks recording without a model).
+    pub fn has_installed_model(&self) -> bool {
+        self.models.is_empty() || self.models.iter().any(|row| row.installed && row.offered)
+    }
+
+    /// M28: replaces the Library's saved (untranscribed) recordings list.
+    pub fn set_pending_recordings(&mut self, items: Vec<PendingRecording>) {
+        self.pending_recordings = items
+            .iter()
+            .map(PendingRecordingRow::from_pending)
+            .collect();
+        if let Some(id) = self.selected_pending {
+            if !self.pending_recordings.iter().any(|row| row.id == id) {
+                self.selected_pending = None;
+                self.pending_confirm_delete = false;
+                if self.sheet == Some(Sheet::PendingRecording) {
+                    self.sheet = None;
+                }
+            }
+        }
+    }
+
+    /// M28: opens the review/transcribe sheet for one saved recording.
+    pub fn open_pending_sheet(&mut self, id: Uuid, now: f64) {
+        self.selected_pending = Some(id);
+        self.pending_confirm_delete = false;
+        self.pending_language = self.settings.language.clone();
+        self.sheet = Some(Sheet::PendingRecording);
+        self.sheet_anim.begin_spring(true, now);
+    }
+
+    /// M28: returns the row currently open in `Sheet::PendingRecording`.
+    pub fn selected_pending_row(&self) -> Option<&PendingRecordingRow> {
+        let id = self.selected_pending?;
+        self.pending_recordings.iter().find(|row| row.id == id)
     }
 
     /// The inline reason the Record button is disabled, if it is (M19B).
@@ -3245,6 +3390,16 @@ impl CompactApp {
                     // rows (re-enabling the same folder must not re-import).
                     self.watch = None;
                 }
+            }
+            CompactSetting::AfterRecording(mode) => {
+                self.settings.after_recording = mode;
+                self.onboarding_mode = mode;
+            }
+            CompactSetting::AutoTranscribeCharging(enabled) => {
+                self.settings.auto_transcribe_charging = enabled;
+            }
+            CompactSetting::CompressSavedAudio(enabled) => {
+                self.settings.compress_saved_audio = enabled;
             }
         }
     }

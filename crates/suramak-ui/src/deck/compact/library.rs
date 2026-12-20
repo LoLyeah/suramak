@@ -31,11 +31,14 @@ use crate::deck::material::{self, Plane};
 use crate::deck::motion::{self, Motion};
 use crate::deck::theme::Tokens;
 use crate::deck::type_scale::{self, TypeToken};
+use suramak_core::store::PendingRecordingStatus;
 
 use super::a11y;
 use super::chrome::{self, GUTTER, MIN_TOUCH, ROW};
 use super::first_run;
-use super::model::{clock, CompactAction, CompactApp, CompactRoute, LibraryHit, LibraryRow};
+use super::model::{
+    bytes_label, clock, CompactAction, CompactApp, CompactRoute, LibraryHit, LibraryRow,
+};
 
 /// The job strip's height (between the search field and the list).
 pub const JOB_STRIP: f32 = 46.0;
@@ -311,7 +314,7 @@ pub fn ui(
     );
 
     if state.library_query.trim().is_empty() {
-        if state.rows.is_empty() {
+        if state.rows.is_empty() && state.pending_recordings.is_empty() {
             // A job in flight is not an empty library: the strip above says what
             // is happening, and "No transcripts yet" underneath it would
             // contradict it (the owner's screenshot showed exactly that pair).
@@ -325,6 +328,9 @@ pub fn ui(
             let snapshot = state.list_anim.sync(&keys, now, state.reduce_motion);
             let appear: Vec<f32> = snapshot.rows.iter().map(|(_, value)| *value).collect();
             let ghosts = snapshot.ghosts.clone();
+            let pending_rows = state.pending_recordings.clone();
+            let has_model = state.has_installed_model();
+            let pending_lang = state.pending_language.clone();
             let mut child = ui.new_child(
                 egui::UiBuilder::new()
                     .max_rect(list_rect)
@@ -337,6 +343,89 @@ pub fn ui(
                     ..Default::default()
                 })
                 .show(&mut child, |ui| {
+                    // M28: saved (untranscribed) recordings appear above transcripts.
+                    if !pending_rows.is_empty() {
+                        let (header, _) =
+                            ui.allocate_exact_size(vec2(list_rect.width(), 36.0), Sense::hover());
+                        chrome::section_label(
+                            ui,
+                            tokens,
+                            pos2(header.left() + GUTTER, header.top() + 8.0),
+                            &format!("Saved recordings ({})", pending_rows.len()),
+                        );
+                        if pending_rows.len() >= 2 && has_model {
+                            let all_rect = Rect::from_min_size(
+                                pos2(header.right() - GUTTER - 108.0, header.top() + 2.0),
+                                vec2(108.0, 32.0),
+                            );
+                            if chrome::action_button(
+                                ui,
+                                tokens,
+                                motion,
+                                all_rect,
+                                "library-transcribe-all",
+                                "Transcribe all",
+                                false,
+                            )
+                            .clicked()
+                            {
+                                actions.push(CompactAction::TranscribeAllPending {
+                                    language: pending_lang.clone(),
+                                });
+                            }
+                        }
+                        for (idx, pending) in pending_rows.iter().enumerate() {
+                            let (rect, _) = ui
+                                .allocate_exact_size(vec2(list_rect.width(), ROW), Sense::hover());
+                            let mut row_ui = ui.new_child(
+                                egui::UiBuilder::new()
+                                    .id_salt(("pending-row", idx))
+                                    .max_rect(rect)
+                                    .layout(Layout::top_down(Align::Min)),
+                            );
+                            let (response, _) = chrome::row(
+                                &mut row_ui,
+                                tokens,
+                                motion,
+                                rect,
+                                ("pending-recording-row", idx),
+                                &pending.title,
+                                &pending.meta(),
+                                chrome::RowExtras::NONE,
+                                false,
+                                idx + 1 < pending_rows.len() || !state.rows.is_empty(),
+                            );
+                            let badge = match pending.status {
+                                PendingRecordingStatus::Queued => "Queued",
+                                PendingRecordingStatus::Failed => "Retry",
+                                _ => "Transcribe",
+                            };
+                            row_ui.painter().text(
+                                pos2(rect.right() - GUTTER, rect.center().y),
+                                Align2::RIGHT_CENTER,
+                                badge,
+                                type_scale::row_value().font,
+                                match pending.status {
+                                    PendingRecordingStatus::Failed => tokens.record_red_text,
+                                    PendingRecordingStatus::Queued => tokens.ink_soft,
+                                    _ => tokens.accent,
+                                },
+                            );
+                            if response.clicked() {
+                                state.open_pending_sheet(pending.id, now);
+                            }
+                        }
+                        if !state.rows.is_empty() {
+                            let (heading, _) = ui
+                                .allocate_exact_size(vec2(list_rect.width(), 28.0), Sense::hover());
+                            chrome::section_label(
+                                ui,
+                                tokens,
+                                pos2(heading.left() + GUTTER, heading.top() + 6.0),
+                                "Transcripts",
+                            );
+                        }
+                    }
                     for (index, row) in state.rows.iter().enumerate() {
                         // A removed row's slot collapses before this row.
                         for ghost in ghosts.iter().filter(|ghost| ghost.at == index) {
@@ -1139,6 +1228,251 @@ pub fn session_sheet(
                 }
             }
         });
+    actions
+}
+
+/// M28: review/transcribe/share/delete sheet for one saved (untranscribed) recording.
+pub fn pending_recording_sheet(
+    ui: &mut Ui,
+    tokens: &Tokens,
+    motion: &Motion,
+    state: &mut CompactApp,
+    now: f64,
+    body: Rect,
+) -> Vec<CompactAction> {
+    let mut actions = Vec::new();
+    let Some(row) = state.selected_pending_row().cloned() else {
+        return actions;
+    };
+    let width = body.width() - GUTTER * 2.0;
+    let x = body.left() + GUTTER;
+    let mut y = body.top() + 20.0;
+
+    let mut title_job = egui::text::LayoutJob::default();
+    title_job.append(
+        &row.title,
+        0.0,
+        type_scale::editorial_display().format(tokens.ink),
+    );
+    title_job.wrap.max_width = width;
+    title_job.wrap.max_rows = 1;
+    title_job.wrap.overflow_character = Some('…');
+    ui.painter()
+        .galley(pos2(x, y), ui.painter().layout_job(title_job), tokens.ink);
+    y += 30.0;
+
+    let meta = format!(
+        "{} · {} · {}",
+        clock(row.duration_ms),
+        bytes_label(row.bytes),
+        if row.part_count > 1 {
+            format!("{} parts", row.part_count)
+        } else {
+            "1 file".to_string()
+        }
+    );
+    ui.painter().text(
+        pos2(x, y),
+        Align2::LEFT_TOP,
+        meta,
+        type_scale::caption().font,
+        tokens.ink_soft,
+    );
+    y += 22.0;
+
+    if !row.note.is_empty() {
+        let color = if row.status == PendingRecordingStatus::Failed {
+            tokens.record_red_text
+        } else {
+            tokens.ink_soft
+        };
+        let mut note_job = egui::text::LayoutJob::default();
+        note_job.append(&row.note, 0.0, type_scale::caption().format(color));
+        note_job.wrap.max_width = width;
+        note_job.wrap.max_rows = 2;
+        note_job.wrap.overflow_character = Some('…');
+        let galley = ui.painter().layout_job(note_job);
+        let h = galley.size().y;
+        ui.painter().galley(pos2(x, y), galley, color);
+        y += h + 10.0;
+    } else {
+        y += 6.0;
+    }
+
+    // Language selector pill (cycles Auto -> EN -> ID).
+    let lang_label = match state.pending_language.as_str() {
+        "en" => "Language: English",
+        "id" => "Language: Indonesian",
+        _ => "Language: Auto",
+    };
+    let lang_rect = Rect::from_min_size(pos2(x, y), vec2(width, MIN_TOUCH));
+    if chrome::action_button(
+        ui,
+        tokens,
+        motion,
+        lang_rect,
+        "pending-lang",
+        lang_label,
+        false,
+    )
+    .clicked()
+    {
+        state.pending_language = match state.pending_language.as_str() {
+            "auto" => "en".to_string(),
+            "en" => "id".to_string(),
+            _ => "auto".to_string(),
+        };
+    }
+    y = lang_rect.bottom() + 10.0;
+
+    // Play / Stop preview + Share audio.
+    let gap = 8.0;
+    let half_w = (width - gap) * 0.5;
+    let is_playing = state.playing_pending_id == Some(row.id);
+    let play_rect = Rect::from_min_size(pos2(x, y), vec2(half_w, MIN_TOUCH));
+    let can_audio = row.audio_path.is_some();
+    let play_label = if is_playing {
+        "Stop preview"
+    } else {
+        "Play preview"
+    };
+    if can_audio
+        && chrome::action_button(
+            ui,
+            tokens,
+            motion,
+            play_rect,
+            "pending-play",
+            play_label,
+            false,
+        )
+        .clicked()
+    {
+        if is_playing {
+            state.playing_pending_id = None;
+            actions.push(CompactAction::StopPendingPlayback);
+        } else if let Some(path) = row.audio_path.clone() {
+            state.playing_pending_id = Some(row.id);
+            actions.push(CompactAction::PlayPending { id: row.id, path });
+        }
+    }
+    let share_rect = Rect::from_min_size(pos2(x + half_w + gap, y), vec2(half_w, MIN_TOUCH));
+    if can_audio
+        && chrome::action_button(
+            ui,
+            tokens,
+            motion,
+            share_rect,
+            "pending-share",
+            "Share audio",
+            false,
+        )
+        .clicked()
+    {
+        if let Some(path) = row.audio_path.clone() {
+            actions.push(CompactAction::SharePendingAudio {
+                id: row.id,
+                path,
+                title: row.title.clone(),
+            });
+        }
+    }
+    y = play_rect.bottom() + 12.0;
+
+    // Primary action: Transcribe now (or Download model if none installed).
+    let has_model = state.has_installed_model();
+    let primary_rect = Rect::from_min_size(pos2(x, y), vec2(width, MIN_TOUCH));
+    if has_model {
+        let label = if row.status == PendingRecordingStatus::Failed {
+            "Retry transcription"
+        } else {
+            "Transcribe now"
+        };
+        if chrome::action_button(
+            ui,
+            tokens,
+            motion,
+            primary_rect,
+            "pending-transcribe",
+            label,
+            true,
+        )
+        .clicked()
+        {
+            let language = state.pending_language.clone();
+            state.close_export_sheet(now);
+            actions.push(CompactAction::TranscribePending {
+                id: row.id,
+                language,
+            });
+        }
+    } else if chrome::action_button(
+        ui,
+        tokens,
+        motion,
+        primary_rect,
+        "pending-get-model",
+        "Download a model to transcribe",
+        true,
+    )
+    .clicked()
+    {
+        state.close_export_sheet(now);
+        state.open_settings(now);
+    }
+    y = primary_rect.bottom() + 10.0;
+
+    // Two-tap Delete button.
+    let del_rect = Rect::from_min_size(pos2(x, y), vec2(width, MIN_TOUCH));
+    let del_label = if state.pending_confirm_delete {
+        "Confirm delete recording"
+    } else {
+        "Delete recording"
+    };
+    let del_resp = a11y::touch(
+        ui,
+        tokens,
+        del_rect,
+        "pending-delete",
+        WidgetType::Button,
+        del_label,
+        true,
+    );
+    ui.painter().rect(
+        del_rect,
+        CornerRadius::same(tokens.radius.control),
+        if state.pending_confirm_delete {
+            tokens.record_red.gamma_multiply(0.18)
+        } else {
+            tokens.control_fill
+        },
+        Stroke::new(
+            1.0_f32,
+            if state.pending_confirm_delete {
+                tokens.record_red
+            } else {
+                tokens.hairline
+            },
+        ),
+        StrokeKind::Inside,
+    );
+    ui.painter().text(
+        del_rect.center(),
+        Align2::CENTER_CENTER,
+        del_label,
+        type_scale::row_title().font,
+        tokens.record_red_text,
+    );
+    if del_resp.clicked() {
+        if state.pending_confirm_delete {
+            state.pending_confirm_delete = false;
+            state.close_export_sheet(now);
+            actions.push(CompactAction::DeletePending(row.id));
+        } else {
+            state.pending_confirm_delete = true;
+        }
+    }
+
     actions
 }
 
