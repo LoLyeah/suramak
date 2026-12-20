@@ -607,11 +607,8 @@ fn draw_library_row(
         true,
     );
     let pill_center = map(play.center());
-    ui.painter().circle_filled(
-        pill_center,
-        16.0 * scale,
-        tokens.control_fill,
-    );
+    ui.painter()
+        .circle_filled(pill_center, 16.0 * scale, tokens.control_fill);
     ui.painter().circle_stroke(
         pill_center,
         16.0 * scale,

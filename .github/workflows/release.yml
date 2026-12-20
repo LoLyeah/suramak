@@ -293,16 +293,42 @@ jobs:
         with:
           key: windows-release
 
+      # Match ci.yml's windows job: sherpa-rs-sys hard-links/copies its DLLs
+      # into target\release\deps during its build script and panics if the
+      # directory does not exist yet or holds stale locked copies.
+      - name: Fresh sherpa-rs cache
+        shell: bash
+        run: |
+          rm -rf "$LOCALAPPDATA/sherpa-rs"
+          mkdir -p target/release/deps
+          rm -f target/release/deps/cargs.dll target/release/deps/sherpa-onnx-c-api.dll \
+                target/release/deps/onnxruntime*.dll || true
+
       # The same binaries the CI windows job builds: `suramak.exe` is the GUI
       # (the [[bin]] name of suramak-ui), `suramak-cli.exe` the console CLI.
       # Builds with Parakeet/diarization (`parakeet`) and Windows in-app updates
       # (`updates`). sherpa-onnx-c-api.dll is delay-loaded to preserve +crt-static.
       - name: Build release binaries (static CRT, Parakeet + updates)
+        shell: bash
         env:
           SURAMAK_WINDOWS_UPDATE_PUBKEY: ${{ secrets.WINDOWS_UPDATE_PUBKEY }}
         run: |
-          cargo build --release -p suramak-cli --features parakeet
-          cargo build --release -p suramak-ui --features parakeet,updates
+          set -euo pipefail
+          for attempt in 1 2; do
+            if cargo build --release -p suramak-cli --features parakeet && \
+               cargo build --release -p suramak-ui --features parakeet,updates; then
+              exit 0
+            fi
+            if [ "$attempt" -eq 1 ]; then
+              echo "Windows release build attempt $attempt failed; refreshing sherpa-rs cache and retrying once" >&2
+              rm -rf "$LOCALAPPDATA/sherpa-rs"
+              mkdir -p target/release/deps
+              rm -f target/release/deps/cargs.dll target/release/deps/sherpa-onnx-c-api.dll \
+                    target/release/deps/onnxruntime*.dll || true
+              sleep 5
+            fi
+          done
+          exit 1
 
       - name: Stage pinned sherpa-onnx DLLs
         shell: pwsh

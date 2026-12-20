@@ -197,9 +197,7 @@ impl Updater {
         let Some(handle) = self.handle.as_mut() else {
             return;
         };
-        if let Err(err) = handle.updater.check_for_updates() {
-            tracing::warn!(error = %err, "updates: the check request was refused");
-        }
+        imp::check_now(handle);
     }
 
     /// Sparkle manages its own UI and progress window on macOS.
@@ -951,6 +949,13 @@ mod imp {
             _menu_target: menu_target,
             automatic: automatic_checks,
         }))
+    }
+
+    /// Triggers an immediate user-initiated update check via Sparkle.
+    pub(super) fn check_now(handle: &mut Handle) {
+        if let Err(err) = handle.updater.check_for_updates() {
+            tracing::warn!(error = %err, "updates: the check request was refused");
+        }
     }
 
     /// Applies the automatic-checks policy to a running updater.

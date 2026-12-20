@@ -322,7 +322,31 @@ jobs:
         # M16F: make-app.sh copies target/release/suramak-cli into the bundle,
         # and the clean-machine smoke drives that binary — it must carry the
         # engine, or the smoke would prove nothing about the shipped app.
-        run: cargo build --release -p suramak-cli --features parakeet
+        #
+        # Run 50519958394 failed here with:
+        #   ld: warning: search path '.../Library/Caches/sherpa-rs/.../lib' not found
+        #   ld: library 'onnxruntime.1.17.1' not found
+        # because rust-cache restored a fresh sherpa-rs-sys whose cached -L path
+        # under ~/Library/Caches/sherpa-rs was absent, so cargo skipped its build
+        # script. If the runtime dylib is missing from that cache, clean
+        # sherpa-rs-sys so cargo re-fetches it before linking.
+        run: |
+          set -euo pipefail
+          mkdir -p target/release/deps
+          LIB="$(find "$HOME/Library/Caches/sherpa-rs" -name 'libonnxruntime*.dylib' -size +1M 2>/dev/null | head -1 || true)"
+          if [ -z "$LIB" ]; then
+            echo "sherpa-rs cache missing libonnxruntime*.dylib — cleaning sherpa-rs-sys so cargo re-fetches" >&2
+            rm -rf "$HOME/Library/Caches/sherpa-rs"
+            cargo clean -p sherpa-rs-sys --release || true
+          fi
+          if ! cargo build --release -p suramak-cli --features parakeet; then
+            echo "parakeet CLI build failed — clearing sherpa cache and retrying once" >&2
+            rm -rf "$HOME/Library/Caches/sherpa-rs"
+            cargo clean -p sherpa-rs-sys --release || true
+            mkdir -p target/release/deps
+            rm -f target/release/deps/libonnxruntime*.dylib target/release/deps/libsherpa* || true
+            cargo build --release -p suramak-cli --features parakeet
+          fi
 
       - name: Package dist/Suramak.app (ad-hoc codesign; embeds Sparkle)
         env:
