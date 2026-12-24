@@ -7381,7 +7381,12 @@ mod tests {
     fn the_hud_chord_field_refuses_reserved_chords_without_persisting() {
         let expected = suramak_taps::hotkey::default_hotkey().canonical();
         let mut state = AppState::new();
-        state.hud_chord_input = "cmd+space".to_string();
+        let (reserved_input, expected_fragment) = if cfg!(target_os = "linux") {
+            ("ctrl+q", "Suramak's Quit")
+        } else {
+            ("cmd+space", "reserved by the system")
+        };
+        state.hud_chord_input = reserved_input.to_string();
         let effects = state.apply_hud_chord_input();
         assert!(effects.is_empty(), "nothing is saved for a refused chord");
         assert_eq!(state.hud_settings.chord, expected);
@@ -7389,7 +7394,7 @@ mod tests {
             .hud_chord_error
             .as_deref()
             .unwrap_or_default()
-            .contains("reserved by the system"));
+            .contains(expected_fragment));
     }
 
     #[test]

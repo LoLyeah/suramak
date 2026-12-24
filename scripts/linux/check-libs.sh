@@ -80,7 +80,9 @@ if [ "$NEGATIVE" -eq 1 ]; then
     esac
     bak="${so}.hidden-test"
     mv "$so" "$bak"
-    if check_stage >/dev/null 2>&1; then
+    # Run check_stage in a subshell so `fail()`'s `exit 1` exits only the
+    # subshell instead of terminating this parent test script.
+    if ( check_stage ) >/dev/null 2>&1; then
       mv "$bak" "$so"
       fail "negative test FAILED: hiding $(basename "$so") still passed check_stage"
     fi
