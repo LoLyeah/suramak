@@ -52,17 +52,24 @@ fn linux_parakeet_rpath() {
     println!("cargo:rustc-link-arg-bins=-Wl,-rpath,$ORIGIN");
 }
 
-/// Windows + `parakeet`: delay-load `sherpa-onnx-c-api.dll` so `suramak-cli.exe`
-/// stays 100% static-CRT (`+crt-static`) and never fails at startup if the DLLs
-/// or Microsoft VC++ Redistributable (x64) are absent.
+/// Windows + `parakeet` / `vulkan`: delay-load `sherpa-onnx-c-api.dll` and
+/// `vulkan-1.dll` so `suramak-cli.exe` stays 100% static-CRT (`+crt-static`)
+/// and launches cleanly on GPU-less hosts or machines without Vulkan ICDs.
 fn windows_sherpa_delayload() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
-    if std::env::var_os("CARGO_FEATURE_PARAKEET").is_none() {
+    let parakeet = std::env::var_os("CARGO_FEATURE_PARAKEET").is_some();
+    let vulkan = std::env::var_os("CARGO_FEATURE_VULKAN").is_some();
+    if !parakeet && !vulkan {
         return;
     }
-    println!("cargo:rustc-link-arg-bins=/DELAYLOAD:sherpa-onnx-c-api.dll");
+    if parakeet {
+        println!("cargo:rustc-link-arg-bins=/DELAYLOAD:sherpa-onnx-c-api.dll");
+    }
+    if vulkan {
+        println!("cargo:rustc-link-arg-bins=/DELAYLOAD:vulkan-1.dll");
+    }
     println!("cargo:rustc-link-lib=delayimp");
 }
 

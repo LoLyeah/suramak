@@ -1,4 +1,4 @@
-//! `transcribe <input>... [--model id|path] [--lang auto|en|id] [--engine auto|coreml|metal|cpu]
+//! `transcribe <input>... [--model id|path] [--lang auto|en|id] [--engine auto|coreml|metal|vulkan|cpu]
 //! [--initial-prompt S] [--formats md,txt,json,srt,vtt] [--out-dir D] [--db] [--cancel N[,N]]
 //! [--standalone] [--no-wait]`
 //!
@@ -72,12 +72,14 @@ pub enum LangArg {
 /// `--engine` values (identical to `EngineSetting`, spelled for the CLI).
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum EngineArg {
-    /// Pick the best available engine (macOS: coreml → metal → cpu; elsewhere: cpu)
+    /// Pick the best available engine (macOS: coreml → metal → cpu; Windows/Linux: vulkan → cpu)
     Auto,
     /// Core ML encoder package on the ANE (macOS + `models download <id> --encoder`)
     Coreml,
     /// Metal GPU backend (macOS)
     Metal,
+    /// Vulkan GPU backend (Windows & Linux builds compiled with `--features vulkan`)
+    Vulkan,
     /// CPU only
     Cpu,
 }
@@ -88,6 +90,7 @@ impl From<EngineArg> for EngineSetting {
             EngineArg::Auto => EngineSetting::Auto,
             EngineArg::Coreml => EngineSetting::CoreML,
             EngineArg::Metal => EngineSetting::Metal,
+            EngineArg::Vulkan => EngineSetting::Vulkan,
             EngineArg::Cpu => EngineSetting::Cpu,
         }
     }
@@ -109,7 +112,7 @@ pub struct TranscribeArgs {
     #[arg(long, value_enum, default_value_t = LangArg::Auto)]
     pub lang: LangArg,
 
-    /// Engine: auto (settings.toml default), coreml (ANE), metal, cpu.
+    /// Engine: auto (settings.toml default), coreml (ANE), metal, vulkan (GPU), cpu.
     /// Defaults to `settings.asr.engine` (auto when unset).
     #[arg(long, value_enum)]
     pub engine: Option<EngineArg>,

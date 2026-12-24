@@ -305,14 +305,21 @@ fn transcription_section_head(ui: &mut egui::Ui, tokens: &Tokens, form: &mut Set
     let mut dirty = false;
     section(ui, tokens, "Transcription");
 
-    // Engine. Core ML and Metal exist on macOS only; hide them elsewhere while
-    // preserving a persisted value if a synced settings file carries one.
+    // Engine. Core ML and Metal exist on macOS only; Vulkan is offered on
+    // Windows and Linux builds compiled with `--features vulkan`. Persisted
+    // values from a synced settings file are always preserved.
     row(ui, tokens, "Engine", |ui| {
         let mut options: Vec<(EngineSetting, &str)> = if cfg!(target_os = "macos") {
             vec![
                 (EngineSetting::Auto, "auto"),
                 (EngineSetting::CoreML, "coreml"),
                 (EngineSetting::Metal, "metal"),
+                (EngineSetting::Cpu, "cpu"),
+            ]
+        } else if suramak_asr::vulkan_compiled() {
+            vec![
+                (EngineSetting::Auto, "auto"),
+                (EngineSetting::Vulkan, "vulkan"),
                 (EngineSetting::Cpu, "cpu"),
             ]
         } else {

@@ -103,19 +103,28 @@ fn linux_parakeet_rpath() {
     println!("cargo:rustc-link-arg-bins=-Wl,-rpath,$ORIGIN");
 }
 
-/// Windows + `parakeet`: delay-load `sherpa-onnx-c-api.dll` so `suramak.exe`
-/// stays 100% static-CRT (`+crt-static`, no `VCRUNTIME`/`MSVCP` imports in the
-/// EXE) and never crashes at startup if the DLLs or VC++ Redistributable are
-/// absent. `suramak_asr::parakeet::runtime_available()` probes the DLL safely
+/// Windows + `parakeet` / `vulkan`: delay-load `sherpa-onnx-c-api.dll` and
+/// `vulkan-1.dll` so `suramak.exe` stays 100% static-CRT (`+crt-static`, no
+/// `VCRUNTIME`/`MSVCP` imports in the EXE) and never crashes at startup if
+/// optional runtime DLLs or a Vulkan ICD are absent.
+/// `suramak_asr::parakeet::runtime_available()` and
+/// `suramak_asr::whisper::vulkan_runtime_available()` probe each DLL safely
 /// before any FFI call.
 fn windows_sherpa_delayload() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
-    if std::env::var_os("CARGO_FEATURE_PARAKEET").is_none() {
+    let parakeet = std::env::var_os("CARGO_FEATURE_PARAKEET").is_some();
+    let vulkan = std::env::var_os("CARGO_FEATURE_VULKAN").is_some();
+    if !parakeet && !vulkan {
         return;
     }
-    println!("cargo:rustc-link-arg-bins=/DELAYLOAD:sherpa-onnx-c-api.dll");
+    if parakeet {
+        println!("cargo:rustc-link-arg-bins=/DELAYLOAD:sherpa-onnx-c-api.dll");
+    }
+    if vulkan {
+        println!("cargo:rustc-link-arg-bins=/DELAYLOAD:vulkan-1.dll");
+    }
     println!("cargo:rustc-link-lib=delayimp");
 }
 

@@ -4,7 +4,10 @@
 //! exits 0 on success.
 
 use anyhow::{Context, Result};
-use suramak_asr::{coreml_compiled, metal_compiled, system_info};
+use suramak_asr::{
+    coreml_compiled, metal_compiled, system_info, vulkan_available, vulkan_compiled,
+    vulkan_devices, vulkan_runtime_available,
+};
 use suramak_core::models;
 use suramak_core::paths;
 use suramak_core::settings::Settings;
@@ -223,10 +226,62 @@ fn print_engines(models_dir: &std::path::Path) {
             "available (whisper.cpp compiled with Metal)".to_string()
         }
     );
+    let vk_compiled = vulkan_compiled();
+    println!(
+        "  vulkan:      {}",
+        if macos {
+            "not used on macOS (macOS uses Core ML / Metal)".to_string()
+        } else if !vk_compiled {
+            "not compiled into this build (feature `vulkan` is off — rebuild with `--features vulkan` to enable GPU acceleration)".to_string()
+        } else {
+            match vulkan_runtime_available() {
+                Err(reason) => format!("compiled in, runtime unavailable ({reason})"),
+                Ok(()) => {
+                    let devices = vulkan_devices();
+                    if vulkan_available() {
+                        format!(
+                            "available ({} device(s) detected; hardware GPU ready)",
+                            devices.len()
+                        )
+                    } else if devices.is_empty() {
+                        "compiled in, no Vulkan GPU devices detected (will use cpu)".to_string()
+                    } else {
+                        format!(
+                            "compiled in, only software Vulkan rasterizer(s) detected ({} skipped — will use cpu)",
+                            devices.len()
+                        )
+                    }
+                }
+            }
+        }
+    );
+    if !macos && vk_compiled && vulkan_runtime_available().is_ok() {
+        for dev in vulkan_devices() {
+            let tag = if suramak_asr::whisper::is_software_vulkan_device(&dev.name) {
+                "software — skipped by auto"
+            } else {
+                "hardware GPU"
+            };
+            if dev.total_vram_bytes > 0 {
+                println!(
+                    "    - [{}] {} ({} free / {} total, {})",
+                    dev.id,
+                    dev.name,
+                    human_size(dev.free_vram_bytes as u64),
+                    human_size(dev.total_vram_bytes as u64),
+                    tag
+                );
+            } else {
+                println!("    - [{}] {} ({})", dev.id, dev.name, tag);
+            }
+        }
+    }
     println!(
         "  auto order:  {}",
         if macos {
             "coreml (when the model's encoder package is installed) → metal → cpu"
+        } else if vk_compiled {
+            "vulkan (when a hardware Vulkan GPU is available) → cpu"
         } else {
             "cpu"
         }

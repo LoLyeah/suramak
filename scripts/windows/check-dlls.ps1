@@ -16,6 +16,7 @@ param(
     [Parameter(Mandatory = $true)]
     [string]$StageDir,
     [string]$Manifest = "packaging/sherpa-dlls-windows.tsv",
+    [switch]$ExpectVulkan,
     [switch]$NegativeTest
 )
 
@@ -94,7 +95,18 @@ foreach ($exe in @("suramak.exe", "suramak-cli.exe")) {
     if ($deps -notmatch '(?i)Image has the following delay load dependencies:[\s\S]*sherpa-onnx-c-api\.dll') {
         throw "Expected sherpa-onnx-c-api.dll to be delay-loaded in $exe!`n$deps"
     }
-    Write-Host "PE-CRT-OK: $exe (no VCRUNTIME/MSVCP imports, sherpa-onnx-c-api.dll delay-loaded)"
+    if ($ExpectVulkan) {
+        if ($deps -notmatch '(?i)Image has the following delay load dependencies:[\s\S]*vulkan-1\.dll') {
+            throw "Expected vulkan-1.dll to be delay-loaded in $exe!`n$deps"
+        }
+        $eagerSection = ($deps -split '(?i)Image has the following delay load dependencies:')[0]
+        if ($eagerSection -match '(?im)^\s*vulkan-1\.dll\s*$') {
+            throw "vulkan-1.dll must be delay-loaded (not eagerly imported) in $exe!`n$deps"
+        }
+        Write-Host "PE-CRT-OK: $exe (no VCRUNTIME/MSVCP imports, sherpa-onnx-c-api.dll + vulkan-1.dll delay-loaded)"
+    } else {
+        Write-Host "PE-CRT-OK: $exe (no VCRUNTIME/MSVCP imports, sherpa-onnx-c-api.dll delay-loaded)"
+    }
 }
 
 if ($NegativeTest) {

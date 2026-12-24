@@ -73,5 +73,8 @@ pub use queue::{
 pub use speech_transcriber::{
     SpeechTranscriberEngine, SttAssetState, SttAuthorization, SttResult, SttSpan,
 };
-pub use whisper::{coreml_compiled, metal_compiled, system_info, AsrError, ContextCache};
+pub use whisper::{
+    coreml_compiled, metal_compiled, system_info, vulkan_available, vulkan_compiled,
+    vulkan_devices, vulkan_runtime_available, AsrError, ContextCache, VulkanDevice,
+};
 pub use worker::{Job, JobStage, Worker, WorkerEvent};

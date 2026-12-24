@@ -177,6 +177,163 @@ pub fn metal_compiled() -> bool {
     system_info().contains("Metal :")
 }
 
+/// Whether this build carries the `vulkan` cargo feature (or the linked
+/// whisper.cpp reports a Vulkan backend).
+///
+/// Checking `cfg!(feature = "vulkan")` first avoids touching whisper.cpp when
+/// the feature is compiled in and also gives callers a compile-time truth.
+pub fn vulkan_compiled() -> bool {
+    cfg!(feature = "vulkan") || system_info().contains("Vulkan :")
+}
+
+/// One physical Vulkan device reported by `ggml-vulkan`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VulkanDevice {
+    /// Device index expected by `WhisperContextParameters::gpu_device`.
+    pub id: i32,
+    /// Human-readable device description from the Vulkan ICD.
+    pub name: String,
+    /// Free device-local VRAM in bytes (0 when the driver does not report it).
+    pub free_vram_bytes: usize,
+    /// Total device-local VRAM in bytes (0 when the driver does not report it).
+    pub total_vram_bytes: usize,
+}
+
+/// Whether the Vulkan loader (`vulkan-1.dll` on Windows) can be loaded right now.
+///
+/// On Windows builds with `vulkan`, `vulkan-1.dll` is delay-loaded so the
+/// executables keep `+crt-static` and still start on machines without a Vulkan
+/// ICD or loader. Probing it once with `LoadLibraryExW` before any FFI call lets
+/// callers degrade cleanly to CPU instead of hitting a delay-load SEH exception.
+pub fn vulkan_runtime_available() -> Result<(), String> {
+    if !cfg!(feature = "vulkan") {
+        return Err("this build was compiled without the `vulkan` feature".to_string());
+    }
+    #[cfg(all(windows, feature = "vulkan"))]
+    {
+        windows_vulkan_probe().clone()
+    }
+    #[cfg(not(all(windows, feature = "vulkan")))]
+    {
+        Ok(())
+    }
+}
+
+#[cfg(all(windows, feature = "vulkan"))]
+fn windows_vulkan_probe() -> &'static Result<(), String> {
+    use std::ffi::{c_void, OsStr};
+    use std::os::windows::ffi::OsStrExt;
+
+    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+    const LOAD_LIBRARY_SEARCH_DEFAULT_DIRS: u32 = 0x0000_1000;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LoadLibraryExW(
+            lp_lib_file_name: *const u16,
+            h_file: *mut c_void,
+            dw_flags: u32,
+        ) -> *mut c_void;
+        fn FreeLibrary(h_lib_module: *mut c_void) -> i32;
+        fn GetLastError() -> u32;
+    }
+
+    static PROBE: OnceLock<Result<(), String>> = OnceLock::new();
+    PROBE.get_or_init(|| {
+        let wide: Vec<u16> = OsStr::new("vulkan-1.dll")
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
+        let flags = LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS;
+        // SAFETY: `wide` is NUL-terminated UTF-16; `h_file` is null per Win32 docs.
+        let handle = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), flags) };
+        if !handle.is_null() {
+            // SAFETY: `handle` was just returned by `LoadLibraryExW`.
+            unsafe {
+                let _ = FreeLibrary(handle);
+            }
+            Ok(())
+        } else {
+            let code = unsafe { GetLastError() };
+            Err(format!(
+                "vulkan-1.dll could not be loaded (Win32 error {code}). \
+                 Install or update your GPU driver (Vulkan 1.2+ ICD) to enable Vulkan acceleration"
+            ))
+        }
+    })
+}
+
+/// Returns `true` for CPU-emulated / software Vulkan rasterizers that must never
+/// be chosen by `Auto` (AVX2 CPU is faster and more reliable than software Vulkan).
+pub fn is_software_vulkan_device(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("llvmpipe")
+        || lower.contains("lavapipe")
+        || lower.contains("swiftshader")
+        || lower.contains("microsoft basic render")
+        || lower.contains("software rasterizer")
+        || lower.contains("software renderer")
+    {
+        return true;
+    }
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| tok == "cpu")
+}
+
+/// Picks the first hardware (non-software) Vulkan device from `devices`.
+///
+/// `ggml-vulkan` lists discrete GPUs ahead of integrated GPUs, so taking the
+/// first non-software entry naturally prefers a discrete GPU when present.
+pub fn usable_vulkan_device(devices: &[VulkanDevice]) -> Option<&VulkanDevice> {
+    devices
+        .iter()
+        .find(|d| !d.name.trim().is_empty() && !is_software_vulkan_device(&d.name))
+}
+
+/// Enumerates all Vulkan devices visible to `ggml-vulkan`.
+///
+/// Returns an empty list when the `vulkan` feature is not compiled in, when the
+/// Vulkan loader cannot be loaded, or when no Vulkan ICD is installed.
+pub fn vulkan_devices() -> Vec<VulkanDevice> {
+    if vulkan_runtime_available().is_err() {
+        return Vec::new();
+    }
+    #[cfg(feature = "vulkan")]
+    {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            whisper_rs::vulkan::list_devices()
+                .into_iter()
+                .map(|d| VulkanDevice {
+                    id: d.id,
+                    name: d.name,
+                    free_vram_bytes: d.vram.free,
+                    total_vram_bytes: d.vram.total,
+                })
+                .collect()
+        }))
+        .unwrap_or_default()
+    }
+    #[cfg(not(feature = "vulkan"))]
+    {
+        Vec::new()
+    }
+}
+
+/// Whether at least one usable hardware Vulkan GPU is ready right now.
+///
+/// Cached for the process lifetime so routing and UI checks stay cheap and never
+/// re-enumerate Vulkan ICDs on every job or frame.
+pub fn vulkan_available() -> bool {
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        if vulkan_runtime_available().is_err() {
+            return false;
+        }
+        usable_vulkan_device(&vulkan_devices()).is_some()
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Core ML engagement probe
 // ---------------------------------------------------------------------------
@@ -525,6 +682,26 @@ impl ContextCache {
         if !self.contexts.contains_key(&key) {
             let mut params = WhisperContextParameters::default();
             params.use_gpu(use_gpu);
+            // On non-macOS Vulkan builds, validate the delay-loaded Vulkan
+            // runtime and select the first non-software hardware GPU before
+            // calling into whisper.cpp FFI.
+            #[cfg(all(not(target_os = "macos"), feature = "vulkan"))]
+            if use_gpu {
+                if let Err(reason) = vulkan_runtime_available() {
+                    return Err(AsrError::ModelLoad {
+                        path: model_path.to_path_buf(),
+                        message: reason,
+                    });
+                }
+                let devices = vulkan_devices();
+                let Some(dev) = usable_vulkan_device(&devices) else {
+                    return Err(AsrError::ModelLoad {
+                        path: model_path.to_path_buf(),
+                        message: "no usable hardware Vulkan GPU device was detected".to_string(),
+                    });
+                };
+                params.gpu_device(dev.id);
+            }
             let ctx = WhisperContext::new_with_params(model_path, params).map_err(|e| {
                 AsrError::ModelLoad {
                     path: model_path.to_path_buf(),
@@ -1405,5 +1582,81 @@ mod tests {
                 std::ptr::null_mut(),
             )
         };
+    }
+
+    #[test]
+    fn software_vulkan_rasterizers_are_rejected_and_hardware_gpus_accepted() {
+        for sw in [
+            "llvmpipe (LLVM 18.1.3, 256 bits)",
+            "Lavapipe",
+            "SwiftShader Device (Subzero)",
+            "Microsoft Basic Render Driver",
+            "Software Rasterizer",
+            "Vulkan CPU Emulation",
+        ] {
+            assert!(
+                is_software_vulkan_device(sw),
+                "expected software device to be rejected: {sw}"
+            );
+        }
+        for hw in [
+            "AMD Radeon RX 7800 XT",
+            "NVIDIA GeForce RTX 4070",
+            "Intel(R) Arc(TM) A770 Graphics",
+            "Intel(R) UHD Graphics 770",
+            "AMD Radeon(TM) Graphics",
+        ] {
+            assert!(
+                !is_software_vulkan_device(hw),
+                "expected hardware GPU to be accepted: {hw}"
+            );
+        }
+    }
+
+    #[test]
+    fn usable_vulkan_device_skips_software_and_picks_first_hardware_gpu() {
+        let devices = vec![
+            VulkanDevice {
+                id: 0,
+                name: "llvmpipe (LLVM 18.1.3, 256 bits)".to_string(),
+                free_vram_bytes: 0,
+                total_vram_bytes: 0,
+            },
+            VulkanDevice {
+                id: 1,
+                name: "AMD Radeon RX 7800 XT".to_string(),
+                free_vram_bytes: 15 * 1024 * 1024 * 1024,
+                total_vram_bytes: 16 * 1024 * 1024 * 1024,
+            },
+            VulkanDevice {
+                id: 2,
+                name: "Intel(R) UHD Graphics 770".to_string(),
+                free_vram_bytes: 4 * 1024 * 1024 * 1024,
+                total_vram_bytes: 8 * 1024 * 1024 * 1024,
+            },
+        ];
+        let picked = usable_vulkan_device(&devices).expect("should pick hardware GPU");
+        assert_eq!(picked.id, 1);
+        assert_eq!(picked.name, "AMD Radeon RX 7800 XT");
+
+        let only_sw = vec![devices[0].clone()];
+        assert!(usable_vulkan_device(&only_sw).is_none());
+        assert!(usable_vulkan_device(&[]).is_none());
+    }
+
+    #[test]
+    fn vulkan_probe_is_honest_for_this_build() {
+        if cfg!(feature = "vulkan") {
+            assert!(vulkan_compiled());
+            // Enumerating devices must never panic even on headless runners.
+            let _ = vulkan_devices();
+            let _ = vulkan_available();
+        } else {
+            let err = vulkan_runtime_available()
+                .expect_err("without the vulkan feature, runtime probe must report Err");
+            assert!(err.contains("vulkan"), "unexpected message: {err}");
+            assert!(vulkan_devices().is_empty());
+            assert!(!vulkan_available());
+        }
     }
 }

@@ -178,6 +178,13 @@ fn speech_transcriber_degradation(err: &AsrError, fallback: EngineId) -> String 
     )
 }
 
+/// M29.1: the warning for a Vulkan→CPU runtime degradation (pure; pinned by a
+/// test). `err` carries the GPU load/inference error so the user knows why the
+/// job ran on CPU instead.
+fn vulkan_degradation(err: &AsrError) -> String {
+    format!("Vulkan GPU could not run ({err}) — falling back to cpu")
+}
+
 /// Builds the pipeline's checkpoint stream for one job (M22A).
 ///
 /// `None` (no durable job) leaves the pipeline exactly as it was: a full run from
@@ -321,6 +328,58 @@ fn run_worker(jobs: Receiver<Job>, events: Sender<WorkerEvent>) {
                     &mut on_progress,
                 ),
                 Err(err) => Err(err),
+            }
+        } else if plan.engine == EngineId::Vulkan {
+            // M29.1: Vulkan GPU load or inference failure (OOM, driver reset,
+            // missing ICD) degrades automatically to CPU with an honest warning
+            // — never a hard failure unless the job was cancelled or the model
+            // file itself is missing.
+            let gpu_attempt = match cache.get_or_load(&job.model_path, true) {
+                Ok(ctx) => pipeline::transcribe_file(
+                    ctx,
+                    &job.input,
+                    &job.model_path,
+                    &job.lang,
+                    job.initial_prompt.as_deref(),
+                    whisper::default_threads(),
+                    &plan,
+                    samples.take(),
+                    &job.cancel,
+                    checkpoint_run(durable.as_ref(), &mut on_segment),
+                    &mut on_stage,
+                    &mut on_progress,
+                ),
+                Err(err) => Err(err),
+            };
+            match gpu_attempt {
+                Ok(outcome) => Ok(outcome),
+                Err(AsrError::Cancelled) => Err(AsrError::Cancelled),
+                Err(err @ AsrError::ModelFileMissing(_)) => Err(err),
+                Err(err) => {
+                    tracing::warn!(job_id, "vulkan gpu failed ({err}); falling back to cpu");
+                    let cpu_plan = engine::EngineDecision::cpu();
+                    match cache.get_or_load(&job.model_path, false) {
+                        Ok(ctx) => pipeline::transcribe_file(
+                            ctx,
+                            &job.input,
+                            &job.model_path,
+                            &job.lang,
+                            job.initial_prompt.as_deref(),
+                            whisper::default_threads(),
+                            &cpu_plan,
+                            samples.take(),
+                            &job.cancel,
+                            checkpoint_run(durable.as_ref(), &mut on_segment),
+                            &mut on_stage,
+                            &mut on_progress,
+                        )
+                        .map(|mut outcome| {
+                            outcome.warnings.insert(0, vulkan_degradation(&err));
+                            outcome
+                        }),
+                        Err(load_err) => Err(load_err),
+                    }
+                }
             }
         } else {
             match cache.get_or_load(&job.model_path, plan.engine.use_gpu()) {
@@ -524,6 +583,25 @@ mod tests {
             speech_transcriber_degradation(&AsrError::SpeechTranscriberUnsupported, EngineId::Cpu);
         assert!(
             warning.contains("feature `speech-transcriber`"),
+            "unexpected: {warning}"
+        );
+    }
+
+    /// M29.1: the Vulkan→CPU degradation warning names the GPU error and CPU fallback.
+    #[test]
+    fn the_vulkan_degradation_warning_names_reason_and_cpu_fallback() {
+        let err = AsrError::Inference("vkAllocateMemory: VK_ERROR_OUT_OF_DEVICE_MEMORY".into());
+        let warning = vulkan_degradation(&err);
+        assert!(
+            warning.contains("Vulkan GPU could not run"),
+            "unexpected: {warning}"
+        );
+        assert!(
+            warning.contains("VK_ERROR_OUT_OF_DEVICE_MEMORY"),
+            "unexpected: {warning}"
+        );
+        assert!(
+            warning.contains("falling back to cpu"),
             "unexpected: {warning}"
         );
     }

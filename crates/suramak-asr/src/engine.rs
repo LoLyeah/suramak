@@ -8,7 +8,9 @@
 //! [`EngineDecision`] and always report the engine that actually ran.
 //!
 //! Whisper backends: `CoreML` (Core ML encoder on the ANE, macOS), `Metal` (GPU
-//! decoder, macOS) and `Cpu`.
+//! decoder, macOS), `Vulkan` (GPU acceleration on Windows & Linux when compiled
+//! with the opt-in `vulkan` feature and a hardware Vulkan GPU is present), and
+//! `Cpu`.
 //!
 //! M10A adds the **fast engine** — `Parakeet` (NVIDIA Parakeet TDT 0.6B v3 int8 via
 //! sherpa-onnx, `docs/WORKORDER-M10A.md`). M10B adds the **macOS fast path** —
@@ -50,6 +52,9 @@ pub enum EngineId {
     /// whisper.cpp on the Metal backend.
     #[serde(rename = "metal")]
     Metal,
+    /// whisper.cpp on the Vulkan GPU backend (Windows & Linux, opt-in feature).
+    #[serde(rename = "vulkan")]
+    Vulkan,
     /// whisper.cpp on CPU.
     #[serde(rename = "cpu")]
     Cpu,
@@ -68,6 +73,7 @@ impl EngineId {
         match self {
             EngineId::CoreML => "coreml",
             EngineId::Metal => "metal",
+            EngineId::Vulkan => "vulkan",
             EngineId::Cpu => "cpu",
             EngineId::Parakeet => "parakeet",
             EngineId::SpeechTranscriber => "speech-transcriber",
@@ -82,12 +88,13 @@ impl EngineId {
 
     /// Value for whisper.cpp's `use_gpu` context parameter.
     ///
-    /// Metal and Core ML both keep the ggml decoder on the GPU (the Core ML package only
-    /// replaces the *encoder*); CPU turns the GPU off. Parakeet and SpeechTranscriber are
-    /// not whisper backends, so this is `false` and callers must not load a whisper
-    /// context for them ([`EngineId::is_whisper`]).
+    /// Metal, Core ML (whose encoder package only replaces the *encoder*), and
+    /// Vulkan all run the ggml backend on the GPU; CPU turns the GPU off.
+    /// Parakeet and SpeechTranscriber are not whisper backends, so this is
+    /// `false` and callers must not load a whisper context for them
+    /// ([`EngineId::is_whisper`]).
     pub fn use_gpu(self) -> bool {
-        matches!(self, EngineId::CoreML | EngineId::Metal)
+        matches!(self, EngineId::CoreML | EngineId::Metal | EngineId::Vulkan)
     }
 }
 
@@ -103,6 +110,12 @@ pub struct EngineAvailability {
     pub coreml_compiled: bool,
     /// The linked whisper.cpp was built with Metal support.
     pub metal_compiled: bool,
+    /// The linked whisper.cpp was built with Vulkan support (M29.1, opt-in).
+    pub vulkan_compiled: bool,
+    /// At least one usable hardware Vulkan GPU is present at runtime (software
+    /// rasterizers such as `llvmpipe` and Microsoft Basic Render Driver are
+    /// excluded so `Auto` never picks software Vulkan over AVX2 CPU).
+    pub vulkan_available: bool,
     /// The Core ML encoder package for the selected model is installed.
     pub encoder_installed: bool,
     /// This build carries the `parakeet` cargo feature (sherpa-onnx linked).
@@ -134,6 +147,8 @@ impl EngineAvailability {
             macos: cfg!(target_os = "macos"),
             coreml_compiled: crate::whisper::coreml_compiled(),
             metal_compiled: crate::whisper::metal_compiled(),
+            vulkan_compiled: crate::whisper::vulkan_compiled(),
+            vulkan_available: crate::whisper::vulkan_available(),
             encoder_installed: models::encoder_installed(model_path),
             parakeet_compiled: crate::parakeet::compiled(),
             parakeet_installed: models::parakeet_installed(models_dir),
@@ -142,13 +157,22 @@ impl EngineAvailability {
         }
     }
 
-    /// The best engine that is not Core ML: Metal when available, else CPU.
+    /// The best engine that is not Core ML: Metal on macOS, Vulkan on
+    /// Windows/Linux when compiled and a hardware GPU is available, else CPU.
     pub fn best_without_coreml(&self) -> EngineId {
         if self.macos && self.metal_compiled {
             EngineId::Metal
+        } else if !self.macos && self.vulkan_compiled && self.vulkan_available {
+            EngineId::Vulkan
         } else {
             EngineId::Cpu
         }
+    }
+
+    /// Whether the Vulkan whisper backend can run on this machine: non-macOS,
+    /// `vulkan` feature compiled in, and at least one hardware Vulkan GPU ready.
+    pub fn vulkan_ready(&self) -> bool {
+        !self.macos && self.vulkan_compiled && self.vulkan_available
     }
 
     /// Whether the fast engine could run: feature compiled in **and** the model
@@ -179,6 +203,14 @@ impl EngineDecision {
     fn new(engine: EngineId, warning: Option<String>) -> Self {
         Self { engine, warning }
     }
+
+    /// A warning-free CPU decision (used when a GPU attempt degrades at runtime).
+    pub(crate) fn cpu() -> Self {
+        Self {
+            engine: EngineId::Cpu,
+            warning: None,
+        }
+    }
 }
 
 /// Why Core ML cannot be used, if it cannot.
@@ -205,6 +237,8 @@ fn auto_whisper(avail: &EngineAvailability) -> EngineId {
         EngineId::CoreML
     } else if avail.macos && avail.metal_compiled {
         EngineId::Metal
+    } else if avail.vulkan_ready() {
+        EngineId::Vulkan
     } else {
         EngineId::Cpu
     }
@@ -327,6 +361,36 @@ pub fn resolve_engine(
                 )
             }
         },
+        EngineSetting::Vulkan => {
+            if avail.macos {
+                let fallback = auto_whisper(avail);
+                EngineDecision::new(
+                    fallback,
+                    Some(format!(
+                        "Vulkan is used on Windows and Linux (macOS uses Core ML / Metal) — using {}",
+                        fallback.as_str()
+                    )),
+                )
+            } else if !avail.vulkan_compiled {
+                EngineDecision::new(
+                    EngineId::Cpu,
+                    Some(
+                        "Vulkan requested but this build was compiled without the `vulkan` feature — using cpu"
+                            .to_string(),
+                    ),
+                )
+            } else if !avail.vulkan_available {
+                EngineDecision::new(
+                    EngineId::Cpu,
+                    Some(
+                        "Vulkan requested but no usable hardware Vulkan GPU was detected — using cpu"
+                            .to_string(),
+                    ),
+                )
+            } else {
+                EngineDecision::new(EngineId::Vulkan, None)
+            }
+        }
         EngineSetting::Auto => EngineDecision::new(auto_whisper(avail), None),
     }
 }
@@ -355,12 +419,21 @@ mod tests {
             macos,
             coreml_compiled: coreml,
             metal_compiled: metal,
+            vulkan_compiled: false,
+            vulkan_available: false,
             encoder_installed: encoder,
             parakeet_compiled: false,
             parakeet_installed: false,
             speech_transcriber_compiled: false,
             speech_transcriber_available: false,
         }
+    }
+
+    /// The same availability with Vulkan compiled in and a hardware GPU ready.
+    fn with_vulkan(mut base: EngineAvailability) -> EngineAvailability {
+        base.vulkan_compiled = true;
+        base.vulkan_available = true;
+        base
     }
 
     /// The same availability with the fast engine compiled in and installed.
@@ -383,6 +456,8 @@ mod tests {
         macos: true,
         coreml_compiled: true,
         metal_compiled: true,
+        vulkan_compiled: false,
+        vulkan_available: false,
         encoder_installed: true,
         parakeet_compiled: false,
         parakeet_installed: false,
@@ -394,6 +469,8 @@ mod tests {
         macos: true,
         coreml_compiled: true,
         metal_compiled: true,
+        vulkan_compiled: false,
+        vulkan_available: false,
         encoder_installed: false,
         parakeet_compiled: false,
         parakeet_installed: false,
@@ -405,6 +482,8 @@ mod tests {
         macos: true,
         coreml_compiled: false,
         metal_compiled: true,
+        vulkan_compiled: false,
+        vulkan_available: false,
         encoder_installed: true,
         parakeet_compiled: false,
         parakeet_installed: false,
@@ -416,6 +495,8 @@ mod tests {
         macos: false,
         coreml_compiled: false,
         metal_compiled: false,
+        vulkan_compiled: false,
+        vulkan_available: false,
         encoder_installed: false,
         parakeet_compiled: false,
         parakeet_installed: false,
@@ -529,14 +610,17 @@ mod tests {
     fn use_gpu_matches_the_engine() {
         assert!(EngineId::CoreML.use_gpu());
         assert!(EngineId::Metal.use_gpu());
+        assert!(EngineId::Vulkan.use_gpu());
         assert!(!EngineId::Cpu.use_gpu());
         assert!(!EngineId::Parakeet.use_gpu());
         assert!(!EngineId::SpeechTranscriber.use_gpu());
+        assert!(EngineId::Vulkan.is_whisper());
         assert!(EngineId::Cpu.is_whisper());
         assert!(!EngineId::Parakeet.is_whisper());
         assert!(!EngineId::SpeechTranscriber.is_whisper());
         assert_eq!(EngineId::CoreML.as_str(), "coreml");
         assert_eq!(EngineId::Metal.as_str(), "metal");
+        assert_eq!(EngineId::Vulkan.as_str(), "vulkan");
         assert_eq!(EngineId::Cpu.as_str(), "cpu");
         assert_eq!(EngineId::Parakeet.as_str(), "parakeet");
         assert_eq!(EngineId::SpeechTranscriber.as_str(), "speech-transcriber");
@@ -547,12 +631,70 @@ mod tests {
         for (id, text) in [
             (EngineId::CoreML, "\"coreml\""),
             (EngineId::Metal, "\"metal\""),
+            (EngineId::Vulkan, "\"vulkan\""),
             (EngineId::Cpu, "\"cpu\""),
             (EngineId::Parakeet, "\"parakeet\""),
             (EngineId::SpeechTranscriber, "\"speech-transcriber\""),
         ] {
             assert_eq!(serde_json::to_string(&id).unwrap(), text);
         }
+    }
+
+    #[test]
+    fn vulkan_routing_on_windows_and_linux() {
+        let vk_ready = with_vulkan(OTHER);
+        // Auto selects Vulkan when compiled and a hardware GPU is available.
+        let decision = resolve_engine(EngineSetting::Auto, false, None, &vk_ready);
+        assert_eq!(decision.engine, EngineId::Vulkan);
+        assert_eq!(decision.warning, None);
+
+        // Indonesian stays on Whisper (Vulkan) even when fast engine is ON.
+        let vk_and_parakeet = with_parakeet(vk_ready);
+        for lang in ["id", "ID", "id-ID"] {
+            let decision = resolve_engine(EngineSetting::Auto, true, Some(lang), &vk_and_parakeet);
+            assert_eq!(decision.engine, EngineId::Vulkan, "{lang}");
+            assert_eq!(decision.warning, None, "{lang}");
+        }
+
+        // Explicit Vulkan overrides Parakeet for covered languages (same rule as Metal/CoreML).
+        let decision = resolve_engine(EngineSetting::Vulkan, true, Some("en"), &vk_and_parakeet);
+        assert_eq!(decision.engine, EngineId::Vulkan);
+        assert_eq!(decision.warning, None);
+
+        // Compiled without a hardware GPU -> Auto silently picks CPU, explicit Vulkan warns.
+        let mut compiled_no_gpu = OTHER;
+        compiled_no_gpu.vulkan_compiled = true;
+        assert_eq!(
+            resolve_engine(EngineSetting::Auto, false, None, &compiled_no_gpu).engine,
+            EngineId::Cpu
+        );
+        let explicit_no_gpu = resolve_engine(EngineSetting::Vulkan, false, None, &compiled_no_gpu);
+        assert_eq!(explicit_no_gpu.engine, EngineId::Cpu);
+        assert!(explicit_no_gpu
+            .warning
+            .expect("missing GPU must warn")
+            .contains("no usable hardware Vulkan GPU"));
+
+        // Without the feature -> explicit Vulkan warns and falls back to CPU.
+        let no_feature = resolve_engine(EngineSetting::Vulkan, false, None, &OTHER);
+        assert_eq!(no_feature.engine, EngineId::Cpu);
+        assert!(no_feature
+            .warning
+            .expect("missing feature must warn")
+            .contains("`vulkan` feature"));
+
+        // On macOS, Auto never picks Vulkan and explicit Vulkan warns + uses macOS auto.
+        let mac_with_vk = with_vulkan(MAC_FULL);
+        assert_eq!(
+            resolve_engine(EngineSetting::Auto, false, None, &mac_with_vk).engine,
+            EngineId::CoreML
+        );
+        let mac_explicit_vk = resolve_engine(EngineSetting::Vulkan, false, None, &mac_with_vk);
+        assert_eq!(mac_explicit_vk.engine, EngineId::CoreML);
+        assert!(mac_explicit_vk
+            .warning
+            .expect("macOS explicit Vulkan must warn")
+            .contains("Windows and Linux"));
     }
 
     #[test]

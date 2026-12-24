@@ -14,7 +14,8 @@ pub enum LangMode {
 ///
 /// `Auto` resolves to the best engine the platform, build and installed models can
 /// offer: on macOS Core ML (ANE encoder, only when the encoder package is installed) →
-/// Metal → CPU; on other platforms CPU. See `suramak-asr::engine::resolve_engine`.
+/// Metal → CPU; on Windows/Linux Vulkan (when compiled in and a hardware Vulkan
+/// GPU is detected) → CPU. See `suramak-asr::engine::resolve_engine`.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub enum EngineSetting {
     #[default]
@@ -24,6 +25,9 @@ pub enum EngineSetting {
     CoreML,
     #[serde(rename = "metal")]
     Metal,
+    /// M29.1: Vulkan GPU acceleration for whisper.cpp on Windows & Linux.
+    #[serde(rename = "vulkan")]
+    Vulkan,
     #[serde(rename = "cpu")]
     Cpu,
 }
@@ -35,6 +39,7 @@ impl EngineSetting {
             EngineSetting::Auto => "auto",
             EngineSetting::CoreML => "coreml",
             EngineSetting::Metal => "metal",
+            EngineSetting::Vulkan => "vulkan",
             EngineSetting::Cpu => "cpu",
         }
     }
@@ -525,6 +530,7 @@ mod tests {
             EngineSetting::Auto,
             EngineSetting::CoreML,
             EngineSetting::Metal,
+            EngineSetting::Vulkan,
             EngineSetting::Cpu,
         ] {
             let mut settings = Settings::default();

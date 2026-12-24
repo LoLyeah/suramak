@@ -33,6 +33,11 @@ capture-test = ["capture"]
 # targets below (see `[target.'cfg(target_os = "macos")'.dependencies]`), and available
 # on every target so the CI cross-check can compile it explicitly.
 coreml = ["whisper-rs/coreml"]
+# M29.1: Vulkan GPU acceleration for whisper.cpp on Windows and Linux (default OFF
+# so builds without a Vulkan SDK / glslc stay zero-setup; enabled in CI/release
+# jobs that provide Vulkan headers + glslc). Degrades cleanly to CPU at runtime
+# when `vulkan-1.dll` / `libvulkan.so.1` or a hardware Vulkan adapter is absent.
+vulkan = ["whisper-rs/vulkan"]
 # M10A: the Parakeet fast engine (sherpa-rs / sherpa-onnx, Rust-native ONNX Runtime).
 # OFF by default: builds without the feature are exactly as before (the engine is
 # never routed to; `parakeet::compiled()` is false). `sherpa-rs/sys` exposes the raw

@@ -81,10 +81,26 @@ pub fn hard_exit(code: i32) -> ! {
         // touches no Rust state and never returns.
         unsafe { libc::_exit(code) }
     }
-    #[cfg(not(unix))]
+    #[cfg(all(windows, feature = "vulkan"))]
     {
-        // Windows (compile-only port today) has no ggml Metal; the CRT's
-        // atexit handlers are acceptable for this fallback.
+        // M29.1: match Unix `_exit(2)` when ggml-vulkan is linked so static
+        // Vulkan ICD / ggml destructors cannot hang or abort if the user quits
+        // while a GPU job is still in flight after the 250 ms teardown grace.
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentProcess() -> *mut std::ffi::c_void;
+            fn TerminateProcess(h_process: *mut std::ffi::c_void, u_exit_code: u32) -> i32;
+        }
+        // SAFETY: terminates the current process immediately with `code`.
+        unsafe {
+            let _ = TerminateProcess(GetCurrentProcess(), code as u32);
+        }
+        std::process::exit(code)
+    }
+    #[cfg(all(not(unix), not(all(windows, feature = "vulkan"))))]
+    {
+        // CPU-only Windows build has no ggml GPU backend; the CRT's atexit
+        // handlers are safe here.
         std::process::exit(code)
     }
 }
