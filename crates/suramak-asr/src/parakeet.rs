@@ -24,9 +24,10 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use suramak_core::models;
-use suramak_core::transcript::Segment;
+use suramak_core::transcript::{Segment, WordTiming};
 
 use crate::whisper::AsrError;
+use crate::words::{words_for_segment, TokenSpan};
 
 /// Whether this build carries the `parakeet` feature.
 pub const fn compiled() -> bool {
@@ -146,40 +147,64 @@ impl ParakeetResult {
 
 /// Reconstructs [`Segment`]s from a [`ParakeetResult`] (token timestamps in seconds).
 ///
-/// - No tokens and no text → no segments (the pipeline treats that as "no speech").
+/// Convenience wrapper around [`segments_and_words_from_result`] when the caller
+/// does not need word-level alignment.
+pub fn segments_from_result(result: &ParakeetResult, audio_ms: i64) -> Vec<Segment> {
+    segments_and_words_from_result(result, audio_ms).0
+}
+
+/// Reconstructs [`Segment`]s and estimated [`WordTiming`]s from a
+/// [`ParakeetResult`] (M10A + M29.2).
+///
+/// - No tokens and no text → no segments and no words (the pipeline treats that
+///   as "no speech").
 /// - A pause of at least [`SEGMENT_GAP_S`] between consecutive tokens starts a
 ///   new segment; each segment ends where the next one starts (the last one ends
 ///   at the end of the audio — `audio_ms`).
 /// - Timestamps missing or not parallel to the tokens → **one** segment
-///   `[0, audio_ms]` carrying the whole text: the honest mapping when the model
-///   gives no token times at all.
-pub fn segments_from_result(result: &ParakeetResult, audio_ms: i64) -> Vec<Segment> {
+///   `[0, audio_ms]` carrying the whole text and an **empty** word list: the
+///   honest mapping when the model gives no token times at all.
+/// - When token timestamps are present and valid, each token `i` spans
+///   `[t_i, t_{i+1}]` (with the last token of a segment ending at the segment's
+///   `end_ms`) and is mapped onto whole words through [`words_for_segment`],
+///   preserving subword merging, hyphenation/contractions, punctuation
+///   attachment, monotonicity, and segment-span clamping.
+pub fn segments_and_words_from_result(
+    result: &ParakeetResult,
+    audio_ms: i64,
+) -> (Vec<Segment>, Vec<WordTiming>) {
     let audio_ms = audio_ms.max(0);
     if result.tokens.is_empty() {
         let text = result.text.trim().to_string();
         if text.is_empty() {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
-        return vec![Segment {
-            idx: 0,
-            start_ms: 0,
-            end_ms: audio_ms,
-            text,
-        }];
+        return (
+            vec![Segment {
+                idx: 0,
+                start_ms: 0,
+                end_ms: audio_ms,
+                text,
+            }],
+            Vec::new(),
+        );
     }
     let tokens = &result.tokens;
     let timestamps_s = &result.timestamps_s;
     if tokens.len() != timestamps_s.len() {
         let text = tokens.concat().trim().to_string();
         if text.is_empty() {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
-        return vec![Segment {
-            idx: 0,
-            start_ms: 0,
-            end_ms: audio_ms,
-            text,
-        }];
+        return (
+            vec![Segment {
+                idx: 0,
+                start_ms: 0,
+                end_ms: audio_ms,
+                text,
+            }],
+            Vec::new(),
+        );
     }
 
     // Group token indices at pauses ≥ SEGMENT_GAP_S.
@@ -211,30 +236,72 @@ pub fn segments_from_result(result: &ParakeetResult, audio_ms: i64) -> Vec<Segme
     }
 
     let mut segments = Vec::with_capacity(merged.len());
-    for (n, (first, last)) in merged.iter().enumerate() {
-        let text = tokens[*first..=*last].concat().trim().to_string();
+    let mut words = Vec::new();
+    for (n, &(first, last)) in merged.iter().enumerate() {
+        let text = tokens[first..=last].concat().trim().to_string();
         if text.is_empty() {
             continue;
         }
-        let start_ms = ((timestamps_s[*first].max(0.0) * 1000.0).round() as i64).min(audio_ms);
+        let start_ms = token_time_ms(timestamps_s[first], audio_ms).unwrap_or(0);
         // The segment runs to the start of the next one (pauses belong to the
         // segment that precedes them); the last one runs to the audio end. Both
         // ends are clamped into the clip.
         let end_ms = match merged.get(n + 1) {
-            Some((next_first, _)) => {
-                ((timestamps_s[*next_first].max(0.0) * 1000.0).round() as i64).min(audio_ms)
+            Some(&(next_first, _)) => {
+                token_time_ms(timestamps_s[next_first], audio_ms).unwrap_or(audio_ms)
             }
             None => audio_ms,
         }
         .max(start_ms);
+        let seg_idx = segments.len() as u32;
+
+        // Build per-token spans for M15.6 / M29.2 word alignment. Any invalid
+        // (negative or non-finite) token timestamp becomes -1 so
+        // `words_for_segment` refuses the segment honestly instead of guessing.
+        let mut spans = Vec::with_capacity(last - first + 1);
+        for i in first..=last {
+            let (t0, t1) = match token_time_ms(timestamps_s[i], audio_ms) {
+                Some(t0) => {
+                    let next_end = if i < last {
+                        match token_time_ms(timestamps_s[i + 1], audio_ms) {
+                            Some(next_t0) => next_t0.clamp(t0, end_ms),
+                            None => -1,
+                        }
+                    } else {
+                        end_ms
+                    };
+                    if next_end < 0 {
+                        (-1, -1)
+                    } else {
+                        (
+                            t0.clamp(start_ms, end_ms),
+                            next_end.max(t0.clamp(start_ms, end_ms)),
+                        )
+                    }
+                }
+                None => (-1, -1),
+            };
+            spans.push(TokenSpan::new(tokens[i].as_bytes().to_vec(), t0, t1, 1.0));
+        }
+        words.extend(words_for_segment(seg_idx, &text, start_ms, end_ms, &spans));
+
         segments.push(Segment {
-            idx: segments.len() as u32,
+            idx: seg_idx,
             start_ms,
             end_ms,
             text,
         });
     }
-    segments
+    (segments, words)
+}
+
+/// Converts a Parakeet token timestamp (seconds) into clamped milliseconds, or
+/// `None` if the timestamp is negative or non-finite.
+fn token_time_ms(seconds: f32, audio_ms: i64) -> Option<i64> {
+    if !seconds.is_finite() || seconds < 0.0 {
+        return None;
+    }
+    Some(((seconds * 1000.0).round() as i64).min(audio_ms))
 }
 
 /// Whether a token holds no alphanumeric character at all (pure punctuation,
@@ -817,5 +884,167 @@ mod tests {
     #[test]
     fn with_the_feature_the_engine_is_compiled() {
         assert!(compiled());
+    }
+
+    // -----------------------------------------------------------------------
+    // M29.2 — Parakeet word-level timestamps into M15.6 WordTiming
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn parakeet_words_merge_subwords_punctuation_hyphens_and_contractions() {
+        let raw_tokens = [
+            " We", " don", "'t", " skip", " well", "-", "known", " Sur", "amak", " tests", ".",
+            " Next", " turn", "!",
+        ];
+        let times = vec![
+            0.00, 0.20, 0.35, 0.50, 0.80, 0.95, 1.05, 1.30, 1.50, 1.75, 1.95, // seg 0
+            2.60, 2.90, 3.20, // seg 1
+        ];
+        let res = ParakeetResult {
+            text: raw_tokens.concat(),
+            tokens: tokens(&raw_tokens),
+            timestamps_s: times,
+        };
+        let (segments, words) = segments_and_words_from_result(&res, 4_000);
+        assert_eq!(segments.len(), 2);
+
+        let seg0_words: Vec<&WordTiming> = words.iter().filter(|w| w.segment_idx == 0).collect();
+        let seg0_texts: Vec<&str> = seg0_words.iter().map(|w| w.text.as_str()).collect();
+        assert_eq!(
+            seg0_texts,
+            vec!["We", "don't", "skip", "well-known", "Suramak", "tests."]
+        );
+        // Contraction spans both sub-tokens (" don" + "'t") up to " skip".
+        assert_eq!((seg0_words[1].start_ms, seg0_words[1].end_ms), (200, 500));
+        // Hyphenated word spans " well", "-", "known" up to " Sur".
+        assert_eq!((seg0_words[3].start_ms, seg0_words[3].end_ms), (800, 1300));
+        // Subword brand name spans " Sur" + "amak" up to " tests".
+        assert_eq!((seg0_words[4].start_ms, seg0_words[4].end_ms), (1300, 1750));
+        // Punctuation stays attached to the final word and runs to seg 0's end.
+        assert_eq!((seg0_words[5].start_ms, seg0_words[5].end_ms), (1750, 2600));
+
+        let seg1_words: Vec<&WordTiming> = words.iter().filter(|w| w.segment_idx == 1).collect();
+        let seg1_texts: Vec<&str> = seg1_words.iter().map(|w| w.text.as_str()).collect();
+        assert_eq!(seg1_texts, vec!["Next", "turn!"]);
+        assert_eq!(
+            seg1_words.iter().map(|w| w.word_idx).collect::<Vec<_>>(),
+            vec![0, 1],
+            "word indices restart densely at 0 per segment"
+        );
+        assert_eq!((seg1_words[0].start_ms, seg1_words[0].end_ms), (2600, 2900));
+        assert_eq!((seg1_words[1].start_ms, seg1_words[1].end_ms), (2900, 4000));
+    }
+
+    #[test]
+    fn parakeet_words_are_monotonic_non_overlapping_and_clamped_per_segment() {
+        let raw_tokens = [
+            " The", " quick", " brown", " fox", ".", " Sur", "amak", " runs", " fast", ".",
+        ];
+        // Include a slight backward jitter (0.45 -> 0.42) and a timestamp past
+        // audio_ms (5.5 > 4.0) to verify clamping and monotonicity.
+        let times = vec![0.0, 0.25, 0.45, 0.42, 0.70, 1.40, 1.60, 1.90, 2.20, 5.50];
+        let res = ParakeetResult {
+            text: raw_tokens.concat(),
+            tokens: tokens(&raw_tokens),
+            timestamps_s: times,
+        };
+        let (segments, words) = segments_and_words_from_result(&res, 4_000);
+        assert_eq!(segments.len(), 2);
+        assert!(!words.is_empty());
+
+        for seg in &segments {
+            let seg_words: Vec<&WordTiming> =
+                words.iter().filter(|w| w.segment_idx == seg.idx).collect();
+            assert!(!seg_words.is_empty());
+            for (k, w) in seg_words.iter().enumerate() {
+                assert_eq!(w.word_idx, k as u32);
+                assert!(
+                    w.start_ms >= seg.start_ms && w.end_ms <= seg.end_ms,
+                    "{w:?} vs {seg:?}"
+                );
+                assert!(w.start_ms <= w.end_ms, "{w:?}");
+                if k > 0 {
+                    assert!(
+                        w.start_ms >= seg_words[k - 1].start_ms,
+                        "word starts must be monotonic: {:?} vs {:?}",
+                        seg_words[k - 1],
+                        w
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn parakeet_words_are_empty_when_timestamps_are_missing_or_invalid() {
+        // Missing timestamps -> single segment, zero words (never fabricated).
+        let no_times = ParakeetResult {
+            text: "hello world".to_string(),
+            tokens: tokens(&[" hello", " world"]),
+            timestamps_s: Vec::new(),
+        };
+        let (segments, words) = segments_and_words_from_result(&no_times, 2_000);
+        assert_eq!(segments.len(), 1);
+        assert!(words.is_empty());
+
+        // Negative or NaN timestamp refuses that segment's words honestly.
+        let bad_time = ParakeetResult {
+            text: "hello world".to_string(),
+            tokens: tokens(&[" hello", " world"]),
+            timestamps_s: vec![0.0, f32::NAN],
+        };
+        let (segments, words) = segments_and_words_from_result(&bad_time, 2_000);
+        assert_eq!(segments.len(), 1);
+        assert!(words.is_empty());
+    }
+
+    #[test]
+    fn parakeet_words_round_trip_in_store_and_turn_stale_on_edit() {
+        let dir =
+            std::env::temp_dir().join(format!("suramak-parakeet-words-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let store = suramak_core::store::Store::open(&dir.join("suramak.db")).expect("open store");
+        let raw_tokens = [" Hello", " Sur", "amak", "."];
+        let res = ParakeetResult {
+            text: raw_tokens.concat(),
+            tokens: tokens(&raw_tokens),
+            timestamps_s: vec![0.10, 0.40, 0.55, 0.80],
+        };
+        let (segments, words) = segments_and_words_from_result(&res, 1_200);
+        let transcript = suramak_core::transcript::Transcript::new(
+            "parakeet.wav".to_string(),
+            suramak_core::transcript::Source::File {
+                name: "parakeet.wav".to_string(),
+            },
+            MODEL_ID.to_string(),
+            Some("en".to_string()),
+            None,
+            segments,
+        );
+        store
+            .insert_transcript_with_words(&transcript, &words)
+            .expect("insert with parakeet words");
+
+        let alignment = store
+            .word_alignment(transcript.id)
+            .expect("load word alignment");
+        let loaded: Vec<&WordTiming> = alignment.words().collect();
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].text, "Hello");
+        assert_eq!(loaded[1].text, "Suramak.");
+        assert!(alignment.stale.is_empty());
+
+        // Editing the segment marks Parakeet alignment stale identically to Whisper.
+        store
+            .update_segment_text(transcript.id, 0, "Hello Suramak edited.")
+            .expect("edit segment");
+        let after = store
+            .word_alignment(transcript.id)
+            .expect("reload word alignment");
+        assert!(after.segment(0).is_none());
+        assert!(after.stale.contains(&0));
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -40,5 +40,60 @@
 	<string>https://github.com/LoLyeah/suramak/releases/latest/download/appcast.xml</string>
 	<key>SUPublicEDKey</key>
 	<string>U1VSQU1BSy1QTEFDRUhPTERFUi1FRDI1NTE5LUtFWSE=</string>
+	<key>CFBundleDocumentTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>Audio File</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+			<key>CFBundleTypeExtensions</key>
+			<array>
+				<string>wav</string>
+				<string>mp3</string>
+				<string>flac</string>
+				<string>ogg</string>
+				<string>opus</string>
+				<string>m4a</string>
+				<string>aac</string>
+			</array>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>public.audio</string>
+				<string>com.microsoft.waveform-audio</string>
+				<string>public.mp3</string>
+				<string>org.xiph.flac</string>
+				<string>org.xiph.ogg</string>
+				<string>org.xiph.opus</string>
+				<string>public.mpeg-4-audio</string>
+			</array>
+		</dict>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>Video File</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+			<key>CFBundleTypeExtensions</key>
+			<array>
+				<string>mp4</string>
+				<string>mov</string>
+				<string>m4v</string>
+				<string>mkv</string>
+				<string>webm</string>
+			</array>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>public.mpeg-4</string>
+				<string>com.apple.quicktime-movie</string>
+				<string>com.apple.m4v-video</string>
+				<string>org.matroska.mkv</string>
+				<string>org.webmproject.webm</string>
+			</array>
+		</dict>
+	</array>
 </dict>
 </plist>

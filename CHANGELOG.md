@@ -4,6 +4,16 @@ All notable changes to Suramak. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+### Added
+- **Linux release parity (M28.1):** Added `suramak-ui` `capture` feature, Linux `$ORIGIN` (`--disable-new-dtags`) rpath wiring in `suramak-ui` and `suramak-cli`, Linux `sherpa-onnx` bundling/verification/clean-env smoke scripts (`scripts/linux/{bundle-sherpa-libs,check-libs,smoke-parakeet}.sh`), and Linux CI/release packaging with `capture,parakeet` and `.sha256` checksums.
+- **Parakeet word-level timestamps (M29.2):** Mapped Parakeet token timestamps into M15.6 `WordTiming` rows (`parakeet::segments_and_words_from_result` → `pipeline::transcribe_file_parakeet`), giving English/EU Parakeet transcripts click-to-seek word chips, karaoke playback, and sticky stale-on-edit parity with Whisper.
+- **OS file associations & "Open With…" handoff (M30.1):** Declared supported audio/video formats in `packaging/Info.plist` (`CFBundleDocumentTypes`), opt-in Inno Setup `Open with` registration (`packaging/windows/suramak.iss`), and Linux `suramak.desktop` (`Exec=suramak %F` + `MimeType=`), routing cold-launch and secondary-launch file arguments through `suramak-core::ipc` (`IpcCommand::OpenFiles`) into the running GUI queue and raising the window.
+- **Portable library backup & restore (M30.5):** Pure-Rust `.suramak-backup` archives (`suramak-core::backup`: `VACUUM INTO` snapshot, `settings.toml`, optional `recordings/` + `audio/`, versioned `manifest.json` with SHA-256 verification, zero models/secrets), `suramak-cli library backup|inspect|restore`, and Desktop Settings **Library backup → Export backup…**.
+
+### Fixed
+- **Android CI CMake pinning (M28.2):** Pinned `cmake==3.31.6` in `android-spike` and `android-smoke` jobs (matching `android-build` and `release.yml`).
+- **Docs & release summaries (M28.4):** Disclosed Windows Ed25519 update checks in `README.md` Privacy copy, synced `PRODUCT.md` / `docs/PLAN-M28-M31.md`, and added `docs/releases/{v0.9.0,v0.10.0,v0.11.0}.md`.
+
 ## [0.11.0] - 2026-12-20
 
 ### Added

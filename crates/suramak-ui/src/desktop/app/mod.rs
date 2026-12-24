@@ -1405,6 +1405,12 @@ pub struct AppState {
     /// M28: maps submitted WAV path -> `(pending_recording_id, part_count)` so
     /// completion marks the `pending_recordings` row `Transcribed` and respects `keep_audio`.
     pub pending_job_map: std::collections::HashMap<PathBuf, (Uuid, u32)>,
+    /// M30.5: whether desktop portable library backups include `recordings/` & `audio/`.
+    pub backup_include_audio: bool,
+    /// M30.5: true while a background portable library backup is running.
+    pub backup_running: bool,
+    /// M30.5: inline backup result line `(message, is_error)` in Settings.
+    pub backup_status: Option<(String, bool)>,
 }
 
 /// M24A: what the Library's watch row says.
@@ -1682,6 +1688,8 @@ pub enum Effect {
         dark_theme: bool,
         dest: PathBuf,
     },
+    /// M30.5: write a portable `.suramak-backup` archive on a background thread.
+    ExportLibraryBackup { include_audio: bool, dest: PathBuf },
     /// M17.2: download a pinned local SLM GGUF model in the background.
     DownloadSlmModel { id: String },
     /// M17.2: cancel the in-flight local SLM download (preserves `.part`).
@@ -1811,6 +1819,25 @@ impl AppState {
             pending_recordings: Vec::new(),
             playing_pending: None,
             pending_job_map: std::collections::HashMap::new(),
+            backup_include_audio: false,
+            backup_running: false,
+            backup_status: None,
+        }
+    }
+
+    /// M30.5: records the result of a desktop portable library backup export.
+    pub fn on_library_backup_finished(&mut self, result: Result<String, String>) {
+        self.backup_running = false;
+        match result {
+            Ok(msg) => {
+                self.backup_status = Some((msg.clone(), false));
+                self.set_status(msg, false);
+            }
+            Err(err) => {
+                let msg = format!("Backup failed: {err}");
+                self.backup_status = Some((msg.clone(), true));
+                self.set_status(msg, true);
+            }
         }
     }
 

@@ -91,6 +91,37 @@ jobs:
           cargo check -p suramak-asr --features capture
           cargo test -p suramak-asr --features capture
 
+      # M28.1: Linux release-feature parity (capture + Parakeet/diarization +
+      # $ORIGIN rpath + clean-env ldd/dlopen smoke).
+      - name: Linux release parity — capture + parakeet ($ORIGIN + clean-env smoke)
+        run: |
+          set -euo pipefail
+          mkdir -p target/release/deps
+          rm -f target/release/deps/libonnxruntime*.so* target/release/deps/libsherpa*.so* || true
+          cargo check -p suramak-ui --features capture,parakeet
+          for attempt in 1 2; do
+            if cargo build --release -p suramak-cli --features capture,parakeet; then
+              break
+            fi
+            if [ "$attempt" -eq 1 ]; then
+              echo "Linux parakeet CLI build attempt 1 failed; refreshing sherpa-rs cache and retrying once" >&2
+              rm -rf "$HOME/.cache/sherpa-rs"
+              cargo clean -p sherpa-rs-sys --release || true
+              mkdir -p target/release/deps
+              rm -f target/release/deps/libonnxruntime*.so* target/release/deps/libsherpa*.so* || true
+              sleep 5
+            else
+              exit 1
+            fi
+          done
+          STAGE="build/linux-ci-stage"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE"
+          cp target/release/suramak-cli "$STAGE/"
+          bash scripts/linux/bundle-sherpa-libs.sh "$STAGE" target/release
+          bash scripts/linux/check-libs.sh "$STAGE" --negative-test
+          bash scripts/linux/smoke-parakeet.sh "$STAGE"
+
       - name: Cross-check suramak-glass (aarch64-apple-darwin)
         run: cargo check -p suramak-glass --target aarch64-apple-darwin
 
@@ -823,6 +854,14 @@ jobs:
           yes | "$SDKM" --licenses > /dev/null || true
           "$SDKM" --install "platform-tools" "platforms;android-35" "build-tools;35.0.0"
 
+      # M28.2: pin CMake 3.31 (matching android-build and release.yml) so Ubuntu
+      # runner CMake 4.5 does not break opusic-sys's NDK Ninja version probe.
+      - name: Pin CMake 3.31 for the Android cross-build
+        run: |
+          python3 -m pip install --user --quiet "cmake==3.31.6"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/cmake" --version | head -1
+
       - name: Build the debug APK (scripts/android/build-apk.sh)
         run: bash scripts/android/build-apk.sh
 
@@ -899,6 +938,14 @@ jobs:
           command -v ninja || (sudo apt-get update && sudo apt-get install -y ninja-build)
           cmake --version
           ninja --version
+
+      # M28.2: pin CMake 3.31 (matching android-build and release.yml) so Ubuntu
+      # runner CMake 4.5 does not break opusic-sys's NDK Ninja version probe.
+      - name: Pin CMake 3.31 for the Android cross-build
+        run: |
+          python3 -m pip install --user --quiet "cmake==3.31.6"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/cmake" --version | head -1
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2

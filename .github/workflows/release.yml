@@ -136,41 +136,69 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: System dependencies (cmake for whisper.cpp; libasound2-dev kept for the future Linux capture feature)
+      - name: System dependencies (cmake for whisper.cpp; libasound2-dev for Linux capture/loopback; binutils for ELF checks)
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake libasound2-dev
+          sudo apt-get install -y cmake libasound2-dev binutils
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
 
-      - name: Build (app + CLI)
-        run: cargo build --release -p suramak-ui -p suramak-cli
+      - name: Prepare sherpa-rs shared library destination
+        run: |
+          mkdir -p target/release/deps
+          rm -f target/release/deps/libonnxruntime*.so* target/release/deps/libsherpa*.so* || true
 
-      - name: Package (app binary + CLI + .desktop + icon)
+      - name: Build (app + CLI, capture + Parakeet/diarization)
+        run: |
+          set -euo pipefail
+          for attempt in 1 2; do
+            if cargo build --release -p suramak-ui --features capture,parakeet && \
+               cargo build --release -p suramak-cli --features capture,parakeet; then
+              exit 0
+            fi
+            if [ "$attempt" -eq 1 ]; then
+              echo "Linux release build attempt $attempt failed; refreshing sherpa-rs cache and retrying once" >&2
+              rm -rf "$HOME/.cache/sherpa-rs"
+              cargo clean -p sherpa-rs-sys --release || true
+              mkdir -p target/release/deps
+              rm -f target/release/deps/libonnxruntime*.so* target/release/deps/libsherpa*.so* || true
+              sleep 5
+            fi
+          done
+          exit 1
+
+      - name: Package (app binary + CLI + sherpa libs + .desktop + icon + .sha256)
         run: |
           TAG="${GITHUB_REF_NAME}"
           DIR="suramak-${TAG}-linux-x86_64"
           mkdir -p "pkg/${DIR}"
           cp target/release/suramak target/release/suramak-cli "pkg/${DIR}/"
+          bash scripts/linux/bundle-sherpa-libs.sh "pkg/${DIR}" target/release
           cp assets/logo/icons/linux/suramak-256.png "pkg/${DIR}/suramak.png"
-          cp README.md LICENSE "pkg/${DIR}/"
+          cp README.md LICENSE packaging/THIRD-PARTY-NOTICES.txt "pkg/${DIR}/"
           printf '%s\n' \
             '[Desktop Entry]' \
             'Name=Suramak' \
             'Comment=Private, on-device transcription' \
-            'Exec=suramak' \
+            'Exec=suramak %F' \
             'Icon=suramak' \
             'Terminal=false' \
             'Type=Application' \
             'Categories=AudioVideo;Audio;Utility;' \
+            'MimeType=audio/wav;audio/x-wav;audio/mpeg;audio/flac;audio/ogg;audio/opus;audio/mp4;audio/x-m4a;audio/aac;audio/webm;video/mp4;video/quicktime;video/x-m4v;video/x-matroska;video/webm;' \
             > "pkg/${DIR}/suramak.desktop"
+          bash scripts/linux/check-libs.sh "pkg/${DIR}" --negative-test
+          bash scripts/linux/smoke-parakeet.sh "pkg/${DIR}"
           tar -czf "${DIR}.tar.gz" -C pkg "${DIR}"
+          sha256sum "${DIR}.tar.gz" > "${DIR}.tar.gz.sha256"
 
       - uses: actions/upload-artifact@v7
         with:
           name: linux-app
-          path: suramak-*-linux-x86_64.tar.gz
+          path: |
+            suramak-*-linux-x86_64.tar.gz
+            suramak-*-linux-x86_64.tar.gz.sha256
 
   android-app:
     name: Android app (signed APK, arm64-v8a)
@@ -537,6 +565,7 @@ jobs:
             Suramak-*.zip
             Suramak-*.dmg
             suramak-*-linux-x86_64.tar.gz
+            suramak-*-linux-x86_64.tar.gz.sha256
             suramak-*-windows-x86_64.zip
             suramak-*-windows-x86_64.zip.sha256
             Suramak-*-windows-x86_64-setup.exe

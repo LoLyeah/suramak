@@ -1,7 +1,17 @@
 # M28–M31 — Post-v0.10.0 Milestone Plan
 
-Status: **owner-review draft (2026-12-20).** Baseline: Suramak `v0.10.0` (commit `a3567ff`, SQLite schema `v15`). No workorder is cut from this document until approved slice by slice.
+Status: **Wave 1 executed (2026-12-24).** Baseline: Suramak `v0.11.0` (commit `dea440f`, SQLite schema `v16`, including `docs/WORKORDER-M28.md` "Record first, transcribe later").
 Supersedes as the active forward roadmap: `docs/PLAN.md` (M0–M4), `docs/PLAN-M13-ANDROID.md`, `docs/PLAN-M14-WINDOWS.md`, `docs/PLAN-M15-M18.md`, and `docs/reports/M21-roadmap.md` (all retained as historical records).
+
+> **Wave 1 execution status (2026-12-24):**
+> - **M28.1 (Linux release parity):** **Implemented** — `suramak-ui` `capture` feature, Linux `$ORIGIN` (`--disable-new-dtags`) rpath in `suramak-ui`/`suramak-cli` `build.rs`, `scripts/linux/{bundle-sherpa-libs,check-libs,smoke-parakeet}.sh`, and Linux CI/release wiring (`capture,parakeet` + `.sha256`).
+> - **M28.2 (CI hygiene):** **Implemented** — pinned `cmake==3.31.6` in `android-spike` and `android-smoke` (`suramak-android-spike` remains load-bearing for `scripts/android/build-apk.sh`, so it is kept intact).
+> - **M28.3 (Signing & updater activation):** **Owner action pending** (requires private Ed25519 keys / repo secrets + SignPath Foundation application).
+> - **M28.4 (Docs & release notes):** **Implemented** — updated `README.md` Privacy & capabilities, synced `PRODUCT.md`, and added `docs/releases/{v0.9.0,v0.10.0,v0.11.0}.md`.
+> - **M29.2 (Parakeet word timings):** **Implemented** — `parakeet::segments_and_words_from_result` wired into `pipeline::transcribe_file_parakeet` with unit + store stale-on-edit tests.
+> - **M30.1 (File associations & IPC handoff):** **Implemented** — `CFBundleDocumentTypes` (`packaging/Info.plist`), opt-in Inno Setup `associatefiles` task (`packaging/windows/suramak.iss`), Linux `.desktop` `MimeType=` / `%F`, and `IpcCommand::OpenFiles` + cold-launch/secondary-launch argv handoff.
+> - **M30.5 (Portable library backup/restore):** **Implemented** — `suramak-core::backup` (ZIP + `VACUUM INTO` + `manifest.json` SHA-256 verification), `suramak-cli library backup|inspect|restore`, and Desktop Settings `Export backup…`.
+> - **M29.1 (Windows/Linux Vulkan GPU):** **Deferred to its own dedicated gate PR** (owner decision, 2026-12-24).
 
 ---
 

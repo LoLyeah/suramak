@@ -156,8 +156,13 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(windows)]
     notify_windows::set_app_user_model_id();
     let smoke = Smoke::from_env();
+    let initial_open_files = if smoke.is_none() {
+        suramak_core::ipc::collect_open_file_args(std::env::args_os())
+    } else {
+        Vec::new()
+    };
     // One Suramak at a time (skipped in smoke modes — transient runs).
-    acquire_instance_lock(smoke.is_none());
+    acquire_instance_lock(smoke.is_none(), &initial_open_files);
     // M26B: remove decode temp files left by a killed process, before the first
     // job can create a live one. After the instance lock, so a second launch
     // never sweeps the running instance's live mapping.
@@ -173,7 +178,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     if smoke.is_none() {
         watch_for_activation(&event_loop);
     }
-    let mut app = App::new(smoke, Some(event_loop.create_proxy()));
+    let mut app = App::new(smoke, Some(event_loop.create_proxy()), initial_open_files);
     // Every quit flavor ends in `App::exiting` (winit dispatches `LoopExiting`
     // on the way out), which tears down and hard-exits — see `App::quit`. For
     // Cmd-Q that happens inside AppKit's `applicationWillTerminate:`, *before*
@@ -215,11 +220,40 @@ fn watch_for_activation(event_loop: &EventLoop<UserEvent>) {
     }
 }
 
-/// Exits with code 2 when another instance holds the data-directory lock; a
+/// M30.1: hands file arguments from a secondary launch ("Open With…" / double-click)
+/// to an already-running Suramak GUI via the shared-queue loopback IPC server.
+/// Returns `true` if the live GUI accepted the files.
+fn handoff_open_files_to_running_instance(open_files: &[PathBuf]) -> bool {
+    if open_files.is_empty() {
+        return false;
+    }
+    let Ok(ipc_path) = paths::ipc_path() else {
+        return false;
+    };
+    let Some(client) = suramak_core::ipc::IpcClient::connect_live(&ipc_path) else {
+        return false;
+    };
+    match client.open_files(open_files) {
+        Ok(count) => {
+            tracing::info!(
+                count,
+                "handed OS open-file args to running Suramak instance"
+            );
+            true
+        }
+        Err(err) => {
+            tracing::warn!("open-file IPC handoff failed: {err}");
+            false
+        }
+    }
+}
+
+/// Exits with code 2 when another instance holds the data-directory lock (or
+/// exits 0 if OS "Open With…" files were handed off to the running GUI); a
 /// lock that cannot even be created only warns (an unusual data dir should not
 /// block the app).
 #[cfg(not(windows))]
-fn acquire_instance_lock(active: bool) {
+fn acquire_instance_lock(active: bool, open_files: &[PathBuf]) {
     if !active {
         return;
     }
@@ -230,6 +264,9 @@ fn acquire_instance_lock(active: bool) {
             // elsewhere `acquire` cannot fail this way — see `instance`.
             #[cfg(unix)]
             Err(instance::GuardError::AlreadyRunning) => {
+                if handoff_open_files_to_running_instance(open_files) {
+                    std::process::exit(0);
+                }
                 eprintln!(
                     "suramak: another Suramak instance is already running — quit it and start again."
                 );
@@ -247,21 +284,23 @@ fn acquire_instance_lock(active: bool) {
     }
 }
 
-/// Windows (M14b, D2): a named mutex guards the single instance, and a second
-/// launch **raises the running window and exits 0** — it did what the user asked
-/// (the unix guard's exit 2 carries a message to a terminal; a GUI launch has no
-/// console to write to, and the subsystem is `windows`).
+/// Windows (M14b, D2 + M30.1): a named mutex guards the single instance, and a
+/// second launch hands off any "Open With…" file arguments via IPC, **raises
+/// the running window, and exits 0** — it did what the user asked (the unix
+/// guard's exit 2 carries a message to a terminal; a GUI launch has no console
+/// to write to, and the subsystem is `windows`).
 ///
 /// A guard that cannot even be created only warns, exactly like the unix path: an
 /// unusual logon should not block the app.
 #[cfg(windows)]
-fn acquire_instance_lock(active: bool) {
+fn acquire_instance_lock(active: bool, open_files: &[PathBuf]) {
     if !active {
         return;
     }
     match instance_windows::claim() {
         Ok(instance_windows::Claim::Primary) => {}
         Ok(instance_windows::Claim::Secondary) => {
+            let _ = handoff_open_files_to_running_instance(open_files);
             // The launch's intent (Suramak in front) is satisfied either way, so
             // the code comes from the protocol's plan (0) — also when the signal
             // itself failed: this process must not linger.
@@ -545,10 +584,17 @@ struct App {
     /// M14f: Windows taskbar progress + unfocused completion flash.
     #[cfg(windows)]
     taskbar: Option<notify_windows::TaskbarNotifier>,
+    /// M30.1: media files supplied on the command line (OS file association /
+    /// "Open With…") during a cold launch, drained into imports once resumed.
+    initial_open_files: Vec<PathBuf>,
 }
 
 impl App {
-    fn new(smoke: Option<Smoke>, accesskit_proxy: Option<EventLoopProxy<UserEvent>>) -> Self {
+    fn new(
+        smoke: Option<Smoke>,
+        accesskit_proxy: Option<EventLoopProxy<UserEvent>>,
+        initial_open_files: Vec<PathBuf>,
+    ) -> Self {
         // The Carbon callback needs a proxy long after the shell has consumed
         // its own clone (M16B).
         let user_proxy = accesskit_proxy.clone();
@@ -586,6 +632,7 @@ impl App {
             pending_hud_actions: Vec::new(),
             #[cfg(windows)]
             taskbar: None,
+            initial_open_files,
         }
     }
 
@@ -1394,6 +1441,9 @@ impl App {
             // A published line is a discrete change (repaint on arrival).
             if let (Some(shell), Some(runtime)) = (self.shell.as_mut(), self.runtime.as_mut()) {
                 changed |= runtime.live_tick(&mut shell.app);
+                if runtime.take_pending_activate() {
+                    shell.activate_window();
+                }
             }
         }
 
@@ -1914,6 +1964,14 @@ impl ApplicationHandler<UserEvent> for App {
                 // Sparkle at start and re-applied after every settings save.
                 self.updates = Some(updates::Updater::start(runtime.updates_auto_check()));
 
+                // M30.1: enqueue any audio/video files passed on cold launch
+                // ("Open With…" / file-association double-click).
+                if self.smoke.is_none() && !self.initial_open_files.is_empty() {
+                    let files = std::mem::take(&mut self.initial_open_files);
+                    let effects = shell.app.begin_imports(files);
+                    runtime.apply(effects, &mut shell.app);
+                }
+
                 if let Some(smoke) = &mut self.smoke {
                     let now = Instant::now();
                     smoke.deadline = Some(now + Duration::from_secs(smoke.secs));
@@ -2292,7 +2350,7 @@ mod tests {
     /// post-loop belt-and-braces may both call it (WORKORDER-HOTFIX-QUIT).
     #[test]
     fn shutdown_without_a_shell_or_runtime_is_a_no_op_and_idempotent() {
-        let mut app = App::new(None, None);
+        let mut app = App::new(None, None, Vec::new());
         app.shutdown();
         app.shutdown();
         assert!(!app.failed, "teardown must not change the exit code");
@@ -2303,7 +2361,7 @@ mod tests {
     /// modes' existing codes), else 0.
     #[test]
     fn the_exit_code_follows_the_failure_flag() {
-        let mut app = App::new(None, None);
+        let mut app = App::new(None, None, Vec::new());
         assert_eq!(app.exit_code(), 0);
         app.failed = true;
         assert_eq!(app.exit_code(), 1);

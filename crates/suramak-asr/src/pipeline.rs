@@ -53,8 +53,9 @@ pub fn model_id_from_path(path: &Path) -> String {
 #[derive(Debug, Clone)]
 pub struct PipelineOutcome {
     pub transcript: Transcript,
-    /// Estimated per-word timing from the engine's own token spans (M15.6);
-    /// empty when the engine exposed none (Parakeet/SpeechTranscriber paths).
+    /// Estimated per-word timing from the engine's own token spans (M15.6 / M29.2);
+    /// populated for Whisper and Parakeet when token timestamps are available,
+    /// empty for engines that expose none (e.g. SpeechTranscriber).
     pub words: Vec<suramak_core::transcript::WordTiming>,
     /// Engine that actually ran (may differ from the plan when Core ML fell back).
     pub engine_used: EngineId,
@@ -323,12 +324,10 @@ pub fn transcribe_file_parakeet(
     stage_check(cancel)?;
     on_progress(100);
     let audio_ms = samples.len() as i64 * 1000 / 16_000;
-    let segments = crate::parakeet::segments_from_result(&result, audio_ms);
+    let (segments, words) = crate::parakeet::segments_and_words_from_result(&result, audio_ms);
     Ok(PipelineOutcome {
         transcript: transcript_for(input, crate::parakeet::MODEL_ID.to_string(), lang, segments),
-        // Parakeet reports one timestamp per token but this slice neither
-        // measures nor persists word timing for it (see M15.6 report).
-        words: Vec::new(),
+        words,
         engine_used: EngineId::Parakeet,
         warnings,
     })

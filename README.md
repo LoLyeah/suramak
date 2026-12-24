@@ -26,12 +26,12 @@ Native Rust (`egui` + `wgpu`), no webview and no `ffmpeg`. Free and open source 
 
 - **On-device speech-to-text** with `whisper.cpp` — English and Indonesian are first-class, and any Whisper language code works. Optional faster English engines (Parakeet, and Apple `SpeechTranscriber` on macOS 26+).
 - **Files, video and voice notes** — audio, `mp4`/`mov`/`m4v`/`mkv`/`webm`, and Opus voice notes, decoded natively (`libopus` built in). No media converter to install.
-- **Recording that handles real rooms** — mix several inputs (two mics, or mic + system audio via macOS CoreAudio taps, Windows WASAPI loopback, or Linux PipeWire/PulseAudio monitor) into one drift-corrected recording; on macOS, capture a single app's audio. Includes a global hotkey and floating capture HUD on macOS, Windows, and Linux (X11). A provisional transcript grows live and is replaced by the full-file pass on stop.
+- **Recording that handles real rooms** — mix several inputs (two mics, or mic + system audio via macOS CoreAudio taps, Windows WASAPI loopback, or Linux PipeWire/PulseAudio monitor) into one drift-corrected recording; on macOS, capture a single app's audio. Includes a global hotkey and floating capture HUD on macOS, Windows, and Linux (X11), a **record-first, transcribe-later** mode with optional ~10× Ogg-Opus compression (plus Android auto-transcribe while charging), and a live provisional transcript replaced by the full-file pass on stop.
 - **A queue that survives the OS** — an interrupted transcription resumes at the last committed segment, producing output byte-equal to an uninterrupted run.
 - **A real editor** — cached multiresolution waveform with draggable segment boundaries, undoable split/merge, word-level highlighting during playback, find-with-seek, glossaries, and line-length advisories.
 - **Speakers** — on-device diarization on desktop (session-local clusters, never identity), manual tagging everywhere (rename, colour, merge, split, assign per turn), and a strictly manual speaker directory (`People`) with zero voice embeddings.
 - **Search everything you've said** — full-text search across the whole library (SQLite FTS5, ~16 ms p95 over 8,000 segments), with mini-waveforms and speaker pips.
-- **Exports** — SRT, VTT, ASS, Markdown, TXT and JSON, optionally with speaker labels, plus 1200 px desktop and 1080 px Android quote-card PNGs.
+- **Exports & portable backups** — SRT, VTT, ASS, Markdown, TXT and JSON, optionally with speaker labels, 1200 px desktop and 1080 px Android quote-card PNGs, and single-file `.suramak-backup` library archives (`suramak-cli library backup` / `restore`) for offline transfer between devices.
 - **Optional polish & structured meeting notes** — choose your own OpenAI-compatible endpoint (text-only or audio-aware) or optional offline local GGUF models (`models/slm/` via an isolated local inference binary, zero automatic fallback), with side-by-side diff review and citation-verified structured meeting notes (`Summary`, `Decisions`, `Action items` with clickable timestamps). The app is fully usable without it.
 - **Android that stays out of the way** — share a voice note from any chat app and the transcript comes back in a paged notification; foreground recording with notification controls and a Quick Settings tile. No `NotificationListener`, no media scraping.
 
@@ -100,14 +100,15 @@ Tests: `cargo test --workspace`. The Android shells need the NDK plus `cargo ndk
 ## Privacy
 
 - **No accounts, no analytics, no telemetry.** Nothing is tracked or sent home.
-- **Network only where you ask** — model downloads, the polish endpoint you configure, and the macOS update check. Nothing else.
+- **Network only where you ask** — pinned model downloads, the polish endpoint you configure, and the configurable macOS Sparkle / Windows Ed25519 update checks. Nothing else.
 - **Audio stays put.** Recordings and transcripts never leave the device unless you turn on audio-aware polish and point it at your own endpoint.
 
 ## Documentation
 
 - [`docs/PLAN.md`](docs/PLAN.md) — the engineering plan · [`docs/PLAN-NOTES.md`](docs/PLAN-NOTES.md) — verified notes and measurements
 - [`docs/reports/`](docs/reports/) — per-slice reports, including what was rejected and why
-- [`docs/UPDATES.md`](docs/UPDATES.md) — the macOS updater's build and release wiring · [`docs/windows.md`](docs/windows.md) — Windows install, build and local Polish guide
+- [`docs/UPDATES.md`](docs/UPDATES.md) — macOS & Windows in-app updater build and release wiring · [`docs/windows.md`](docs/windows.md) — Windows install, build and local Polish guide
+- [`docs/PLAN-M28-M31.md`](docs/PLAN-M28-M31.md) — active post-`v0.11.0` milestone plan
 - [`docs/USER_SMOKE.md`](docs/USER_SMOKE.md) — the release checklist · [`CHANGELOG.md`](CHANGELOG.md) — what shipped when
 
 ## License

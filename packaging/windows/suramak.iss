@@ -47,6 +47,7 @@ Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
 ChangesEnvironment=no
+ChangesAssociations=yes
 AppMutex=Local\Suramak-SingleInstance
 CloseApplications=yes
 RestartApplications=yes
@@ -56,6 +57,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+Name: "associatefiles"; Description: "Register Suramak in ""Open with"" for audio and video files"; GroupDescription: "File associations:"; Flags: unchecked
 
 [Files]
 Source: "..\..\target\release\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
@@ -76,6 +78,26 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; AppUserMo
 ; Removed cleanly on uninstall; no HKLM writes.
 Root: HKCU; Subkey: "Software\Classes\AppUserModelId\{#MyAumid}"; ValueType: string; ValueName: "DisplayName"; ValueData: "{#MyAppName}"; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Classes\AppUserModelId\{#MyAumid}"; ValueType: string; ValueName: "IconUri"; ValueData: "{app}\{#MyAppExeName}"
+
+; Opt-in per-user "Open with Suramak" registration for supported audio/video formats (M30.1).
+; Never overrides the user's existing default media player; cleaned up on uninstall.
+Root: HKCU; Subkey: "Software\Classes\Suramak.MediaFile"; ValueType: string; ValueName: ""; ValueData: "Suramak Audio/Video File"; Flags: uninsdeletekey; Tasks: associatefiles
+Root: HKCU; Subkey: "Software\Classes\Suramak.MediaFile\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#MyAppExeName},0"; Tasks: associatefiles
+Root: HKCU; Subkey: "Software\Classes\Suramak.MediaFile\shell\open"; ValueType: string; ValueName: ""; ValueData: "Transcribe with Suramak"; Tasks: associatefiles
+Root: HKCU; Subkey: "Software\Classes\Suramak.MediaFile\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Tasks: associatefiles
+Root: HKCU; Subkey: "Software\Classes\Applications\{#MyAppExeName}"; ValueType: string; ValueName: "FriendlyAppName"; ValueData: "{#MyAppName}"; Flags: uninsdeletekey; Tasks: associatefiles
+Root: HKCU; Subkey: "Software\Classes\Applications\{#MyAppExeName}\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Tasks: associatefiles
+Root: HKCU; Subkey: "Software\Classes\.wav\OpenWithProgids"; ValueType: string; ValueName: "Suramak.MediaFile"; ValueData: ""; Flags: uninsdeletevalue; Tasks: associatefiles
+Root: HKCU; Subkey: "Software\Classes\.mp3\OpenWithProgids"; ValueType: string; ValueName: "Suramak.MediaFile"; ValueData: ""; Flags: uninsdeletevalue; Tasks: associatefiles
+Root: HKCU; Subkey: "Software\Classes\.flac\OpenWithProgids"; ValueType: string; ValueName: "Suramak.MediaFile"; ValueData: ""; Flags: uninsdeletevalue; Tasks: associatefiles
+Root: HKCU; Subkey: "Software\Classes\.ogg\OpenWithProgids"; ValueType: string; ValueName: "Suramak.MediaFile"; ValueData: ""; Flags: uninsdeletevalue; Tasks: associatefiles
+Root: HKCU; Subkey: "Software\Classes\.opus\OpenWithProgids"; ValueType: string; ValueName: "Suramak.MediaFile"; ValueData: ""; Flags: uninsdeletevalue; Tasks: associatefiles
+Root: HKCU; Subkey: "Software\Classes\.m4a\OpenWithProgids"; ValueType: string; ValueName: "Suramak.MediaFile"; ValueData: ""; Flags: uninsdeletevalue; Tasks: associatefiles
+Root: HKCU; Subkey: "Software\Classes\.mp4\OpenWithProgids"; ValueType: string; ValueName: "Suramak.MediaFile"; ValueData: ""; Flags: uninsdeletevalue; Tasks: associatefiles
+Root: HKCU; Subkey: "Software\Classes\.mov\OpenWithProgids"; ValueType: string; ValueName: "Suramak.MediaFile"; ValueData: ""; Flags: uninsdeletevalue; Tasks: associatefiles
+Root: HKCU; Subkey: "Software\Classes\.m4v\OpenWithProgids"; ValueType: string; ValueName: "Suramak.MediaFile"; ValueData: ""; Flags: uninsdeletevalue; Tasks: associatefiles
+Root: HKCU; Subkey: "Software\Classes\.mkv\OpenWithProgids"; ValueType: string; ValueName: "Suramak.MediaFile"; ValueData: ""; Flags: uninsdeletevalue; Tasks: associatefiles
+Root: HKCU; Subkey: "Software\Classes\.webm\OpenWithProgids"; ValueType: string; ValueName: "Suramak.MediaFile"; ValueData: ""; Flags: uninsdeletevalue; Tasks: associatefiles
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent

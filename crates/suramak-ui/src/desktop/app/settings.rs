@@ -223,6 +223,9 @@ fn form(
     // M16B: the Compact HUD section applies itself (a hotkey must not wait for
     // the form's Save); it never contributes to `dirty`.
     compact_hud_section(ui, tokens, motion, state, effects);
+    // M30.5: portable library backup export (runs immediately in background,
+    // never dirties `settings_form`).
+    library_backup_section(ui, tokens, motion, state, effects);
 
     // ---- actions ------------------------------------------------------------
     ui.add_space(10.0);
@@ -555,6 +558,85 @@ fn transcription_section_tail(
     });
     ui.add_space(8.0);
     dirty
+}
+
+/// M30.5: portable `.suramak-backup` export (SQLite snapshot + settings,
+/// optional kept audio; excludes models and OS keychain secrets).
+fn library_backup_section(
+    ui: &mut egui::Ui,
+    tokens: &Tokens,
+    motion: &Motion,
+    state: &mut AppState,
+    effects: &mut Vec<Effect>,
+) {
+    section(ui, tokens, "Library backup");
+    row(ui, tokens, "Audio files", |ui| {
+        ui.checkbox(
+            &mut state.backup_include_audio,
+            "include kept recordings and saved audio",
+        );
+    });
+    row(ui, tokens, "Portable archive", |ui| {
+        let label = if state.backup_running {
+            "Exporting backup…"
+        } else {
+            "Export backup…"
+        };
+        let clicked = controls::button(
+            ui,
+            tokens,
+            motion,
+            "settings-export-backup",
+            label,
+            Tier::Secondary,
+            !state.backup_running,
+        )
+        .clicked();
+        if clicked {
+            let default_name = format!(
+                "suramak-backup-{}.suramak-backup",
+                chrono::Utc::now().format("%Y-%m-%d")
+            );
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            let chosen = rfd::FileDialog::new()
+                .set_file_name(&default_name)
+                .add_filter("Suramak backup", &["suramak-backup"])
+                .save_file();
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            let chosen = suramak_core::paths::data_dir()
+                .ok()
+                .map(|dir| dir.join("backups").join(&default_name));
+            if let Some(dest) = chosen {
+                state.backup_running = true;
+                state.backup_status = None;
+                effects.push(Effect::ExportLibraryBackup {
+                    include_audio: state.backup_include_audio,
+                    dest,
+                });
+            }
+        }
+    });
+    if let Some((msg, is_error)) = &state.backup_status {
+        ui.horizontal(|ui| {
+            ui.add_space(LABEL_W);
+            ui.label(egui::RichText::new(msg).size(12.0).color(if *is_error {
+                tokens.record_red
+            } else {
+                tokens.ink_soft
+            }));
+        });
+    }
+    ui.horizontal(|ui| {
+        ui.add_space(LABEL_W);
+        ui.label(
+            egui::RichText::new(
+                "Saves your transcripts and settings into one portable archive (models and API keys are never included).",
+            )
+            .size(11.5)
+            .color(tokens.ink_faint),
+        );
+    });
+    ui.add_space(8.0);
 }
 
 /// M14e: the fast-engine **readiness list** — one line per fast engine, each

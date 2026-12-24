@@ -6,17 +6,17 @@
 
 adaptive
 
-Cross-platform local-first transcription across four shipping targets (`v0.10.0`):
+Cross-platform local-first transcription across four shipping targets (`v0.11.0`):
 - **macOS 13+ (Apple Silicon)** — primary desktop target (`Suramak.dmg` / `.zip`, ad-hoc signed, Sparkle 2 in-app updates, real Apple **Liquid Glass** via `NSGlassEffectView` on macOS 26+ with `NSVisualEffectView` fallback).
 - **Windows 11 (`x86_64`)** — first-class desktop target (Inno Setup per-user installer + portable `.zip`, static CRT `+crt-static`, real **DWM Acrylic/Mica** backdrop, Ed25519-signed native in-app updater, delay-loaded `sherpa-onnx` DLLs).
-- **Linux (`x86_64`)** — desktop target (`.tar.gz` + `.desktop` entry, frosted-glass treatment over translucent surfaces; see `docs/PLAN-M28-M31.md` §M28.1 for Linux capture/diarization release parity).
+- **Linux (`x86_64`)** — desktop target (`.tar.gz` + `.sha256` + `.desktop` entry with `MimeType=`, `capture` + `parakeet`/diarization bundled via `$ORIGIN` rpath, frosted-glass treatment over translucent surfaces).
 - **Android 10+ (`arm64-v8a`, 4 GB RAM floor)** — touch-first compact Deck profile (`suramak-android`, release-signed APK on GitHub Releases, foreground recording/transcription services, Quick Settings tile, voice-note share sheet, `Open Transcribe` intent contract, painted-frost material).
 
 One product, one Rust (`egui` + `wgpu`) codebase, OS-native material ladder: real Apple Liquid Glass (macOS) → real DWM backdrop (Windows) → painted frosted-glass treatment (Linux/Android). Never fake OS materials off-platform.
 
 ## Stack
 
-User-mandated: Rust, fully native (no webview/Electron, no bundled `ffmpeg`). Cargo workspace (`suramak-core`, `suramak-asr`, `suramak-glass`, `suramak-taps`, `suramak-playback`, `suramak-ui`, `suramak-cli`, `suramak-android`); `egui` + `wgpu` custom-drawn UI; `whisper-rs` (`whisper.cpp` with Metal + Core ML ANE encoder on macOS), optional `sherpa-rs` (Parakeet TDT + `pyannote`/`CAM++` diarization), optional macOS `SpeechTranscriber`; `symphonia` + bundled `libopus` native decoding; SQLite (`rusqlite` bundled, WAL + FTS5, schema `v15`) storage.
+User-mandated: Rust, fully native (no webview/Electron, no bundled `ffmpeg`). Cargo workspace (`suramak-core`, `suramak-asr`, `suramak-glass`, `suramak-taps`, `suramak-playback`, `suramak-ui`, `suramak-cli`, `suramak-android`); `egui` + `wgpu` custom-drawn UI; `whisper-rs` (`whisper.cpp` with Metal + Core ML ANE encoder on macOS), optional `sherpa-rs` (Parakeet TDT + `pyannote`/`CAM++` diarization), optional macOS `SpeechTranscriber`; `symphonia` + bundled `libopus` native decoding; SQLite (`rusqlite` bundled, WAL + FTS5, schema `v16`) storage.
 
 Authoritative plans:
 - Active forward roadmap (post-`v0.10.0`): [`docs/PLAN-M28-M31.md`](docs/PLAN-M28-M31.md)

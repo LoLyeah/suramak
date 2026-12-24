@@ -176,6 +176,11 @@ pub struct Runtime {
     /// M21 #8: the IPC `job_id` of the job currently executing on `self.bridge`,
     /// if the active job originated from the CLI.
     ipc_active: Option<String>,
+    /// M30.1: set when an incoming `IpcCommand::OpenFiles` asks the GUI window
+    /// to surface and focus after enqueueing OS-associated media files.
+    pending_activate: bool,
+    /// M30.5: background portable library backup export completion channel.
+    backup_job: Option<mpsc::Receiver<Result<String, String>>>,
 }
 
 /// Metadata for one CLI-submitted job queued in the desktop runtime (M21 #8).
@@ -383,6 +388,8 @@ impl Runtime {
             ipc,
             ipc_pending: VecDeque::new(),
             ipc_active: None,
+            pending_activate: false,
+            backup_job: None,
         }
         .with_watch()
     }
@@ -1964,6 +1971,12 @@ impl Runtime {
                     );
                     state.on_quote_card_saved(&dest, result);
                 }
+                Effect::ExportLibraryBackup {
+                    include_audio,
+                    dest,
+                } => {
+                    self.start_library_backup(include_audio, dest, state);
+                }
                 Effect::DownloadSlmModel { id } => self.start_slm_download(&id, state),
                 Effect::CancelSlmDownload => {
                     if let Some(job) = self.slm_download.as_ref() {
@@ -2988,6 +3001,17 @@ impl Runtime {
                         }
                     }
                 }
+                IpcCommand::OpenFiles { paths } => {
+                    self.pending_activate = true;
+                    if !matches!(state.record, RecordState::Idle) {
+                        state.set_status(
+                            "Stop recording before opening files from another app".to_string(),
+                            true,
+                        );
+                    } else {
+                        effects.extend(state.begin_imports(paths));
+                    }
+                }
             }
         }
         if !effects.is_empty() {
@@ -2996,8 +3020,88 @@ impl Runtime {
         true
     }
 
+    /// M30.1: consumes the one-shot window activation flag set by an incoming
+    /// `OpenFiles` IPC handoff.
+    pub fn take_pending_activate(&mut self) -> bool {
+        std::mem::take(&mut self.pending_activate)
+    }
+
+    /// M30.5: spawns a background portable library backup export so zipping
+    /// never blocks the UI frame loop.
+    fn start_library_backup(&mut self, include_audio: bool, dest: PathBuf, state: &mut AppState) {
+        if self.backup_job.is_some() {
+            state.on_library_backup_finished(Err("a library backup is already running".into()));
+            return;
+        }
+        let data_dir = match paths::data_dir() {
+            Ok(dir) => dir,
+            Err(err) => {
+                state.on_library_backup_finished(Err(err.to_string()));
+                return;
+            }
+        };
+        let (tx, rx) = mpsc::channel();
+        let wake_ctx = self.ctx.clone();
+        self.backup_job = Some(rx);
+        std::thread::Builder::new()
+            .name("suramak-backup".to_string())
+            .spawn(move || {
+                let outcome = suramak_core::backup::create_backup(
+                    &data_dir,
+                    &dest,
+                    suramak_core::backup::BackupOptions {
+                        include_audio,
+                        overwrite: true,
+                    },
+                )
+                .map(|summary| {
+                    let name = summary
+                        .archive_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("backup");
+                    format!(
+                        "Saved {name} ({} transcript{}, {} KB)",
+                        summary.manifest.transcript_count,
+                        if summary.manifest.transcript_count == 1 {
+                            ""
+                        } else {
+                            "s"
+                        },
+                        summary.archive_bytes.div_ceil(1024),
+                    )
+                })
+                .map_err(|err| err.to_string());
+                let _ = tx.send(outcome);
+                wake_ctx.request_repaint();
+            })
+            .ok();
+    }
+
+    fn poll_backup_job(&mut self, state: &mut AppState) -> bool {
+        let Some(rx) = self.backup_job.as_ref() else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(result) => {
+                self.backup_job = None;
+                state.on_library_backup_finished(result);
+                true
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.backup_job = None;
+                state.on_library_backup_finished(Err(
+                    "backup worker terminated unexpectedly".into()
+                ));
+                true
+            }
+            Err(mpsc::TryRecvError::Empty) => false,
+        }
+    }
+
     pub fn live_tick(&mut self, state: &mut AppState) -> bool {
         let mut changed = self.poll_slm_updates(state);
+        changed |= self.poll_backup_job(state);
         changed |= self.poll_ipc_commands(state);
         let stopping = matches!(&state.record, RecordState::Recording(rec) if rec.stopping);
         if stopping || self.session.is_none() {

@@ -41,6 +41,7 @@
 fn main() {
     macos_frameworks_rpath();
     macos_swift_runtime_rpath();
+    linux_parakeet_rpath();
     windows_sherpa_delayload();
     windows_resources();
 }
@@ -84,6 +85,22 @@ fn macos_frameworks_rpath() {
         return;
     }
     println!("cargo:rustc-link-arg-bins=-Wl,-rpath,@executable_path/../Frameworks");
+}
+
+/// Linux + `parakeet` (M28.1): resolve bundled `libsherpa-onnx-c-api.so` and
+/// `libonnxruntime.so` sitting beside the `suramak` binary via `$ORIGIN`.
+/// `--disable-new-dtags` emits `DT_RPATH` so transitive dependencies loaded by
+/// `libsherpa-onnx-c-api.so` (`libonnxruntime.so`) also search `$ORIGIN`
+/// without needing `LD_LIBRARY_PATH`.
+fn linux_parakeet_rpath() {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("linux") {
+        return;
+    }
+    if std::env::var_os("CARGO_FEATURE_PARAKEET").is_none() {
+        return;
+    }
+    println!("cargo:rustc-link-arg-bins=-Wl,--disable-new-dtags");
+    println!("cargo:rustc-link-arg-bins=-Wl,-rpath,$ORIGIN");
 }
 
 /// Windows + `parakeet`: delay-load `sherpa-onnx-c-api.dll` so `suramak.exe`

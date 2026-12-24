@@ -2,6 +2,8 @@
 // `cfg(target_os = "android")` — desktop builds are byte-identical.
 #[cfg(target_os = "android")]
 pub mod android;
+// M30.5: portable library backup & cross-device migration archive (`.suramak-backup`).
+pub mod backup;
 pub mod decode;
 pub mod device;
 pub mod diagnostics;

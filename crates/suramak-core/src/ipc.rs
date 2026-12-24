@@ -97,6 +97,10 @@ pub enum IpcCommand {
     Cancel {
         job_id: String,
     },
+    /// M30.1: OS file-association / "Open With…" handoff from a secondary GUI launch.
+    OpenFiles {
+        paths: Vec<PathBuf>,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -117,6 +121,10 @@ enum IpcRequest {
         token: String,
         job_id: String,
     },
+    OpenFiles {
+        token: String,
+        paths: Vec<PathBuf>,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -126,6 +134,7 @@ enum IpcResponse {
     Queued { jobs: Vec<IpcJobStatus> },
     Status { jobs: Vec<IpcJobStatus> },
     Cancelled { job_id: String },
+    Opened { count: usize },
     Error { message: String },
 }
 
@@ -402,7 +411,8 @@ fn handle_connection(
         IpcRequest::Ping { token }
         | IpcRequest::Submit { token, .. }
         | IpcRequest::Status { token, .. }
-        | IpcRequest::Cancel { token, .. } => token.as_str(),
+        | IpcRequest::Cancel { token, .. }
+        | IpcRequest::OpenFiles { token, .. } => token.as_str(),
     };
     if !ct_eq(req_token.as_bytes(), expected_token.as_bytes()) {
         return IpcResponse::Error {
@@ -488,6 +498,23 @@ fn handle_connection(
                 wake();
             }
             IpcResponse::Cancelled { job_id }
+        }
+        IpcRequest::OpenFiles { paths, .. } => {
+            if paths.is_empty() {
+                return IpcResponse::Error {
+                    message: "no file paths supplied".to_string(),
+                };
+            }
+            let count = paths.len();
+            if cmd_tx.send(IpcCommand::OpenFiles { paths }).is_err() {
+                return IpcResponse::Error {
+                    message: "desktop runtime is shutting down".to_string(),
+                };
+            }
+            if let Some(wake) = wake {
+                wake();
+            }
+            IpcResponse::Opened { count }
         }
     }
 }
@@ -583,6 +610,22 @@ impl IpcClient {
         }
     }
 
+    /// M30.1: hands OS file-association / "Open With…" paths to a running GUI
+    /// instance, returning the number of accepted paths.
+    pub fn open_files(&self, paths: &[PathBuf]) -> Result<usize, SuramakError> {
+        let reply = self.roundtrip(&IpcRequest::OpenFiles {
+            token: self.endpoint.token.clone(),
+            paths: paths.to_vec(),
+        })?;
+        match reply {
+            IpcResponse::Opened { count } => Ok(count),
+            IpcResponse::Error { message } => Err(SuramakError::Ipc(message)),
+            other => Err(SuramakError::Ipc(format!(
+                "unexpected IPC reply: {other:?}"
+            ))),
+        }
+    }
+
     fn roundtrip(&self, req: &IpcRequest) -> Result<IpcResponse, SuramakError> {
         let addr = SocketAddr::from(([127, 0, 0, 1], self.endpoint.port));
         let mut stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)?;
@@ -593,6 +636,35 @@ impl IpcClient {
         serde_json::from_str(&line)
             .map_err(|err| SuramakError::Ipc(format!("malformed IPC response: {err}")))
     }
+}
+
+/// M30.1: extracts existing file paths from process `argv` (skipping `argv[0]`,
+/// flags like `-psn_...` / `--...`, directories, and missing paths), resolving
+/// each to a canonical path when possible so handoff works across working dirs.
+pub fn collect_open_file_args<I, S>(args: I) -> Vec<PathBuf>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    let mut out = Vec::new();
+    for arg in args.into_iter().skip(1) {
+        let os = arg.as_ref();
+        if os.is_empty() {
+            continue;
+        }
+        if let Some(text) = os.to_str() {
+            if text.starts_with('-') {
+                continue;
+            }
+        }
+        let path = PathBuf::from(os);
+        if !path.is_file() {
+            continue;
+        }
+        let resolved = std::fs::canonicalize(&path).unwrap_or(path);
+        out.push(resolved);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -778,5 +850,53 @@ mod tests {
 
         server.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_files_handoff_delivers_paths_and_rejects_empty() {
+        let (dir, ipc_path) = temp_ipc_path("open-files");
+        let mut server = IpcServer::bind(ipc_path.clone()).expect("bind ipc");
+        let client = IpcClient::connect_live(&ipc_path).expect("connect");
+
+        let err = client.open_files(&[]).expect_err("empty paths must error");
+        assert!(err.to_string().contains("no file paths"), "{err}");
+
+        let sample = vec![PathBuf::from("meeting.m4a"), PathBuf::from("note.opus")];
+        let count = client.open_files(&sample).expect("open_files");
+        assert_eq!(count, 2);
+
+        match server.try_recv_command() {
+            Some(IpcCommand::OpenFiles { paths }) => assert_eq!(paths, sample),
+            other => panic!("expected OpenFiles command, got {other:?}"),
+        }
+
+        server.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_open_file_args_filters_flags_dirs_and_missing_paths() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let audio = dir.path().join("voice.opus");
+        std::fs::write(&audio, b"OggS").expect("write sample");
+        let subdir = dir.path().join("folder");
+        std::fs::create_dir_all(&subdir).expect("mkdir");
+        let missing = dir.path().join("missing.wav");
+
+        let args = vec![
+            std::ffi::OsString::from("suramak"),
+            std::ffi::OsString::from("-psn_0_123456"),
+            std::ffi::OsString::from("--flag"),
+            std::ffi::OsString::from(""),
+            subdir.as_os_str().to_os_string(),
+            missing.as_os_str().to_os_string(),
+            audio.as_os_str().to_os_string(),
+        ];
+        let collected = collect_open_file_args(args);
+        assert_eq!(collected.len(), 1);
+        assert_eq!(
+            collected[0].file_name().and_then(|s| s.to_str()),
+            Some("voice.opus")
+        );
     }
 }
