@@ -642,10 +642,11 @@ impl CompactShell {
             }
             CompactAction::StopRecording => send_intent(ACTION_STOP_RECORDING, &[]),
             CompactAction::TranscribePending { id, language } => {
+                let id_str = id.to_string();
                 send_intent(
                     ACTION_TRANSCRIBE_PENDING,
                     &[
-                        ("recording_id", Extra::Str(&id.to_string())),
+                        ("recording_id", Extra::Str(&id_str)),
                         ("language", Extra::Str(&language)),
                     ],
                 );
@@ -956,6 +957,10 @@ impl CompactShell {
     }
 
     fn apply_setting(&mut self, host: &crate::compact_host::CompactHost, setting: CompactSetting) {
+        let sync_charging = matches!(
+            setting,
+            CompactSetting::AutoTranscribeCharging(_) | CompactSetting::AfterRecording(_)
+        );
         let (name, value) = match setting {
             CompactSetting::Model(id) => ("model", serde_json::Value::String(id)),
             CompactSetting::Language(language) => ("language", serde_json::Value::String(language)),
@@ -983,10 +988,6 @@ impl CompactShell {
                 ("compress_saved_audio", serde_json::Value::Bool(enabled))
             }
         };
-        let sync_charging = matches!(
-            setting,
-            CompactSetting::AutoTranscribeCharging(_) | CompactSetting::AfterRecording(_)
-        );
         let reply = host.dispatch(
             &serde_json::json!({
                 "op": "setting",

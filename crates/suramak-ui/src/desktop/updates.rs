@@ -62,6 +62,7 @@ pub const fn compiled() -> bool {
 }
 
 /// Platform-neutral update status surfaced in Settings → Updates.
+#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum UpdateUiStatus {
     #[default]

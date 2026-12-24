@@ -61,7 +61,7 @@ pub fn ui(
     effects: &mut Vec<Effect>,
 ) {
     let rect = ui.max_rect();
-    let max_width = (rect.width() - PANE_PAD_X * 2.0).min(820.0).max(200.0);
+    let max_width = (rect.width() - PANE_PAD_X * 2.0).clamp(200.0, 820.0);
     let left = rect.left() + ((rect.width() - max_width) * 0.5).max(PANE_PAD_X);
     let right = left + max_width;
 
