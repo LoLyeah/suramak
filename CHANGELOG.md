@@ -4,6 +4,8 @@ All notable changes to Suramak. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-24
+
 ### Added
 - **Linux release parity (M28.1):** Added `suramak-ui` `capture` feature, Linux `$ORIGIN` (`--disable-new-dtags`) rpath wiring in `suramak-ui` and `suramak-cli`, Linux `sherpa-onnx` bundling/verification/clean-env smoke scripts (`scripts/linux/{bundle-sherpa-libs,check-libs,smoke-parakeet}.sh`), and Linux CI/release packaging with `capture,parakeet` and `.sha256` checksums.
 - **Opt-in Windows & Linux Vulkan GPU acceleration for `whisper.cpp` (M29.1):** Added the opt-in `vulkan` Cargo feature across `suramak-asr`, `suramak-cli`, and `suramak-ui` (`whisper-rs/vulkan`), Windows `/DELAYLOAD:vulkan-1.dll` + `LoadLibraryExW` runtime probing preserving `+crt-static`, software Vulkan rasterizer filtering (`llvmpipe`/`lavapipe`/`SwiftShader`/`Microsoft Basic Render Driver`), `EngineSetting::Vulkan` / `EngineId::Vulkan` routing with automatic worker CPU fallback on GPU errors, clean Windows quit teardown (`TerminateProcess` after the 250 ms grace when `vulkan` is linked), `suramak-cli --engine vulkan` & `doctor` GPU/VRAM diagnostics, Desktop Settings `vulkan` engine option, Linux CI `GGML_VULKAN` build/test gate, `scripts/windows/bench-vulkan.ps1`, and `docs/reports/M29a-vulkan-gate.md`.
