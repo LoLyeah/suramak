@@ -301,6 +301,7 @@ pub fn vulkan_devices() -> Vec<VulkanDevice> {
     }
     #[cfg(feature = "vulkan")]
     {
+        install_log_hooks();
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             whisper_rs::vulkan::list_devices()
                 .into_iter()

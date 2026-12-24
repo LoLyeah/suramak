@@ -128,7 +128,7 @@ cargo build --release -p suramak-cli -p suramak-ui --features vulkan
 .\scripts\windows\bench-vulkan.ps1
 ```
 
-At runtime, `vulkan-1.dll` is delay-loaded and probed via `LoadLibraryExW`; software rasterizers (`Microsoft Basic Render Driver`, `llvmpipe`) are skipped automatically, and any GPU load or inference error degrades automatically to CPU with a warning. See [`docs/reports/M29a-vulkan-gate.md`](reports/M29a-vulkan-gate.md).
+At runtime, `vulkan-1.dll` is delay-loaded and probed via `LoadLibraryExW`; software rasterizers (`Microsoft Basic Render Driver`, `llvmpipe`) are skipped automatically, and any GPU load or inference error degrades automatically to CPU with a warning. `scripts/windows/msvc-static-crt.cmake` also guards `ggml-vulkan`'s `rte.glsl` inside Cargo's `OUT_DIR` for LunarG Vulkan SDK 1.4.370+ (`shaderc` 2026+) compatibility. See [`docs/reports/M29a-vulkan-gate.md`](reports/M29a-vulkan-gate.md) for measured Windows 11 GPU benchmarks.
 
 ### Static-CRT build environment
 

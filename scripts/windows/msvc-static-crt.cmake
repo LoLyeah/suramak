@@ -65,3 +65,20 @@ if(CMAKE_GENERATOR MATCHES "Ninja" AND NOT CMAKE_C_COMPILER)
     set(CMAKE_CXX_COMPILER "${MSVC_CL}" CACHE FILEPATH "" FORCE)
   endif()
 endif()
+
+# M29.1: Vulkan SDK 1.4.370+ (shaderc 2026+) rejects duplicate
+# `OpExecutionMode %main RoundingModeRTE 16` emitted when `copy_to_quant.comp`
+# includes `rte.glsl` both directly and via `generic_binary_head.glsl`.
+# `whisper-rs-sys 0.15.0`'s bundled `whisper.cpp` predates the upstream include
+# guard in `rte.glsl`. Patch the writable copy inside Cargo's `OUT_DIR` before
+# `vulkan-shaders-gen` runs (strict no-op once upstream ships the guard).
+set(_SURAMAK_RTE_GLSL "${CMAKE_SOURCE_DIR}/ggml/src/ggml-vulkan/vulkan-shaders/rte.glsl")
+if(EXISTS "${_SURAMAK_RTE_GLSL}")
+  file(READ "${_SURAMAK_RTE_GLSL}" _SURAMAK_RTE_CONTENT)
+  string(FIND "${_SURAMAK_RTE_CONTENT}" "RTE_GLSL" _SURAMAK_RTE_GUARDED)
+  if(_SURAMAK_RTE_GUARDED EQUAL -1)
+    message(STATUS "suramak: adding include guard to ${_SURAMAK_RTE_GLSL} for shaderc 2026+ compatibility")
+    file(WRITE "${_SURAMAK_RTE_GLSL}"
+      "#ifndef RTE_GLSL\n#define RTE_GLSL\n${_SURAMAK_RTE_CONTENT}\n#endif // RTE_GLSL\n")
+  endif()
+endif()

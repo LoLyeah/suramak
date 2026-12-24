@@ -98,10 +98,12 @@ $fixtures = @(
     @{ Label = "id"; Path = "fixtures\audio\id.wav"; Lang = "id" }
 )
 
+$ModelList = @($Models | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+
 Write-Host "`n| Model | Clip | CPU (s) | Vulkan (s) | Speedup |"
 Write-Host "|---|---|---:|---:|---:|"
 
-foreach ($model in $Models) {
+foreach ($model in $ModelList) {
     foreach ($fx in $fixtures) {
         $cpuSw = [System.Diagnostics.Stopwatch]::StartNew()
         & $cli transcribe $fx.Path --model $model --lang $fx.Lang --engine cpu --standalone --formats txt --out-dir $outDir | Out-Null

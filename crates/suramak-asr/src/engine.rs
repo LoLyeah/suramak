@@ -1087,16 +1087,22 @@ mod tests {
         assert!(!current.speech_transcriber_compiled);
         assert!(!current.speech_transcriber_available);
         assert!(!current.speech_transcriber_ready());
+        let expected_whisper = if current.vulkan_ready() {
+            EngineId::Vulkan
+        } else {
+            EngineId::Cpu
+        };
 
-        // SpeechTranscriber-only covered language ("ja"): must route to Whisper (CPU)
-        // with the named macOS-only reason.
+        // SpeechTranscriber-only covered language ("ja"): must route to Whisper
+        // (Vulkan when a hardware Vulkan GPU is ready, else CPU) with the named
+        // macOS-only reason.
         let ja_decision = resolve_for(
             Path::new("ggml-tiny.bin"),
             EngineSetting::Auto,
             true,
             Some("ja"),
         );
-        assert_eq!(ja_decision.engine, EngineId::Cpu);
+        assert_eq!(ja_decision.engine, expected_whisper);
         assert!(ja_decision.engine.is_whisper());
         let warning = ja_decision
             .warning
@@ -1107,12 +1113,12 @@ mod tests {
         );
 
         // Shared covered language ("en") without Parakeet also falls back to Whisper
-        // (CPU) and names SpeechTranscriber's blocker.
+        // and names SpeechTranscriber's blocker.
         let mut no_parakeet = current;
         no_parakeet.parakeet_compiled = false;
         no_parakeet.parakeet_installed = false;
         let en_decision = resolve_engine(EngineSetting::Auto, true, Some("en"), &no_parakeet);
-        assert_eq!(en_decision.engine, EngineId::Cpu);
+        assert_eq!(en_decision.engine, expected_whisper);
         let en_warning = en_decision
             .warning
             .expect("Windows fast-engine miss must name blockers");
