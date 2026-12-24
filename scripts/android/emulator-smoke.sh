@@ -985,6 +985,7 @@ resting_layout_line() {
 
 LINE=""
 PREV=""
+STALE_ROUNDS=0
 for round in 1 2 3 4 5 6 7 8; do
   for _ in 1 2 3; do
     "$ADB" shell input swipe \
@@ -998,18 +999,25 @@ for round in 1 2 3 4 5 6 7 8; do
   # viewport and then failed the clearance check on a list it had not finished
   # scrolling (run 43409783628: quit_bottom 895.8 vs viewport 890.3, 5.5 pt —
   # the list had not reached its end after the settings grew two rows).
+  # A single stalled swipe batch under emulator load can also leave quit_bottom
+  # unchanged once (run 51592079229: 1069.9 pt twice in a row).
   #
-  # Keep swiping while the last control is still below the viewport AND the
-  # number is still improving; stop when it clears, or when a further round
-  # changes nothing (that is the real end, and the check below will judge it).
+  # Keep swiping while the last control is still below the viewport; stop when
+  # it clears, or when two consecutive rounds change nothing (the real end,
+  # which the clearance check below then judges).
   last_bottom="$(printf '%s' "$LINE" | sed -n 's/.*quit_bottom=\(-\?[0-9.]*\).*/\1/p')"
   viewport="$(printf '%s' "$LINE" | sed -n 's/.*viewport_bottom=\(-\?[0-9.]*\).*/\1/p')"
   if [ -n "$last_bottom" ] && [ -n "$viewport" ]; then
     clears="$(awk -v a="$last_bottom" -v b="$viewport" 'BEGIN { print (a <= b + 0.5) ? "yes" : "no" }')"
     [ "$clears" = yes ] && break
     if [ "$last_bottom" = "$PREV" ]; then
-      echo "   scroll:   the list is at its end and the last row still overflows — measuring it" >&2
-      break
+      STALE_ROUNDS=$((STALE_ROUNDS + 1))
+      if [ "$STALE_ROUNDS" -ge 2 ]; then
+        echo "   scroll:   the list is at its end and the last row still overflows — measuring it" >&2
+        break
+      fi
+    else
+      STALE_ROUNDS=0
     fi
     PREV="$last_bottom"
   else

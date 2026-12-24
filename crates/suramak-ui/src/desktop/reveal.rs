@@ -26,6 +26,7 @@ use std::path::Path;
 ///
 /// Pure and separate from the spawn so the shape is unit-tested: one argument,
 /// never two, so a spaced path stays one token.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn explorer_args(path: &Path) -> Vec<OsString> {
     vec![OsString::from(format!("/select,{}", path.display()))]
 }

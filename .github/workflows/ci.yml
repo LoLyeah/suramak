@@ -653,7 +653,35 @@ jobs:
         run: cargo check -p suramak-asr --features parakeet
 
       - name: Build release CLI (static CRT, Parakeet)
-        run: cargo build --release -p suramak-cli --features parakeet
+        shell: bash
+        run: |
+          set -euo pipefail
+          # rust-cache can restore a fresh sherpa-rs-sys build whose cached -L
+          # path points into the $LOCALAPPDATA/sherpa-rs directory cleared
+          # above; if cargs.lib is missing, clean sherpa-rs-sys so cargo
+          # re-fetches it before linking (same class as linux/macos jobs).
+          mkdir -p target/release/deps
+          rm -f target/release/deps/cargs.dll target/release/deps/sherpa-onnx-c-api.dll || true
+          CARGS="$(find "$LOCALAPPDATA/sherpa-rs" -name 'cargs.lib' -size +1k 2>/dev/null | head -1 || true)"
+          if [ -z "$CARGS" ]; then
+            echo "sherpa-rs cache missing cargs.lib — cleaning sherpa-rs-sys so cargo re-fetches" >&2
+            cargo clean -p sherpa-rs-sys --release || true
+          fi
+          for attempt in 1 2; do
+            if cargo build --release -p suramak-cli --features parakeet; then
+              exit 0
+            fi
+            if [ "$attempt" -eq 1 ]; then
+              echo "Windows parakeet CLI build attempt 1 failed; refreshing sherpa-rs cache and retrying once" >&2
+              rm -rf "$LOCALAPPDATA/sherpa-rs"
+              cargo clean -p sherpa-rs-sys --release || true
+              mkdir -p target/release/deps
+              rm -f target/release/deps/cargs.dll target/release/deps/sherpa-onnx-c-api.dll || true
+              sleep 5
+            else
+              exit 1
+            fi
+          done
 
       # M14b's real proof: this is the only step that compiles the .rc via
       # rc.exe, embeds the manifest/icon/VERSIONINFO and LINKS the GUI binary
