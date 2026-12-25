@@ -1695,10 +1695,8 @@ mod platform {
         create_opts.insert("handle_token", Value::from(create_token.as_str()));
         create_opts.insert("session_handle_token", Value::from(session_token.as_str()));
 
-        if portal
-            .call::<_, _, OwnedObjectPath>("CreateSession", &(create_opts,))
-            .is_err()
-        {
+        if let Err(err) = portal.call::<_, _, OwnedObjectPath>("CreateSession", &(create_opts,)) {
+            eprintln!("suramak-taps: Wayland GlobalShortcuts CreateSession failed: {err}");
             return;
         }
 
@@ -1712,12 +1710,19 @@ mod platform {
             .body()
             .deserialize::<(u32, HashMap<String, OwnedValue>)>()
         else {
+            eprintln!("suramak-taps: Wayland GlobalShortcuts CreateSession response malformed");
             return;
         };
         if code != 0 {
+            eprintln!(
+                "suramak-taps: Wayland GlobalShortcuts CreateSession rejected (response code {code})"
+            );
             return;
         }
         let Some(session_handle) = extract_session_handle(&results) else {
+            eprintln!(
+                "suramak-taps: Wayland GlobalShortcuts CreateSession response missing session_handle"
+            );
             return;
         };
         if let Ok(mut guard) = shared_conn.lock() {
@@ -1754,13 +1759,11 @@ mod platform {
         let mut bind_opts: HashMap<&str, Value<'_>> = HashMap::new();
         bind_opts.insert("handle_token", Value::from(bind_token.as_str()));
 
-        if portal
-            .call::<_, _, OwnedObjectPath>(
-                "BindShortcuts",
-                &(session_obj_path, shortcuts, "", bind_opts),
-            )
-            .is_err()
-        {
+        if let Err(err) = portal.call::<_, _, OwnedObjectPath>(
+            "BindShortcuts",
+            &(session_obj_path, shortcuts, "", bind_opts),
+        ) {
+            eprintln!("suramak-taps: Wayland GlobalShortcuts BindShortcuts failed: {err}");
             return;
         }
 
@@ -1774,9 +1777,13 @@ mod platform {
             .body()
             .deserialize::<(u32, HashMap<String, OwnedValue>)>()
         else {
+            eprintln!("suramak-taps: Wayland GlobalShortcuts BindShortcuts response malformed");
             return;
         };
         if bind_code != 0 {
+            eprintln!(
+                "suramak-taps: Wayland GlobalShortcuts BindShortcuts rejected (response code {bind_code})"
+            );
             if let Ok(session_proxy) = zbus::blocking::Proxy::new(
                 &conn,
                 PORTAL_DEST,

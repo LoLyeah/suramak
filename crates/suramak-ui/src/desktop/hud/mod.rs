@@ -53,7 +53,7 @@ pub const HUD_TOP_MARGIN: f64 = 28.0;
 /// `PermissionDenied` moves the card to `permission-failure` and opens the
 /// System Settings deep-link; a plain failure stays on the result with a note.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // macOS-only constructors
+#[allow(dead_code)] // platform-specific variants: PermissionDenied/Failed on macOS, Unsupported on Linux
 pub enum InsertError {
     /// macOS Accessibility is not granted (checked immediately before posting).
     PermissionDenied,

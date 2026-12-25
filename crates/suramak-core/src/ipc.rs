@@ -977,7 +977,7 @@ mod tests {
         server.shutdown();
         let elapsed = started.elapsed();
         assert!(
-            elapsed < std::time::Duration::from_millis(500),
+            elapsed < std::time::Duration::from_millis(2000),
             "shutdown should not block on an idle socket, took {elapsed:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);

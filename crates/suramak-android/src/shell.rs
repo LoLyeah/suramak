@@ -1177,12 +1177,12 @@ impl CompactShell {
         if model.is_empty() || (total == 0 && state_name != "failed") {
             return;
         }
-        // If the user just tapped a new model, ignore stale progress from an
-        // earlier completed/cancelled model until JobScheduler starts the new one.
-        if let Some(requested) = self.download_requested.as_deref() {
-            if model != requested {
-                return;
-            }
+        // If the user just tapped a new model, ignore stale terminal progress
+        // from an earlier model until JobScheduler starts the new one. Once a
+        // replacement download begins running on shared JOB_ID 4100, adopt it
+        // so its subsequent progress and completion updates are never dropped.
+        if !should_apply_download_update(&mut self.download_requested, &model, state_name) {
+            return;
         }
         let now = 0.0;
         match state_name {
@@ -1507,5 +1507,49 @@ impl suramak_android_spike::surface_api::CompactSurface for CompactShell {
 
     fn dispatch(&mut self, actions: Vec<CompactAction>) {
         CompactShell::dispatch(self, actions);
+    }
+}
+
+/// Filters stale terminal progress from an earlier model while letting a
+/// replacement download running on the shared JobScheduler slot (`JOB_ID 4100`)
+/// take over `download_requested` so completion updates are never dropped.
+fn should_apply_download_update(
+    download_requested: &mut Option<String>,
+    model: &str,
+    state_name: &str,
+) -> bool {
+    if download_requested
+        .as_deref()
+        .is_some_and(|requested| requested != model)
+    {
+        if state_name != "running" {
+            return false;
+        }
+        *download_requested = Some(model.to_string());
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_apply_download_update;
+
+    #[test]
+    fn replacement_download_on_shared_slot_updates_requested_model() {
+        let mut requested = Some("small".to_string());
+        assert!(!should_apply_download_update(
+            &mut requested,
+            "tiny",
+            "done"
+        ));
+        assert_eq!(requested.as_deref(), Some("small"));
+
+        assert!(should_apply_download_update(
+            &mut requested,
+            "tiny",
+            "running"
+        ));
+        assert_eq!(requested.as_deref(), Some("tiny"));
+        assert!(should_apply_download_update(&mut requested, "tiny", "done"));
     }
 }

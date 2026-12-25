@@ -222,6 +222,7 @@ echo "   boot:     complete"
 "$ADB" shell settings put global window_animation_scale 0
 "$ADB" shell settings put global transition_animation_scale 0
 "$ADB" shell settings put global animator_duration_scale 0
+"$ADB" shell settings put global hide_error_dialogs 1 || true
 # M19A2: gesture navigation. The bottom-clearance assertion below is about the
 # gesture pill, and an AVD can boot in three-button mode (a 48 dp bar, no
 # pill). Enabling the gestural overlay before the app starts means the insets
@@ -639,6 +640,7 @@ if [ -s "$OUT/window-library.xml" ]; then
       # below read it. A second dialog would fail the re-check honestly.
       timeout 45 "$ADB" shell uiautomator dump /sdcard/window-library.xml >/dev/null 2>&1 || true
       "$ADB" pull /sdcard/window-library.xml "$OUT/window-library.xml" >/dev/null 2>&1 || true
+      stable_screencap "$OUT/library.png" || true
     else
       fail "the uiautomator dump carries a crash/ANR dialog naming $PACKAGE"
     fi
@@ -853,18 +855,18 @@ echo "   crop:     status bar rows 0..${CROP_TOP} px (inset_top ${INSET_TOP_PT} 
 sleep 0.4
 "$ADB" exec-out screencap -p >"$OUT/settings-still.png"
 
-# A thumb flick: 30% of the screen height, 250 ms, inside the list. Retried up
-# to three times: on the software-rendered emulator a flick occasionally lands
+# A thumb flick: 30% of the screen height, 600 ms, inside the list. Retried up
+# to six times: on the software-rendered emulator a flick occasionally lands
 # while the frame loop is still catching up and moves nothing, which is not the
 # dead-scroll regression this gate exists for (run 43247699252 failed on a
 # docs-only commit whose binary was identical to a green run). The evidence
-# names the attempt that moved, so a real regression still fails all three.
+# names the attempt that moved, so a real regression still fails all six.
 swiped=no
-for swipe_try in 1 2 3; do
+for swipe_try in 1 2 3 4 5 6; do
   "$ADB" shell input swipe \
     "$((SCREEN_W / 2))" "$((SCREEN_H * 65 / 100))" \
-    "$((SCREEN_W / 2))" "$((SCREEN_H * 35 / 100))" 250
-  sleep 1
+    "$((SCREEN_W / 2))" "$((SCREEN_H * 35 / 100))" 600
+  sleep 2
   "$ADB" exec-out screencap -p >"$OUT/settings-after-swipe.png"
   if python3 tests/android-smoke/inspect_screencap.py \
       --diff "$OUT/settings-before.png" "$OUT/settings-after-swipe.png" \
@@ -880,7 +882,7 @@ for swipe_try in 1 2 3; do
   cp "$OUT/settings-after-swipe.png" "$OUT/settings-before.png"
   sleep 0.4
 done
-[ "$swiped" = yes ] || fail "the Settings list did not move after three swipes (see $OUT/settings-swipe-diff.json and the shots) — the dead-scroll regression is back"
+[ "$swiped" = yes ] || fail "the Settings list did not move after six swipes (see $OUT/settings-swipe-diff.json and the shots) — the dead-scroll regression is back"
 
 # --- Step 0: the two answers, from the shell's raw-input log ------------------
 # The debug APK this job builds has SURAMAK_INPUT_LOG on by default (see
@@ -1158,6 +1160,11 @@ echo
 # has none, and downloading one here would put a network dependency in the
 # launch gate. Set SURAMAK_SMOKE_MODEL=/path/to/ggml-tiny.bin to push one; CI
 # leaves it unset and the step asserts the sheet + the honest skip instead.
+"$ADB" shell am force-stop "$PACKAGE" || true
+"$ADB" logcat -c || true
+"$ADB" shell am start -W -n "$ACTIVITY" >/dev/null 2>&1 || true
+wait_for_library_ready || fail "the Library did not come back after the monkey pass"
+
 echo "== M22B: share a voice note → micro-sheet → notification =="
 VOICE_DIR="/sdcard/Android/data/$PACKAGE/files"
 VOICE_FIXTURE="$VOICE_DIR/smoke-voice-note.wav"

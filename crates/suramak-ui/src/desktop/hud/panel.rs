@@ -571,6 +571,7 @@ pub use imp::{
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(target_os = "macos"))]
     use super::*;
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]

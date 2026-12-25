@@ -183,6 +183,7 @@ mod tests {
 
     /// The sfnt magic numbers egui's rasteriser accepts (the same sniff
     /// `theme::looks_like_font` does on macOS).
+    #[cfg(not(target_os = "macos"))]
     fn is_sfnt(bytes: &[u8]) -> bool {
         matches!(
             bytes.get(..4),

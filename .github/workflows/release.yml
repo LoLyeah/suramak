@@ -19,6 +19,8 @@ jobs:
     runs-on: macos-26
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
@@ -310,7 +312,7 @@ jobs:
           # r27d's NDK does not ship apksigner; it lives in the SDK's
           # build-tools (preinstalled on the runner). Latest version wins.
           APKSIGNER="$(ls -d "$ANDROID_HOME"/build-tools/*/ 2>/dev/null | sort -V | tail -1)apksigner"
-          [ -x "$APKSIGNER" ] || fail "no apksigner under $ANDROID_HOME/build-tools"
+          [ -x "$APKSIGNER" ] || { echo "error: no apksigner under $ANDROID_HOME/build-tools" >&2; exit 1; }
           "$APKSIGNER" sign \
             --ks "$SURAMAK_KEYSTORE" --ks-key-alias suramak \
             --ks-pass "pass:$SURAMAK_KEYSTORE_PASS" --key-pass "pass:$SURAMAK_KEYSTORE_PASS" \
