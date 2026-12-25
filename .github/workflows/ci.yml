@@ -100,9 +100,9 @@ jobs:
           cargo check -p suramak-ui --features vulkan
           cargo test -p suramak-asr --features vulkan --lib
 
-      # M28.1: Linux release-feature parity (capture + Parakeet/diarization +
-      # $ORIGIN rpath + clean-env ldd/dlopen smoke).
-      - name: Linux release parity — capture + parakeet ($ORIGIN + clean-env smoke)
+      # M28.1 + M29.1: Linux release-feature parity (capture + Parakeet/diarization +
+      # Vulkan GPU + $ORIGIN rpath + clean-env ldd/dlopen smoke).
+      - name: Linux release parity — capture + parakeet + vulkan ($ORIGIN + clean-env smoke)
         run: |
           set -euo pipefail
           mkdir -p target/release/deps
@@ -114,12 +114,12 @@ jobs:
             cargo clean -p sherpa-rs-sys --release || true
           fi
           for attempt in 1 2; do
-            if cargo build --release -p suramak-cli --features capture,parakeet && \
-               cargo check --release -p suramak-ui --features capture,parakeet; then
+            if cargo build --release -p suramak-cli --features capture,parakeet,vulkan && \
+               cargo check --release -p suramak-ui --features capture,parakeet,vulkan; then
               break
             fi
             if [ "$attempt" -eq 1 ]; then
-              echo "Linux parakeet build attempt 1 failed; refreshing sherpa-rs cache and retrying once" >&2
+              echo "Linux parakeet+vulkan build attempt 1 failed; refreshing sherpa-rs cache and retrying once" >&2
               rm -rf "$HOME/.cache/sherpa-rs"
               cargo clean -p sherpa-rs-sys --release || true
               mkdir -p target/release/deps
@@ -659,7 +659,19 @@ jobs:
       - name: Parakeet feature — compile check only (not packaged on Windows)
         run: cargo check -p suramak-asr --features parakeet
 
-      - name: Build release CLI (static CRT, Parakeet)
+      # M29.1: pinned LunarG Vulkan SDK (SHA-256 verified, cached) for Windows
+      # Vulkan GPU release builds (`--features vulkan`, delay-loaded vulkan-1.dll).
+      - name: Restore LunarG Vulkan SDK cache (1.4.370.0)
+        uses: actions/cache@v6
+        with:
+          path: C:\VulkanSDK\1.4.370.0
+          key: lunarg-vulkan-sdk-1.4.370.0-windows-x64-v1
+
+      - name: Install LunarG Vulkan SDK (1.4.370.0, sha256 verified)
+        shell: pwsh
+        run: '& scripts/windows/install-vulkan-sdk.ps1'
+
+      - name: Build release CLI (static CRT, Parakeet + Vulkan)
         shell: bash
         run: |
           set -euo pipefail
@@ -675,11 +687,11 @@ jobs:
             cargo clean -p sherpa-rs-sys --release || true
           fi
           for attempt in 1 2; do
-            if cargo build --release -p suramak-cli --features parakeet; then
+            if cargo build --release -p suramak-cli --features parakeet,vulkan; then
               exit 0
             fi
             if [ "$attempt" -eq 1 ]; then
-              echo "Windows parakeet CLI build attempt 1 failed; refreshing sherpa-rs cache and retrying once" >&2
+              echo "Windows parakeet+vulkan CLI build attempt 1 failed; refreshing sherpa-rs cache and retrying once" >&2
               rm -rf "$LOCALAPPDATA/sherpa-rs"
               cargo clean -p sherpa-rs-sys --release || true
               mkdir -p target/release/deps
@@ -695,10 +707,10 @@ jobs:
       # (clippy only checks it). The two assertions then verify the results:
       # the exe must be a GUI-subsystem binary (windows_subsystem attribute) and
       # must carry the VERSIONINFO from packaging/windows/suramak.rc.
-      - name: Build release GUI (resources + link, Parakeet + updates) and verify subsystem/version
+      - name: Build release GUI (resources + link, Parakeet + updates + Vulkan) and verify subsystem/version
         shell: pwsh
         run: |
-          cargo build --release -p suramak-ui --features parakeet,updates
+          cargo build --release -p suramak-ui --features parakeet,updates,vulkan
           if ($LASTEXITCODE -ne 0) { throw "release GUI build failed" }
           # The crate is suramak-ui but its [[bin]] is named `suramak`
           # (packaging/Info.plist CFBundleExecutable agrees) — the exe is
@@ -722,10 +734,11 @@ jobs:
           if ([string]::IsNullOrWhiteSpace($vi.FileVersion)) { throw "no VERSIONINFO in suramak-ui.exe — the rc.exe resource step did not embed packaging/windows/suramak.rc" }
           Write-Host "GUI-OK: windows subsystem + version resource present"
 
-      # D4 / M14g enforcement + Windows Parakeet DLL verification: neither
-      # release binary may import a dynamic VC++ runtime DLL, and all pinned
-      # sherpa-onnx DLLs must validate beside the staged EXEs (delay-loaded).
-      - name: Stage & verify sherpa-onnx DLLs + static CRT + clean-dir Parakeet smoke
+      # D4 / M14g + M29.1 enforcement: neither release binary may import a
+      # dynamic VC++ runtime DLL, all pinned sherpa-onnx DLLs must validate
+      # beside the staged EXEs, and both sherpa-onnx-c-api.dll and vulkan-1.dll
+      # must be delay-loaded (never eagerly imported).
+      - name: Stage & verify sherpa-onnx DLLs + static CRT + Vulkan delay-load + clean-dir Parakeet smoke
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -735,7 +748,7 @@ jobs:
           Copy-Item "target/release/suramak.exe" $stage
           Copy-Item "target/release/suramak-cli.exe" $stage
           & scripts/windows/bundle-sherpa-dlls.ps1 -SourceDir "target/release" -DestDir $stage
-          & scripts/windows/check-dlls.ps1 -StageDir $stage -NegativeTest
+          & scripts/windows/check-dlls.ps1 -StageDir $stage -ExpectVulkan -NegativeTest
           & scripts/windows/smoke-parakeet.ps1 -StageDir $stage
 
       # D4 / M14g enforcement: neither release binary may import a VC++ runtime DLL.

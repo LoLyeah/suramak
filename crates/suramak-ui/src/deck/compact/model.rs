@@ -540,6 +540,41 @@ pub enum CompactSetting {
     AfterRecording(AfterRecording),
     AutoTranscribeCharging(bool),
     CompressSavedAudio(bool),
+    /// M31.2: opt-in daily check against the signed Android GitHub Releases manifest.
+    CheckUpdates(bool),
+}
+
+/// M31.2: a verified newer Android release offered calmly in Settings → Updates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompactUpdateNotice {
+    pub version: String,
+    pub tag: String,
+    pub release_url: String,
+    pub apk_sha256: String,
+    pub apk_bytes: u64,
+    pub notes_md: String,
+}
+
+impl CompactUpdateNotice {
+    /// Short human-readable SHA-256 prefix for verification guidance.
+    pub fn short_sha256(&self) -> &str {
+        let end = self.apk_sha256.len().min(12);
+        &self.apk_sha256[..end]
+    }
+}
+
+/// M31.2: status of the lightweight Android release check.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum CompactUpdateStatus {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate,
+    Available(CompactUpdateNotice),
+    /// Build lacks a non-placeholder Ed25519 release-manifest key.
+    Unconfigured,
+    /// Offline or transient error during a manual check (background checks stay silent).
+    Offline(String),
 }
 
 /// M28: one saved, untranscribed recording row in the compact Library.
@@ -1132,6 +1167,10 @@ pub enum CompactAction {
     },
     /// M28: delete a saved recording row and its WAV file(s).
     DeletePending(Uuid),
+    /// M31.2: user-initiated check against the signed Android release manifest.
+    CheckForUpdates,
+    /// M31.2: open the verified GitHub Releases page in the system browser.
+    OpenReleaseUrl(String),
 }
 
 /// Which compact sheet is open above the stack.
@@ -1801,6 +1840,8 @@ pub struct CompactApp {
     pub playing_pending_id: Option<Uuid>,
     /// M28: selected mode inside the first-start onboarding sheet.
     pub onboarding_mode: AfterRecording,
+    /// M31.2: lightweight signed release-check state shown in Settings → Updates.
+    pub update_status: CompactUpdateStatus,
 }
 
 /// Window insets, in logical points.
@@ -1820,6 +1861,7 @@ pub struct CompactSettings {
     pub after_recording: AfterRecording,
     pub auto_transcribe_charging: bool,
     pub compress_saved_audio: bool,
+    pub check_updates: bool,
 }
 
 impl Default for CompactSettings {
@@ -1833,6 +1875,7 @@ impl Default for CompactSettings {
             after_recording: defaults.recording.after_recording,
             auto_transcribe_charging: defaults.recording.auto_transcribe_charging,
             compress_saved_audio: defaults.recording.compress_saved_audio,
+            check_updates: defaults.updates.check_android_updates,
         }
     }
 }
@@ -1905,6 +1948,7 @@ impl CompactApp {
             pending_confirm_delete: false,
             playing_pending_id: None,
             onboarding_mode,
+            update_status: CompactUpdateStatus::Idle,
         }
     }
 
@@ -3401,6 +3445,17 @@ impl CompactApp {
             CompactSetting::CompressSavedAudio(enabled) => {
                 self.settings.compress_saved_audio = enabled;
             }
+            CompactSetting::CheckUpdates(enabled) => {
+                self.settings.check_updates = enabled;
+            }
+        }
+    }
+
+    /// M31.2: updates the release-check status shown in Settings → Updates.
+    pub fn set_update_status(&mut self, status: CompactUpdateStatus) {
+        if self.update_status != status {
+            self.update_status = status;
+            self.frame_request = true;
         }
     }
 

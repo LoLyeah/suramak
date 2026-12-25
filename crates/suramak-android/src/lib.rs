@@ -38,6 +38,8 @@ pub mod voice_note;
 pub mod open_transcribe;
 // M24A: the watched inbox host (SAF source behind the core trait).
 pub mod watch_host;
+// M31.2: lightweight signed release-check host (read-only, no APK installer).
+pub mod update_host;
 
 /// android-activity's entry point (M13g3).
 ///

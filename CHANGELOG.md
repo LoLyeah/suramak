@@ -4,6 +4,9 @@ All notable changes to Suramak. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+### Changed
+- **Windows & Linux releases ship Vulkan GPU acceleration by default (M29.1):** Enabled `--features vulkan` in Windows and Linux CI/release workflows (`.github/workflows/{ci,release}.yml`) using the pinned, SHA-256-verified LunarG Vulkan SDK (`scripts/windows/install-vulkan-sdk.ps1`) and `check-dlls.ps1 -ExpectVulkan` delay-load enforcement. Hardware Vulkan GPUs are selected automatically at runtime (`Engine = auto`) with transparent CPU fallback on GPU-less machines; the `vulkan` Cargo feature remains opt-in for zero-setup local source builds.
+
 ## [0.12.0] - 2026-12-24
 
 ### Added

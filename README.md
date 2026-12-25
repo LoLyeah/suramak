@@ -83,7 +83,7 @@ Tests: `cargo test --workspace`. The Android shells need the NDK plus `cargo ndk
 ## How it works
 
 - **Native all the way down** — one `egui` + `wgpu` surface on every platform, with real AppKit materials on macOS 26+, DWM backdrops on Windows and painted frost elsewhere.
-- **Everything local** — `whisper.cpp` runs in-process (Metal and the Core ML Neural Engine encoder on Apple Silicon); transcripts, the full-text index and a crash-resumable job journal live in a local SQLite (WAL) database behind a single-writer queue.
+- **Everything local** — `whisper.cpp` runs in-process (Metal and the Core ML Neural Engine encoder on Apple Silicon; Vulkan GPU acceleration with automatic CPU fallback on Windows & Linux releases); transcripts, the full-text index and a crash-resumable job journal live in a local SQLite (WAL) database behind a single-writer queue.
 - **One pipeline per input** — files, recordings and shares all become the same job, so edits and exports behave identically everywhere.
 
 | Crate | Purpose |

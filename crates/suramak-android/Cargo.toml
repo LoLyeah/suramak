@@ -52,3 +52,9 @@ suramak-android-spike = { path = "../suramak-android-spike" }
 android-activity = { version = "0.6.1", features = ["game-activity"] }
 egui.workspace = true
 ndk-context = "0.1"
+
+[dev-dependencies]
+# Already in Cargo.lock via suramak-core; used only to sign test manifests in
+# `update_host::tests` (no new packages).
+base64 = { workspace = true }
+ring = "0.17"

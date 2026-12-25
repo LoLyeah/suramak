@@ -74,7 +74,7 @@ You can inspect enumerated WASAPI capture devices with:
 
 ## Platform scope on Windows
 
-- **Speech engine:** `whisper.cpp` on CPU (AVX2 portable baseline) — plus opt-in **Vulkan GPU acceleration** (`--features vulkan`, delay-loaded `vulkan-1.dll`, automatic CPU fallback when no hardware Vulkan GPU is present; see below) — built-in native Opus decoding (`libopus`), **Parakeet** (`sherpa-onnx`, CPU provider), and offline **Speaker Diarization** (riding the same pinned `sherpa-onnx` DLLs). `sherpa-onnx-c-api.dll` (and `vulkan-1.dll` when built with `vulkan`) are delay-loaded so `suramak.exe` and `suramak-cli.exe` remain static-CRT (`+crt-static`). Apple Core ML, Metal, `SpeechTranscriber`, and macOS Process Taps do not apply on Windows.
+- **Speech engine:** `whisper.cpp` with **Vulkan GPU acceleration** enabled in official Windows releases (`Auto` selects a hardware Vulkan GPU automatically and falls back cleanly to AVX2 CPU when no Vulkan GPU/ICD is present; `vulkan-1.dll` is delay-loaded so `+crt-static` stays intact), built-in native Opus decoding (`libopus`), **Parakeet** (`sherpa-onnx`, CPU provider), and offline **Speaker Diarization** (riding the same pinned `sherpa-onnx` DLLs). `sherpa-onnx-c-api.dll` and `vulkan-1.dll` are both delay-loaded so `suramak.exe` and `suramak-cli.exe` remain static-CRT (`+crt-static`). Apple Core ML, Metal, `SpeechTranscriber`, and macOS Process Taps do not apply on Windows.
 - **System-audio capture:** Whole-endpoint desktop audio loopback via WASAPI (`M16.5`) alongside WASAPI microphone capture; per-app capture remains macOS-only.
 - **Polish API key:** Stored in **Windows Credential Manager** (`Suramak` / `polish`), or read from `SURAMAK_OPENAI_API_KEY`.
 - **In-app updates:** Enabled with the `updates` feature via an Ed25519-signed GitHub Releases manifest (`update-windows-x86_64.json` + `.sig`, verified with SHA-256). Installer installs upgrade in place via Inno Setup; portable `.zip` installs download, verify, and reveal the zip in Explorer. See [`docs/UPDATES.md`](UPDATES.md).
@@ -116,9 +116,9 @@ Local Polish (`Local model (offline)` in **Settings → Polish**, or `suramak-cl
 - **LLVM / `libclang.dll`** (required by `bindgen` if building optional `--features parakeet`; set `LIBCLANG_PATH` if not auto-detected)
 - **LunarG Vulkan SDK 1.3+** (optional — only required when building with `--features vulkan`; sets `VULKAN_SDK` and provides `glslc.exe` + `vulkan-1.lib`)
 
-### Opt-in Vulkan GPU acceleration (`--features vulkan`)
+### Vulkan GPU acceleration (`--features vulkan`)
 
-`whisper.cpp` Vulkan GPU acceleration (M29.1) is wired behind the opt-in `vulkan` Cargo feature (default OFF so builds without the Vulkan SDK stay zero-setup):
+Official Windows release binaries are built with `--features vulkan` (using the pinned LunarG Vulkan SDK installed by `scripts/windows/install-vulkan-sdk.ps1`). For local source builds without the Vulkan SDK, the `vulkan` Cargo feature remains opt-in (default OFF) so `cargo build` stays zero-setup:
 
 ```powershell
 # With LunarG Vulkan SDK installed ($env:VULKAN_SDK set) and the static-CRT env vars below:

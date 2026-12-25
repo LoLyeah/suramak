@@ -313,17 +313,21 @@ impl Appearance {
     }
 }
 
-/// In-app update settings (M12; macOS Sparkle). Missing in older settings
-/// files → defaults (automatic checks **ON**).
+/// In-app update settings (M12 macOS Sparkle / Windows native; M31.2 Android
+/// lightweight release notice). Missing in older settings files → defaults.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpdatesSettings {
-    /// "Automatic updates" — check for a new version in the background and
-    /// offer it in place (Sparkle's standard UI asks before installing).
-    /// **ON by default**; missing in older settings files → `true` (the M12
-    /// policy; the `updates` feature itself stays OFF until a build enables
-    /// it — the setting is inert in builds without the updater).
+    /// "Automatic updates" on desktop — check for a new version in the
+    /// background and offer it in place (Sparkle's standard UI / Windows
+    /// updater ask before installing). **ON by default** on desktop; missing
+    /// in older settings files → `true`.
     #[serde(default = "default_true")]
     pub auto_check: bool,
+    /// M31.2: Android lightweight release check against the signed GitHub
+    /// Releases manifest. **OFF by default** (opt-in on mobile so a fresh
+    /// phone makes strictly zero update network traffic until enabled).
+    #[serde(default)]
+    pub check_android_updates: bool,
 }
 
 /// `serde` default for the ON-by-default booleans (`bool::default` is false).
@@ -333,7 +337,10 @@ fn default_true() -> bool {
 
 impl Default for UpdatesSettings {
     fn default() -> Self {
-        Self { auto_check: true }
+        Self {
+            auto_check: true,
+            check_android_updates: false,
+        }
     }
 }
 
@@ -737,6 +744,8 @@ font_scale = 1.0
         assert_eq!(settings.asr.model_id, "turbo-q5-0");
         assert_eq!(settings.recording.audio_source, AudioSource::Default);
         assert_eq!(settings.ui.appearance, Appearance::System);
+        assert!(settings.updates.auto_check);
+        assert!(!settings.updates.check_android_updates);
     }
 
     // ---- M9a: appearance ----------------------------------------------------
@@ -780,6 +789,8 @@ font_scale = 1.0
 "#;
         let settings: Settings = toml::from_str(text).expect("legacy settings must load");
         assert_eq!(settings.ui.appearance, Appearance::System);
+        assert!(settings.updates.auto_check);
+        assert!(!settings.updates.check_android_updates);
     }
 
     #[test]

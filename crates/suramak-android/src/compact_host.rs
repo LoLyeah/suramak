@@ -36,6 +36,7 @@ use suramak_ui::deck::compact::{
 
 use crate::export_job::ExportJobs;
 use crate::jobs::HostDirs;
+use crate::update_host::AndroidUpdateHost;
 
 /// One host per process (the JNI `init` creates it).
 pub struct CompactHost {
@@ -57,6 +58,8 @@ struct Inner {
     /// transcript it belongs to (a switch resets it, like the segment log).
     speakers: SpeakerHistory,
     speakers_for: Option<uuid::Uuid>,
+    /// M31.2: lightweight signed release-check host (read-only).
+    updates: AndroidUpdateHost,
 }
 
 impl CompactHost {
@@ -108,6 +111,7 @@ impl CompactHost {
             exports: ExportJobs::new(root),
             speakers: SpeakerHistory::new(),
             speakers_for: None,
+            updates: AndroidUpdateHost::production(root),
         };
         inner.reload_library();
         Self {
@@ -148,6 +152,27 @@ impl CompactHost {
     /// the JNI ops mutate the same object, so the phone never has two routes).
     pub fn with_app<R>(&self, f: impl FnOnce(&mut CompactApp) -> R) -> Option<R> {
         self.inner.lock().ok().map(|mut inner| f(&mut inner.app))
+    }
+
+    /// M31.2: kicks off an automatic daily release check iff the user opted in
+    /// (`settings.updates.check_android_updates == true`) and a non-placeholder
+    /// release public key is compiled in. Strictly zero network traffic when off.
+    pub fn maybe_auto_check_updates(&self) {
+        if let Ok(mut inner) = self.inner.lock() {
+            let enabled = inner.app.settings.check_updates;
+            inner
+                .updates
+                .maybe_auto_check(enabled, crate::update_host::now_unix());
+        }
+    }
+
+    /// M31.2: drains any completed background release check into `CompactApp`.
+    pub fn poll_updates(&self) {
+        if let Ok(mut inner) = self.inner.lock() {
+            if let Some(status) = inner.updates.poll() {
+                inner.app.set_update_status(status);
+            }
+        }
     }
 
     /// Runs one JSON command. Never panics on bad input.
@@ -231,6 +256,17 @@ impl CompactHost {
             "clear_speakers" => inner.clear_speakers(),
             "undo_speakers" => inner.undo_speakers(),
             "delete_pending_recording" => inner.delete_pending_recording(&value),
+            "check_updates" => {
+                let status = inner.updates.check_now(crate::update_host::now_unix());
+                inner.app.set_update_status(status);
+                inner.snapshot()
+            }
+            "poll_updates" => {
+                if let Some(status) = inner.updates.poll() {
+                    inner.app.set_update_status(status);
+                }
+                inner.snapshot()
+            }
             "quit" => inner.quit(),
             "version" => json!({ "ok": true, "version": env!("CARGO_PKG_VERSION") }).to_string(),
             other => error(&format!("unknown op '{other}'")),
@@ -675,6 +711,16 @@ impl Inner {
                 settings.recording.compress_saved_audio = enabled;
                 self.app
                     .apply_setting(CompactSetting::CompressSavedAudio(enabled));
+            }
+            "check_updates" => {
+                let enabled = value.get("value").and_then(Value::as_bool).unwrap_or(false);
+                settings.updates.check_android_updates = enabled;
+                self.app
+                    .apply_setting(CompactSetting::CheckUpdates(enabled));
+                if enabled {
+                    self.updates
+                        .maybe_auto_check(true, crate::update_host::now_unix());
+                }
             }
             other => return error(&format!("unknown setting '{other}'")),
         }
@@ -1578,6 +1624,7 @@ fn compact_settings(settings: &Settings) -> CompactSettings {
         after_recording: settings.recording.after_recording,
         auto_transcribe_charging: settings.recording.auto_transcribe_charging,
         compress_saved_audio: settings.recording.compress_saved_audio,
+        check_updates: settings.updates.check_android_updates,
     }
 }
 
@@ -2611,5 +2658,38 @@ mod tests {
         // Every other op still fails closed without a host.
         let err: Value = serde_json::from_str(&dispatch(r#"{"op":"library"}"#)).expect("json");
         assert_eq!(err["ok"], false);
+    }
+
+    #[test]
+    fn check_updates_setting_persists_and_manual_check_stays_dormant_without_key() {
+        let dir =
+            std::env::temp_dir().join(format!("suramak-compact-upd-{}", uuid::Uuid::new_v4()));
+        let host = CompactHost::new(&dir);
+        assert_eq!(
+            host.with_app(|app| app.settings.check_updates),
+            Some(false),
+            "Android update check is opt-in (OFF by default)"
+        );
+
+        let reply: Value = serde_json::from_str(
+            &host.dispatch(r#"{"op":"setting","setting":"check_updates","value":true}"#),
+        )
+        .expect("json");
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(host.with_app(|app| app.settings.check_updates), Some(true));
+
+        let persisted = Settings::load(&dir.join("settings.toml")).expect("settings");
+        assert!(persisted.updates.check_android_updates);
+
+        // Without SURAMAK_ANDROID_UPDATE_PUBKEY at build time, manual checks
+        // stay safely dormant (`Unconfigured`) with zero network traffic.
+        let check: Value =
+            serde_json::from_str(&host.dispatch(r#"{"op":"check_updates"}"#)).expect("json");
+        assert_eq!(check["ok"], true, "{check}");
+        assert_eq!(
+            host.with_app(|app| app.update_status.clone()),
+            Some(suramak_ui::deck::compact::CompactUpdateStatus::Unconfigured)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

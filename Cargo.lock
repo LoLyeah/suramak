@@ -4278,10 +4278,12 @@ name = "suramak-android"
 version = "0.12.0"
 dependencies = [
  "android-activity",
+ "base64 0.22.1",
  "egui",
  "jni 0.21.1",
  "log",
  "ndk-context",
+ "ring",
  "serde",
  "serde_json",
  "suramak-android-spike",

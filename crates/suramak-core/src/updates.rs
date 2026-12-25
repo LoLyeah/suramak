@@ -1,10 +1,13 @@
-//! Windows in-app update manifest, Ed25519 verification, and asset download.
+//! In-app update manifests, Ed25519 verification, and asset download.
 //!
 //! Pure contracts (signature verification, manifest validation, semver
 //! comparison, install-mode detection, check interval) compile and are tested
 //! on every platform. On Windows release builds with the `updates` feature,
 //! `suramak-ui` drives [`check_for_update`] and [`download_and_verify_asset`]
-//! on a background thread.
+//! on a background thread. On Android (M31.2), `suramak-android` drives
+//! [`check_for_android_update`] when the user enables update checks or triggers
+//! a manual check — strictly read-only, opening GitHub Releases in the browser
+//! with SHA-256 verification guidance (no APK self-installer).
 
 use std::cmp::Ordering;
 use std::io::{Read, Write};
@@ -24,6 +27,20 @@ pub const WINDOWS_MANIFEST_URL: &str =
 /// Published detached Ed25519 signature URL (base64-encoded 64-byte signature).
 pub const WINDOWS_MANIFEST_SIG_URL: &str =
     "https://github.com/LoLyeah/suramak/releases/latest/download/update-windows-x86_64.json.sig";
+
+/// Published manifest URL for Android arm64-v8a releases (M31.2).
+pub const ANDROID_MANIFEST_URL: &str =
+    "https://github.com/LoLyeah/suramak/releases/latest/download/update-android-arm64-v8a.json";
+
+/// Published detached Ed25519 signature URL for Android releases (M31.2).
+pub const ANDROID_MANIFEST_SIG_URL: &str =
+    "https://github.com/LoLyeah/suramak/releases/latest/download/update-android-arm64-v8a.json.sig";
+
+/// GitHub Releases landing page for manual verification and download.
+pub const RELEASES_PAGE_URL: &str = "https://github.com/LoLyeah/suramak/releases";
+
+/// Only GitHub Releases page URLs under this prefix are accepted for browser handoff.
+pub const ALLOWED_RELEASE_PAGE_PREFIX: &str = "https://github.com/LoLyeah/suramak/releases/";
 
 /// Only download URLs under this exact GitHub Releases prefix are accepted.
 pub const ALLOWED_DOWNLOAD_PREFIX: &str = "https://github.com/LoLyeah/suramak/releases/download/";
@@ -59,6 +76,23 @@ pub struct WindowsUpdateManifest {
     pub notes_md: String,
     pub installer: UpdateAsset,
     pub portable: UpdateAsset,
+}
+
+/// Signed release manifest published alongside each Android release (M31.2).
+///
+/// The Android app never downloads or installs an APK itself (no
+/// `REQUEST_INSTALL_PACKAGES` permission); it only verifies this manifest's
+/// Ed25519 signature, compares versions, and hands [`Self::release_url`] to
+/// the system browser alongside the APK's SHA-256 for manual verification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AndroidUpdateManifest {
+    pub schema: u32,
+    pub version: String,
+    pub tag: String,
+    pub published_at: String,
+    pub notes_md: String,
+    pub release_url: String,
+    pub apk: UpdateAsset,
 }
 
 /// How the running Windows app was installed.
@@ -260,6 +294,93 @@ pub fn parse_and_validate_manifest(
     validate_asset("installer", &manifest.installer)?;
     validate_asset("portable", &manifest.portable)?;
     Ok(manifest)
+}
+
+/// Verifies the Ed25519 signature FIRST, then parses and validates the Android
+/// update manifest (M31.2).
+pub fn parse_and_validate_android_manifest(
+    payload: &[u8],
+    sig_b64: &str,
+    pubkey_b64: &str,
+) -> Result<AndroidUpdateManifest, UpdateError> {
+    verify_ed25519_signature(payload, sig_b64, pubkey_b64)?;
+    let manifest: AndroidUpdateManifest = serde_json::from_slice(payload)
+        .map_err(|err| UpdateError::InvalidManifest(err.to_string()))?;
+    if manifest.schema != MANIFEST_SCHEMA_V1 {
+        return Err(UpdateError::InvalidManifest(format!(
+            "unsupported schema version {} (expected {MANIFEST_SCHEMA_V1})",
+            manifest.schema
+        )));
+    }
+    if parse_semver(&manifest.version).is_none() {
+        return Err(UpdateError::InvalidManifest(format!(
+            "invalid semver version {:?}",
+            manifest.version
+        )));
+    }
+    if !is_allowed_release_page_url(&manifest.release_url) {
+        return Err(UpdateError::DisallowedUrl(manifest.release_url));
+    }
+    validate_asset("apk", &manifest.apk)?;
+    if !manifest.apk.url.ends_with(".apk") {
+        return Err(UpdateError::InvalidManifest(
+            "apk.url must point to an .apk release asset".to_string(),
+        ));
+    }
+    Ok(manifest)
+}
+
+/// Returns `true` strictly for GitHub Releases pages under this repository.
+pub fn is_allowed_release_page_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    (trimmed == RELEASES_PAGE_URL || trimmed.starts_with(ALLOWED_RELEASE_PAGE_PREFIX))
+        && !trimmed.contains("..")
+        && !trimmed.contains('\\')
+        && !trimmed.chars().any(char::is_whitespace)
+}
+
+/// Fetches, verifies, and checks the published Android update manifest against
+/// `current_version`. Returns `Ok(Some(manifest))` strictly when a newer
+/// Ed25519-verified release exists. Returns [`UpdateError::PlaceholderKey`]
+/// before opening any network connection when `pubkey_b64` is unset or the
+/// shipped placeholder.
+pub fn check_for_android_update(
+    current_version: &str,
+    pubkey_b64: &str,
+) -> Result<Option<AndroidUpdateManifest>, UpdateError> {
+    if pubkey_b64.trim().is_empty() || pubkey_b64.trim() == PLACEHOLDER_PUBLIC_ED_KEY {
+        return Err(UpdateError::PlaceholderKey);
+    }
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .user_agent(format!("Suramak-Android/{current_version}"))
+        .build()
+        .map_err(|err| UpdateError::Network(err.to_string()))?;
+
+    let payload = client
+        .get(ANDROID_MANIFEST_URL)
+        .send()
+        .map_err(|err| UpdateError::Network(err.to_string()))?
+        .error_for_status()
+        .map_err(|err| UpdateError::Network(err.to_string()))?
+        .bytes()
+        .map_err(|err| UpdateError::Network(err.to_string()))?;
+
+    let sig_b64 = client
+        .get(ANDROID_MANIFEST_SIG_URL)
+        .send()
+        .map_err(|err| UpdateError::Network(err.to_string()))?
+        .error_for_status()
+        .map_err(|err| UpdateError::Network(err.to_string()))?
+        .text()
+        .map_err(|err| UpdateError::Network(err.to_string()))?;
+
+    let manifest = parse_and_validate_android_manifest(&payload, &sig_b64, pubkey_b64)?;
+    if is_newer(&manifest.version, current_version) {
+        Ok(Some(manifest))
+    } else {
+        Ok(None)
+    }
 }
 
 /// Derives the local destination file name from an allowlisted asset URL.
@@ -513,5 +634,68 @@ mod tests {
         };
         state.save(&path).unwrap();
         assert_eq!(UpdateState::load(&path), state);
+    }
+
+    fn sample_android_manifest() -> AndroidUpdateManifest {
+        AndroidUpdateManifest {
+            schema: MANIFEST_SCHEMA_V1,
+            version: "0.12.0".to_string(),
+            tag: "v0.12.0".to_string(),
+            published_at: "2026-12-25T00:00:00Z".to_string(),
+            notes_md: "## Added\n- Android update notice".to_string(),
+            release_url: "https://github.com/LoLyeah/suramak/releases/tag/v0.12.0".to_string(),
+            apk: UpdateAsset {
+                url: "https://github.com/LoLyeah/suramak/releases/download/v0.12.0/suramak-0.12.0-android-arm64-v8a.apk".to_string(),
+                sha256: "c".repeat(64),
+                bytes: 34_000_000,
+            },
+        }
+    }
+
+    #[test]
+    fn signed_android_manifest_verifies_and_rejects_tamper_and_bad_urls() {
+        let (pair, pub_b64) = test_keypair();
+        let manifest = sample_android_manifest();
+        let payload = serde_json::to_vec(&manifest).unwrap();
+        let sig_b64 = BASE64_STANDARD.encode(pair.sign(&payload).as_ref());
+
+        let parsed = parse_and_validate_android_manifest(&payload, &sig_b64, &pub_b64).unwrap();
+        assert_eq!(parsed.version, "0.12.0");
+        assert!(is_allowed_release_page_url(&parsed.release_url));
+
+        // Tampered payload fails Ed25519 verification.
+        let mut tampered = payload.clone();
+        tampered.push(b' ');
+        assert_eq!(
+            parse_and_validate_android_manifest(&tampered, &sig_b64, &pub_b64).unwrap_err(),
+            UpdateError::SignatureMismatch
+        );
+
+        // Placeholder key is refused before any network I/O.
+        assert_eq!(
+            check_for_android_update("0.11.0", PLACEHOLDER_PUBLIC_ED_KEY).unwrap_err(),
+            UpdateError::PlaceholderKey
+        );
+
+        // Disallowed release_url is rejected even when validly signed.
+        let mut bad_release = manifest.clone();
+        bad_release.release_url = "https://evil.example.com/releases/tag/v0.12.0".to_string();
+        let payload = serde_json::to_vec(&bad_release).unwrap();
+        let sig_b64 = BASE64_STANDARD.encode(pair.sign(&payload).as_ref());
+        assert!(matches!(
+            parse_and_validate_android_manifest(&payload, &sig_b64, &pub_b64),
+            Err(UpdateError::DisallowedUrl(_))
+        ));
+
+        // Non-APK asset is rejected even when validly signed.
+        let mut bad_apk = manifest;
+        bad_apk.apk.url =
+            "https://github.com/LoLyeah/suramak/releases/download/v0.12.0/suramak.zip".to_string();
+        let payload = serde_json::to_vec(&bad_apk).unwrap();
+        let sig_b64 = BASE64_STANDARD.encode(pair.sign(&payload).as_ref());
+        assert!(matches!(
+            parse_and_validate_android_manifest(&payload, &sig_b64, &pub_b64),
+            Err(UpdateError::InvalidManifest(_))
+        ));
     }
 }

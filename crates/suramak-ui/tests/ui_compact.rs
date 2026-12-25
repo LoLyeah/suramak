@@ -25,8 +25,8 @@ use suramak_core::store::WordAlignment;
 use suramak_core::transcript::{Segment, Source, Transcript, WordTiming};
 use suramak_ui::deck::compact::{
     self, a11y, chrome, first_run, library, CompactAction, CompactApp, CompactRoute,
-    CompactSettings, CrashBanner, DiagnosticsView, DownloadState, Insets, LastJobLine,
-    LibraryFacets, LibraryHit, Sheet, VoiceNoteView,
+    CompactSettings, CompactUpdateNotice, CompactUpdateStatus, CrashBanner, DiagnosticsView,
+    DownloadState, Insets, LastJobLine, LibraryFacets, LibraryHit, Sheet, VoiceNoteView,
 };
 use suramak_ui::deck::snapshot;
 use suramak_ui::deck::theme::{self, AppTheme};
@@ -63,6 +63,7 @@ fn fixture_settings() -> CompactSettings {
         after_recording: suramak_core::settings::AfterRecording::TranscribeNow,
         auto_transcribe_charging: false,
         compress_saved_audio: false,
+        check_updates: false,
     }
 }
 
@@ -1011,6 +1012,50 @@ fn the_settings_surface_carries_no_build_jargon() {
 }
 
 #[test]
+fn settings_updates_section_shows_banner_with_sha256_and_no_build_jargon() {
+    let mut app = seeded_app();
+    app.set_update_status(CompactUpdateStatus::Available(CompactUpdateNotice {
+        version: "0.13.0".to_string(),
+        tag: "v0.13.0".to_string(),
+        release_url: "https://github.com/LoLyeah/suramak/releases/tag/v0.13.0".to_string(),
+        apk_sha256: "abcdef0123456789".repeat(4),
+        apk_bytes: 34_500_000,
+        notes_md: "## Added\n- Something calm".to_string(),
+    }));
+    app.open_settings(0.0);
+    app.advance(10.0);
+    let ctx = fresh_context(&app);
+    let (_, _, scale) = compact::phone_viewport();
+    let screen = compact::phone_screen_rect();
+    let _ = snapshot::render(&ctx, screen, scale, |ctx| {
+        let _ = compact::ui(ctx, &mut app);
+    });
+    let labels: Vec<String> = a11y::controls(&ctx)
+        .into_iter()
+        .map(|control| control.label)
+        .collect();
+    assert!(
+        labels.iter().any(|l| l == "Check for updates"),
+        "expected Updates toggle in Settings: {labels:?}"
+    );
+    assert!(
+        labels.iter().any(|l| l == "Update available — v0.13.0"),
+        "expected Update available banner in Settings: {labels:?}"
+    );
+    assert!(
+        labels.iter().any(|l| l == "Check now"),
+        "expected manual Check now row in Settings: {labels:?}"
+    );
+    for label in &labels {
+        assert!(!label.contains("arm64"), "build jargon leaked: {label:?}");
+        assert!(
+            !label.contains("SURAMAK_"),
+            "build jargon leaked: {label:?}"
+        );
+    }
+}
+
+#[test]
 fn a_fresh_phone_reads_not_downloaded_and_never_in_use() {
     // The owner's defect: the configured model read "In use" with no file.
     let mut app = CompactApp::new(fixture_settings()); // base, 6 GB phone
@@ -1905,8 +1950,15 @@ fn settings_rows_follow_the_scroll_offset() {
         ((note.top() - note_scrolled.top()) - moved).abs() < 0.5,
         "every row moves together"
     );
+
+    // Scroll to the lower half of Settings (past the M31.2 Updates section)
+    // so the DEVICE card comes cleanly into the viewport.
+    h.app.settings_scroll = Some(600.0);
+    h.frame();
+    h.frame();
+    let note_at_bottom = h.control(compact::settings::DEVICE_NOTE);
     assert!(
-        note_scrolled.bottom() <= bands.content.bottom(),
+        note_at_bottom.bottom() <= bands.content.bottom(),
         "the DEVICE card is inside the viewport once scrolled"
     );
 }

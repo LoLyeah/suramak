@@ -40,10 +40,11 @@ use crate::deck::theme::{self, AppTheme, Tokens};
 pub use model::{
     bytes_label, clock, count_noun, row_key, sanitise_stem, snippet, word_at, CompactAction,
     CompactApp, CompactEditor, CompactExportFormat, CompactRoute, CompactSetting, CompactSettings,
-    CompactSpeakers, CrashBanner, DiagnosticsView, DownloadState, DownloadView, ExportPhase,
-    ExportSession, FlingProbe, Insets, JobView, LastJobLine, LibraryFacets, LibraryHit, LibraryRow,
-    ModelRow, ModelState, PendingRecordingRow, SegmentEdit, Sheet, SpeakerSheetState, TurnScope,
-    TurnStripState, UndoToast, VoiceNoteView, WatchView, UNDO_TOAST_SECS,
+    CompactSpeakers, CompactUpdateNotice, CompactUpdateStatus, CrashBanner, DiagnosticsView,
+    DownloadState, DownloadView, ExportPhase, ExportSession, FlingProbe, Insets, JobView,
+    LastJobLine, LibraryFacets, LibraryHit, LibraryRow, ModelRow, ModelState, PendingRecordingRow,
+    SegmentEdit, Sheet, SpeakerSheetState, TurnScope, TurnStripState, UndoToast, VoiceNoteView,
+    WatchView, UNDO_TOAST_SECS,
 };
 
 /// Paints one frame of the compact app and returns everything the host must do.

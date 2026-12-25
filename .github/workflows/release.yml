@@ -136,10 +136,14 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: System dependencies (cmake for whisper.cpp; libasound2-dev for Linux capture/loopback; binutils for ELF checks)
+      - name: System dependencies (cmake, ALSA capture, Vulkan shaders, binutils)
         run: |
-          sudo apt-get update
-          sudo apt-get install -y cmake libasound2-dev binutils
+          for attempt in 1 2 3; do
+            sudo apt-get update && sudo apt-get install -y cmake libasound2-dev libvulkan-dev glslc binutils && break
+            echo "apt attempt $attempt failed; retrying in $((attempt * 10))s"
+            sleep $((attempt * 10))
+          done
+          sudo apt-get install -y cmake libasound2-dev libvulkan-dev glslc binutils >/dev/null
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
@@ -155,12 +159,12 @@ jobs:
             cargo clean -p sherpa-rs-sys --release || true
           fi
 
-      - name: Build (app + CLI, capture + Parakeet/diarization)
+      - name: Build (app + CLI, capture + Parakeet/diarization + Vulkan)
         run: |
           set -euo pipefail
           for attempt in 1 2; do
-            if cargo build --release -p suramak-ui --features capture,parakeet && \
-               cargo build --release -p suramak-cli --features capture,parakeet; then
+            if cargo build --release -p suramak-ui --features capture,parakeet,vulkan && \
+               cargo build --release -p suramak-cli --features capture,parakeet,vulkan; then
               exit 0
             fi
             if [ "$attempt" -eq 1 ]; then
@@ -274,6 +278,7 @@ jobs:
       - name: Build the release APK (scripts/android/build-apk.sh, release mode)
         env:
           SURAMAK_ANDROID_RELEASE: "1"
+          SURAMAK_ANDROID_UPDATE_PUBKEY: ${{ secrets.ANDROID_UPDATE_PUBKEY }}
         run: bash scripts/android/build-apk.sh
 
       - name: Sign (apksigner, v2 scheme)
@@ -294,12 +299,28 @@ jobs:
           "$APKSIGNER" verify --print-certs "$OUT"
           sha256sum "$OUT" > "${OUT}.sha256"
 
+      - name: Build signed Android update manifest (skipped loudly without ANDROID_UPDATE_ED_KEY)
+        env:
+          ANDROID_UPDATE_ED_KEY: ${{ secrets.ANDROID_UPDATE_ED_KEY }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          VER="${TAG#v}"
+          bash scripts/android/make-update-manifest.sh "$TAG" "suramak-${VER}-android-arm64-v8a.apk" "build/android-update"
+
       - uses: actions/upload-artifact@v7
         with:
           name: android-app
           path: |
             suramak-*-android-arm64-v8a.apk
             suramak-*-android-arm64-v8a.apk.sha256
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: android-update
+          if-no-files-found: ignore
+          path: |
+            build/android-update/update-android-arm64-v8a.json
+            build/android-update/update-android-arm64-v8a.json.sig
 
   # M14X: Windows joins the release page. Shape mirrors `linux-app`; the env
   # block is the ci.yml `windows` job's, copied verbatim so the static-CRT /
@@ -339,19 +360,37 @@ jobs:
           rm -f target/release/deps/cargs.dll target/release/deps/sherpa-onnx-c-api.dll \
                 target/release/deps/onnxruntime*.dll || true
 
+      # M29.1: pinned LunarG Vulkan SDK (SHA-256 verified, cached) for Windows
+      # Vulkan GPU release builds (`--features vulkan`, delay-loaded vulkan-1.dll).
+      - name: Restore LunarG Vulkan SDK cache (1.4.370.0)
+        uses: actions/cache@v6
+        with:
+          path: C:\VulkanSDK\1.4.370.0
+          key: lunarg-vulkan-sdk-1.4.370.0-windows-x64-v1
+
+      - name: Install LunarG Vulkan SDK (1.4.370.0, sha256 verified)
+        shell: pwsh
+        run: '& scripts/windows/install-vulkan-sdk.ps1'
+
       # The same binaries the CI windows job builds: `suramak.exe` is the GUI
       # (the [[bin]] name of suramak-ui), `suramak-cli.exe` the console CLI.
-      # Builds with Parakeet/diarization (`parakeet`) and Windows in-app updates
-      # (`updates`). sherpa-onnx-c-api.dll is delay-loaded to preserve +crt-static.
-      - name: Build release binaries (static CRT, Parakeet + updates)
+      # Builds with Parakeet/diarization (`parakeet`), Windows in-app updates
+      # (`updates`), and Vulkan GPU acceleration (`vulkan`). Both
+      # sherpa-onnx-c-api.dll and vulkan-1.dll are delay-loaded to preserve +crt-static.
+      - name: Build release binaries (static CRT, Parakeet + updates + Vulkan)
         shell: bash
         env:
           SURAMAK_WINDOWS_UPDATE_PUBKEY: ${{ secrets.WINDOWS_UPDATE_PUBKEY }}
         run: |
           set -euo pipefail
+          CARGS="$(find "$LOCALAPPDATA/sherpa-rs" -name 'cargs.lib' -size +1k 2>/dev/null | head -1 || true)"
+          if [ -z "$CARGS" ]; then
+            echo "sherpa-rs cache missing cargs.lib — cleaning sherpa-rs-sys so cargo re-fetches" >&2
+            cargo clean -p sherpa-rs-sys --release || true
+          fi
           for attempt in 1 2; do
-            if cargo build --release -p suramak-cli --features parakeet && \
-               cargo build --release -p suramak-ui --features parakeet,updates; then
+            if cargo build --release -p suramak-cli --features parakeet,vulkan && \
+               cargo build --release -p suramak-ui --features parakeet,updates,vulkan; then
               exit 0
             fi
             if [ "$attempt" -eq 1 ]; then
@@ -458,7 +497,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "dumpbin /headers failed on suramak-cli.exe" }
           if ($cliHeaders -notmatch '\(Windows CUI\)') { throw "packaged suramak-cli.exe is not a console binary — wrong binary in the zip?" }
           Write-Host "PE-OK: suramak.exe (Windows GUI), suramak-cli.exe (Windows CUI), no VCRUNTIME/MSVCP imports"
-          & scripts/windows/check-dlls.ps1 -StageDir $out -NegativeTest
+          & scripts/windows/check-dlls.ps1 -StageDir $out -ExpectVulkan -NegativeTest
           & scripts/windows/smoke-parakeet.ps1 -StageDir $out
 
       - name: Build Windows per-user installer (Inno Setup) + .sha256
@@ -584,4 +623,6 @@ jobs:
             *.delta
             update-windows-x86_64.json
             update-windows-x86_64.json.sig
+            update-android-arm64-v8a.json
+            update-android-arm64-v8a.json.sig
           body_path: RELEASE-NOTES.md

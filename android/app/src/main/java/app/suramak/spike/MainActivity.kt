@@ -334,6 +334,7 @@ class MainActivity : GameActivity() {
         const val ACTION_COMPACT_TRANSCRIBE_ALL_PENDING = "app.suramak.action.COMPACT_TRANSCRIBE_ALL_PENDING"
         const val ACTION_COMPACT_SHARE_AUDIO = "app.suramak.action.COMPACT_SHARE_AUDIO"
         const val ACTION_COMPACT_SYNC_CHARGING_BATCH = "app.suramak.action.COMPACT_SYNC_CHARGING_BATCH"
+        const val ACTION_COMPACT_OPEN_RELEASE_URL = "app.suramak.action.COMPACT_OPEN_RELEASE_URL"
 
         /** M22B — the micro-sheet's two answers, from the compact shell. */
         const val ACTION_VOICE_NOTE_ACCEPT = "app.suramak.action.VOICE_NOTE_ACCEPT"
@@ -372,7 +373,11 @@ class MainActivity : GameActivity() {
         private const val EXTRA_RECORDING_ID = "recording_id"
         private const val EXTRA_PATH = "path"
         private const val EXTRA_TITLE = "title"
+        private const val EXTRA_URL = "url"
         private const val EXTRA_SENDER = "app.suramak.extra.SENDER"
+
+        /** M31.2 — only GitHub Releases URLs for this repo may open from the update banner. */
+        private const val ALLOWED_RELEASE_URL_PREFIX = "https://github.com/LoLyeah/suramak/releases"
 
         /** M13e — the POST_NOTIFICATIONS request code. */
         private const val REQUEST_NOTIFICATIONS = 4301
@@ -682,6 +687,9 @@ class MainActivity : GameActivity() {
                 intent.getStringExtra(EXTRA_TITLE).orEmpty(),
             )
             ACTION_COMPACT_SYNC_CHARGING_BATCH -> TranscriptionJobService.syncChargingBatch(this)
+            ACTION_COMPACT_OPEN_RELEASE_URL -> openReleaseUrl(
+                intent.getStringExtra(EXTRA_URL).orEmpty(),
+            )
             ACTION_VOICE_NOTE_ACCEPT -> acceptVoiceNote(
                 intent.getStringExtra(EXTRA_LANGUAGE).orEmpty(),
             )
@@ -1105,6 +1113,31 @@ class MainActivity : GameActivity() {
         } catch (t: Throwable) {
             Log.e(TAG, "could not open the app's Settings page", t)
             Toast.makeText(this, getString(R.string.mic_permission_settings), Toast.LENGTH_LONG)
+                .show()
+        }
+    }
+
+    /**
+     * M31.2 — opens the verified GitHub Releases URL in the user's browser.
+     * No APK is downloaded or installed by the app (no REQUEST_INSTALL_PACKAGES).
+     */
+    private fun openReleaseUrl(rawUrl: String) {
+        val url = rawUrl.trim()
+        if (!url.startsWith(ALLOWED_RELEASE_URL_PREFIX) ||
+            url.contains("..") ||
+            url.any { it.isWhitespace() }
+        ) {
+            logToRust("updates: refused disallowed release url")
+            return
+        }
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        try {
+            startActivity(intent)
+            logToRust("updates: opened release page $url")
+        } catch (t: Throwable) {
+            Log.w(TAG, "could not open release page $url", t)
+            Toast.makeText(this, "No browser available to open GitHub Releases", Toast.LENGTH_LONG)
                 .show()
         }
     }

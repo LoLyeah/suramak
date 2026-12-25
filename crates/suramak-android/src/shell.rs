@@ -63,6 +63,8 @@ const ACTION_VOICE_NOTE_ACCEPT: &str = "app.suramak.action.VOICE_NOTE_ACCEPT";
 const ACTION_VOICE_NOTE_CANCEL: &str = "app.suramak.action.VOICE_NOTE_CANCEL";
 /// M24B: the Notes sheet's Copy (the Activity owns the clipboard).
 const ACTION_COPY: &str = "app.suramak.action.COMPACT_COPY";
+/// M31.2: open a verified GitHub Releases URL in the system browser.
+const ACTION_OPEN_RELEASE_URL: &str = "app.suramak.action.COMPACT_OPEN_RELEASE_URL";
 
 /// One intent extra (only the shapes the compact verbs need).
 enum Extra<'a> {
@@ -416,6 +418,8 @@ impl CompactShell {
         if !self.logged_library_ready {
             self.logged_library_ready = true;
             log::info!("compact library surface: ready");
+            // M31.2: opt-in daily signed release check (no-op when disabled or unconfigured).
+            host.maybe_auto_check_updates();
         }
         actions
     }
@@ -497,6 +501,9 @@ impl CompactShell {
         self.poll_download();
         self.poll_recording();
         self.poll_library_freshness();
+        if let Some(host) = crate::compact_host() {
+            host.poll_updates();
+        }
     }
 
     /// Reloads the library when the store has moved under the screen.
@@ -952,6 +959,17 @@ impl CompactShell {
             CompactAction::Seek { position_ms } => {
                 host.with_app(|app| self.playback.handle_seek(app, position_ms));
             }
+            CompactAction::CheckForUpdates => {
+                let reply = host.dispatch(r#"{"op":"check_updates"}"#);
+                log_reply("check updates", &reply);
+            }
+            CompactAction::OpenReleaseUrl(url) => {
+                if suramak_core::updates::is_allowed_release_page_url(&url) {
+                    send_intent(ACTION_OPEN_RELEASE_URL, &[("url", Extra::Str(&url))]);
+                } else {
+                    log::warn!("refusing disallowed release url: {url}");
+                }
+            }
             other => log::info!("compact action not wired on this build: {other:?}"),
         }
     }
@@ -986,6 +1004,9 @@ impl CompactShell {
             }
             CompactSetting::CompressSavedAudio(enabled) => {
                 ("compress_saved_audio", serde_json::Value::Bool(enabled))
+            }
+            CompactSetting::CheckUpdates(enabled) => {
+                ("check_updates", serde_json::Value::Bool(enabled))
             }
         };
         let reply = host.dispatch(

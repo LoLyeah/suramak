@@ -1,6 +1,6 @@
 # M29.1 Gate Report — Windows & Linux Vulkan GPU Acceleration (`whisper.cpp`)
 
-**Status:** **GATE PASSED on Windows 11 + real Vulkan GPU (`AMD Radeon RX 9070 XT`)** — up to **20.33× speedup** (`0.019` RTF on Indonesian `turbo-q5-0`), byte-for-byte transcript parity, `+crt-static` + `/DELAYLOAD:vulkan-1.dll` verified via `dumpbin /dependents`, 215/215 `suramak-asr --features vulkan` tests passing, and clean `suramak.exe` GUI + GPU quit teardown (`exit 0`). Kept behind opt-in `--features vulkan` (default **OFF**) while evaluating release packaging size delta (+53.5 MiB/binary uncompressed `.rdata` SPIR-V shaders) and GPU-less `windows-2022` WARP CI smoke.
+**Status:** **SHIPPED in Windows & Linux releases (`release.yml` + `ci.yml`)** — gate passed on Windows 11 + real Vulkan GPU (`AMD Radeon RX 9070 XT`, **5.7×–20.3× speedup**, `0.018–0.027` RTF on `small`/`turbo-q5-0`), byte-for-byte transcript parity, `+crt-static` + `/DELAYLOAD:vulkan-1.dll` verified via `dumpbin /dependents`, 215/215 `suramak-asr --features vulkan` tests passing, clean `suramak.exe` GUI + GPU quit teardown (`exit 0`), and compact Deflate zip compression (**47.73 MiB** combined for both Windows EXEs). The `vulkan` Cargo feature remains default **OFF** for zero-setup local developer builds without a Vulkan SDK, while official Windows and Linux CI/release artifacts build with `--features vulkan` (automatically engaging Vulkan at runtime on hardware GPUs and falling back to CPU on GPU-less machines).
 
 **Scope:** `docs/PLAN-M28-M31.md` §M29.1 — evaluate and wire `whisper-rs` (`0.16.0`) / `whisper-rs-sys` (`0.15.0`) `GGML_VULKAN` on Windows (`x86_64-pc-windows-msvc`, `+crt-static`) and Linux (`x86_64`), without breaking CPU-only builds, GPU-less machines, or Indonesian Whisper routing.
 
@@ -51,7 +51,9 @@
 - **CPU:** AMD Ryzen 5 9600X 6-Core Processor (`GGML_AVX2=ON`, `GGML_NATIVE=OFF`)
 - **GPU:** `[0] AMD Radeon RX 9070 XT` (17.1 GB total / 16.2 GB free VRAM, AMD proprietary Vulkan driver, `KHR_coopmat`, `fp16`, `bf16`, `int dot`)
 - **Vulkan SDK:** LunarG `1.4.370.0` (`shaderc v2026.5-rc1`)
-- **Binary size delta (uncompressed release):** `suramak-cli.exe` `13.00 → 66.27 MiB` (+53.27 MiB); `suramak.exe` `26.08 → 79.78 MiB` (+53.70 MiB)
+- **Binary size delta (Windows release):**
+  - Uncompressed: `suramak-cli.exe` `13.00 → 66.27 MiB` (+53.27 MiB); `suramak.exe` `26.08 → 79.78 MiB` (+53.70 MiB)
+  - Compressed (`.zip`, Deflate Optimal): `suramak-cli.exe` **21.29 MiB**, `suramak.exe` **26.44 MiB**, both together **47.73 MiB** (Inno Setup solid LZMA2 compresses identical SPIR-V shaders across both EXEs even tighter)
 
 ### Short fixtures (`fixtures/audio/en.wav` 9.0 s, `id.wav` 11.9 s — wall-clock incl. cold start & model load)
 
@@ -75,8 +77,9 @@
 
 ---
 
-## 4. Packaging Trade-off & Next Steps for Release-Default Promotion
+## 4. Release Enablement & CI Verification
 
-The performance, accuracy, static-CRT, and quit-safety bars all passed decisively (**5.7×–20.3× speedup**, `0.018–0.027` RTF on `small` and `turbo-q5-0`, zero transcript drift, clean GUI exit). Before turning `--features vulkan` on by default in `.github/workflows/release.yml`, two practical packaging items remain:
-1. **Binary size budget:** Statically embedding all `ggml-vulkan` SPIR-V shader variants adds ~53.5 MiB uncompressed per executable (~107 MiB across `suramak.exe` + `suramak-cli.exe`). Evaluate compressed `.zip`/Inno Setup LZMA size (or pruning unused `COOPMAT2` / `BF16` shader variants if supported) so release downloads stay lean.
-2. **GPU-less Windows runner smoke:** Install LunarG Vulkan SDK in a Windows CI smoke job on `windows-2022` (WARP / no hardware Vulkan GPU) and confirm `suramak-cli` and `suramak.exe` launch cleanly and route `Auto → cpu`.
+With the performance, parity, static-CRT, delay-load, quit-safety, and compressed-size bars all passing (**5.7×–20.3× speedup**, `47.73 MiB` combined zipped EXEs):
+1. **Windows CI & Release (`.github/workflows/ci.yml` + `release.yml`):** Installs the pinned, SHA-256-verified LunarG Vulkan SDK `1.4.370.0` via `scripts/windows/install-vulkan-sdk.ps1` (cached at `C:\VulkanSDK\1.4.370.0`), builds `suramak-cli` (`parakeet,vulkan`) and `suramak-ui` (`parakeet,updates,vulkan`), enforces `scripts/windows/check-dlls.ps1 -ExpectVulkan -NegativeTest` (`+crt-static` + strictly delay-loaded `vulkan-1.dll`), and exercises the GPU-less `windows-2022` (WARP) GUI launch smoke + EN/ID CLI e2e (proving clean CPU fallback when no hardware Vulkan GPU is present).
+2. **Linux CI & Release (`.github/workflows/ci.yml` + `release.yml`):** Installs `libvulkan-dev glslc`, builds `suramak` and `suramak-cli` with `capture,parakeet,vulkan`, verifies `llvmpipe` is skipped by `Auto`, and runs the full `$ORIGIN` `check-libs.sh --negative-test` + clean-env `smoke-parakeet.sh` gates.
+3. **Local developer builds:** `vulkan` stays default **OFF** in `Cargo.toml` (matching `parakeet` and `speech-transcriber`) so `cargo build` / `cargo test` requires zero Vulkan SDK setup on fresh developer machines.

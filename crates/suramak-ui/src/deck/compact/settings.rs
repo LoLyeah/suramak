@@ -43,7 +43,8 @@ use crate::deck::type_scale::{self, TypeToken};
 use super::a11y;
 use super::chrome::{self, GUTTER, MIN_TOUCH};
 use super::model::{
-    CompactAction, CompactApp, CompactSetting, DownloadView, Insets, ModelRow, ModelState,
+    bytes_label, CompactAction, CompactApp, CompactSetting, CompactUpdateStatus, DownloadView,
+    Insets, ModelRow, ModelState,
 };
 
 /// The DEVICE card's last line — the smoke's second probe field, kept because
@@ -555,6 +556,113 @@ pub fn ui(
             }
         }
         y = chips.bottom() + SECTION_GAP;
+
+        // ---- Updates (M31.2: lightweight signed release notice) ------
+        // Placed above Device so Diagnostics (and desktop Quit) stays the last
+        // control in the scroll list for LayoutProbe.
+        y = section(ui, tokens, x, y, "Updates");
+        let has_notice = matches!(state.update_status, CompactUpdateStatus::Available(_));
+        let updates_rows = if has_notice { 3.0 } else { 2.0 };
+        let updates_card = Rect::from_min_size(pos2(x, y), vec2(width, ROW_H * updates_rows));
+        material::frosted_panel(ui, tokens, updates_card, tokens.radius.card, Plane::Card);
+
+        let check_auto = state.settings.check_updates;
+        let auto_row = Rect::from_min_size(pos2(x, updates_card.top()), vec2(width, ROW_H));
+        if card_row(
+            ui,
+            tokens,
+            motion,
+            auto_row,
+            "settings-check-updates",
+            "Check for updates",
+            "Checks GitHub Releases daily (signed manifest)",
+            None,
+            true,
+            Affordance::Toggle(check_auto),
+            true,
+        )
+        .clicked()
+        {
+            let next = !check_auto;
+            state.apply_setting(CompactSetting::CheckUpdates(next));
+            clicks.push(CompactAction::Setting(CompactSetting::CheckUpdates(next)));
+        }
+
+        let mut next_row_y = updates_card.top() + ROW_H;
+        if let CompactUpdateStatus::Available(notice) = state.update_status.clone() {
+            let banner_rect = Rect::from_min_size(pos2(x, next_row_y), vec2(width, ROW_H));
+            ui.painter()
+                .rect_filled(banner_rect, CornerRadius::ZERO, tokens.accent_tint);
+            let accent_bar = Rect::from_min_size(banner_rect.min, vec2(3.0, banner_rect.height()));
+            ui.painter()
+                .rect_filled(accent_bar, CornerRadius::ZERO, tokens.accent);
+            let title = format!("Update available — v{}", notice.version);
+            let subtitle = format!(
+                "Open GitHub Releases · SHA-256 {}… ({})",
+                notice.short_sha256(),
+                bytes_label(notice.apk_bytes)
+            );
+            if card_row(
+                ui,
+                tokens,
+                motion,
+                banner_rect,
+                "settings-update-available",
+                &title,
+                &subtitle,
+                Some(tokens.accent),
+                true,
+                Affordance::Chevron,
+                true,
+            )
+            .clicked()
+            {
+                clicks.push(CompactAction::OpenReleaseUrl(notice.release_url));
+            }
+            next_row_y += ROW_H;
+        }
+
+        let (check_subtitle, check_ink, check_enabled) = match &state.update_status {
+            CompactUpdateStatus::Idle => (
+                "Verify latest signed release on GitHub".to_string(),
+                None,
+                true,
+            ),
+            CompactUpdateStatus::Checking => ("Checking GitHub Releases…".to_string(), None, false),
+            CompactUpdateStatus::UpToDate => {
+                (format!("Up to date (v{})", state.version), None, true)
+            }
+            CompactUpdateStatus::Available(notice) => (
+                format!("v{} verified · check again", notice.version),
+                None,
+                true,
+            ),
+            CompactUpdateStatus::Unconfigured => (
+                "Signed release key not configured in this build".to_string(),
+                None,
+                true,
+            ),
+            CompactUpdateStatus::Offline(reason) => (reason.clone(), Some(tokens.warn), true),
+        };
+        let check_now_row = Rect::from_min_size(pos2(x, next_row_y), vec2(width, ROW_H));
+        if card_row(
+            ui,
+            tokens,
+            motion,
+            check_now_row,
+            "settings-check-updates-now",
+            "Check now",
+            &check_subtitle,
+            check_ink,
+            check_enabled,
+            Affordance::Chevron,
+            false,
+        )
+        .clicked()
+        {
+            clicks.push(CompactAction::CheckForUpdates);
+        }
+        y = updates_card.bottom() + SECTION_GAP;
 
         // ---- Device (facts + Diagnostics entry) ----------------------
         y = section(ui, tokens, x, y, "Device");
