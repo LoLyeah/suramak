@@ -25,8 +25,8 @@ mod desktop;
 // blocks, so the binary build itself does not mention every re-export.
 #[allow(unused_imports)]
 pub(crate) use desktop::{
-    app, framestats, hud, pending_transcription, reveal, runtime, shell, shutdown, updates,
-    UserEvent,
+    app, framestats, hud, pending_transcription, reveal, runtime, shell, shutdown, ui_prefs,
+    updates, UserEvent,
 };
 
 // The single-instance claim is internal to the desktop shell

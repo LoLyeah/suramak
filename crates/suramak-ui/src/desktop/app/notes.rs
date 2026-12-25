@@ -8,6 +8,7 @@
 
 use suramak_core::notes::{NotePreset, NotesOutcome, StoredNote};
 use suramak_core::store::NoteRecord;
+use suramak_ui::deck::type_scale::desktop as ty;
 
 use super::{AppState, Effect};
 
@@ -133,7 +134,9 @@ impl AppState {
                 self.notes.configured = self.polish_configured;
                 self.notes.adopt_stored(stored);
             }
-            Err(message) => self.set_status(format!("notes could not be read — {message}"), true),
+            Err(message) => {
+                self.set_status(format!("The notes could not be read: {message}"), true)
+            }
         }
     }
 
@@ -145,7 +148,7 @@ impl AppState {
         let stored = self.notes.on_done(result, created_at);
         let Some(note) = stored else {
             if let Some((_, message)) = self.notes.failure() {
-                self.set_status(format!("notes failed — {message}"), true);
+                self.set_status(format!("The notes could not be written: {message}"), true);
             }
             return Vec::new();
         };
@@ -196,7 +199,9 @@ impl AppState {
     pub fn on_note_exported(&mut self, name: &str, result: Result<(), String>) {
         match result {
             Ok(()) => self.set_status(format!("Saved {name}"), false),
-            Err(message) => self.set_status(format!("notes export failed — {message}"), true),
+            Err(message) => {
+                self.set_status(format!("The notes could not be exported: {message}"), true)
+            }
         }
     }
 
@@ -241,8 +246,7 @@ impl AppState {
     }
 }
 
-/// The Notes sheet: an anchored card under the deck's `Notes` button. One
-/// surface, three preset rows, the honest result line, `Export .md` and `Copy`.
+/// Draws the Notes sheet under `anchor` while it is open or fading out.
 pub fn sheet(
     ctx: &egui::Context,
     tokens: &crate::theme::Tokens,
@@ -251,10 +255,12 @@ pub fn sheet(
     effects: &mut Vec<Effect>,
     anchor: egui::Rect,
 ) {
-    const WIDTH: f32 = 520.0;
+    use super::views::{self, Sheet, SheetPart};
+    let id = egui::Id::new("suramak-notes-sheet");
+    let settled = views::was_open(ctx, id, state.notes.open);
     let fade = motion.fade(
         ctx,
-        egui::Id::new("suramak-notes-sheet-fade"),
+        id.with("fade"),
         state.notes.open,
         crate::motion::BASE,
         crate::motion::FAST,
@@ -262,39 +268,114 @@ pub fn sheet(
     if fade <= 0.002 {
         return;
     }
-    let pos = egui::pos2(
-        (anchor.right() - WIDTH).max(anchor.left()),
-        anchor.bottom() + 8.0 + crate::motion::rise(fade, 2.0),
-    );
-    let area = egui::Area::new(egui::Id::new("suramak-notes-sheet"))
-        .order(egui::Order::Foreground)
-        .fixed_pos(pos)
-        .movable(false)
-        .constrain(true)
-        .interactable(state.notes.open)
-        .fade_in(false)
-        .show(ctx, |ui| {
-            ui.set_opacity(fade);
-            egui::Frame::NONE
-                .fill(tokens.card)
-                .stroke(egui::Stroke::new(tokens.stroke.hairline, tokens.hairline))
-                .corner_radius(egui::CornerRadius::same(tokens.radius.card))
-                .shadow(tokens.card_shadow)
-                .inner_margin(egui::Margin::same(tokens.space.l as i8))
-                .show(ui, |ui| {
-                    ui.set_min_width(WIDTH - tokens.space.l * 2.0);
-                    ui.set_max_width(WIDTH - tokens.space.l * 2.0);
-                    contents(ui, tokens, motion, state, effects);
-                });
-        });
+    let sheet = Sheet {
+        id,
+        anchor,
+        width: 520.0,
+        footer: 56.0,
+        fade,
+        open: state.notes.open,
+    };
+    let rect = sheet.show(ctx, tokens, |ui, part| match part {
+        SheetPart::Body => contents(ui, tokens, motion, state, effects),
+        SheetPart::Footer => footer(ui, tokens, motion, state, effects),
+    });
+    if settled && views::clicked_outside(ctx, &[rect, anchor]) {
+        state.close_notes();
+    }
+}
 
-    if state.notes.open && ctx.input(|input| input.pointer.any_click()) {
-        if let Some(pointer) = ctx.input(|input| input.pointer.interact_pos()) {
-            if !area.response.rect.contains(pointer) && !anchor.contains(pointer) {
-                state.close_notes();
+/// Write, copy and export: always on screen.
+fn footer(
+    ui: &mut egui::Ui,
+    tokens: &crate::theme::Tokens,
+    motion: &crate::motion::Motion,
+    state: &mut AppState,
+    effects: &mut Vec<Effect>,
+) {
+    use crate::app::controls::{self, Tier};
+    let has_note = state.notes_has_result();
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        if state.notes.phase.is_running() {
+            let cancel = controls::button(
+                ui,
+                tokens,
+                motion,
+                "notes-cancel",
+                "Cancel",
+                Tier::Secondary,
+                true,
+            );
+            if cancel.clicked() {
+                effects.push(Effect::CancelNotes);
+            }
+            ui.label(
+                egui::RichText::new("Writing notes…")
+                    .font(ty::body())
+                    .color(tokens.ink_soft),
+            );
+            return;
+        }
+        let run = controls::button(
+            ui,
+            tokens,
+            motion,
+            "notes-run",
+            if has_note {
+                "Write again"
+            } else {
+                "Write notes"
+            },
+            if has_note {
+                Tier::Secondary
+            } else {
+                Tier::Primary
+            },
+            state.notes.can_run(),
+        );
+        if run.clicked() {
+            effects.extend(state.start_notes());
+        }
+        if !has_note {
+            return;
+        }
+        let export = controls::button(
+            ui,
+            tokens,
+            motion,
+            "notes-export",
+            "Export…",
+            Tier::Secondary,
+            true,
+        );
+        if export.clicked() {
+            if let Some((dest, markdown)) = state.note_export_request() {
+                let dest = if super::home::HAS_NATIVE_DIALOG {
+                    super::export::pick_save_dest("Export notes", &dest)
+                } else {
+                    Some(std::path::PathBuf::from(dest))
+                };
+                if let Some(dest) = dest {
+                    effects.push(Effect::ExportNote { dest, markdown });
+                }
             }
         }
-    }
+        let copy = controls::button(
+            ui,
+            tokens,
+            motion,
+            "notes-copy",
+            "Copy",
+            Tier::Primary,
+            true,
+        );
+        if copy.clicked() {
+            if let Some(text) = state.note_copy_text() {
+                ui.ctx().copy_text(text);
+                state.set_status("Notes copied", false);
+            }
+        }
+    });
 }
 
 fn contents(
@@ -308,21 +389,25 @@ fn contents(
 
     ui.label(
         egui::RichText::new("Notes")
-            .font(egui::FontId::new(17.0, crate::theme::sans_semibold()))
+            .font(ty::title())
             .color(tokens.ink),
     );
     ui.add_space(tokens.space.s);
 
     if let Some(gate) = state.notes_gate_note() {
-        ui.label(egui::RichText::new(gate).size(12.0).color(tokens.ink_soft));
+        ui.label(
+            egui::RichText::new(gate)
+                .font(ty::label())
+                .color(tokens.ink_soft),
+        );
         ui.add_space(tokens.space.m);
     }
 
     // ---- M25C: the scope toggle (only inside a session) ---------------------
     if state.notes.session.is_some() {
         ui.label(
-            egui::RichText::new(format!("Scope · {}", state.notes.scope.label()))
-                .size(11.5)
+            egui::RichText::new("Write notes for")
+                .font(ty::meta())
                 .color(tokens.ink_soft),
         );
         ui.horizontal(|ui| {
@@ -352,7 +437,7 @@ fn contents(
         if let Some(line) = state.notes.scope_note() {
             ui.label(
                 egui::RichText::new(line)
-                    .size(11.5)
+                    .font(ty::meta())
                     .color(tokens.record_red_text),
             );
         }
@@ -360,88 +445,52 @@ fn contents(
     }
 
     // ---- the three presets --------------------------------------------------
-    for preset in NotePreset::ALL {
-        let selected = state.notes.preset == preset;
-        let stored = state.notes.stored.iter().any(|note| note.preset == preset);
-        let label = if stored {
-            format!("{}  ✓", preset.label())
-        } else {
-            preset.label().to_string()
-        };
-        let enabled = !state.notes.phase.is_running();
-        let response = controls::button(
-            ui,
-            tokens,
-            motion,
-            ("notes-preset", preset.key()),
-            &label,
-            if selected {
-                Tier::Primary
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(tokens.space.xs, tokens.space.xs);
+        for preset in NotePreset::ALL {
+            let stored = state.notes.stored.iter().any(|note| note.preset == preset);
+            let label = if stored {
+                format!("{} (written)", preset.label())
             } else {
-                Tier::Secondary
-            },
-            enabled,
-        );
-        if response.clicked() {
-            state.select_note_preset(preset);
+                preset.label().to_string()
+            };
+            let response = controls::button(
+                ui,
+                tokens,
+                motion,
+                ("notes-preset", preset.key()),
+                &label,
+                if state.notes.preset == preset {
+                    Tier::Primary
+                } else {
+                    Tier::Secondary
+                },
+                !state.notes.phase.is_running(),
+            );
+            if response.clicked() {
+                state.select_note_preset(preset);
+            }
         }
-        ui.add_space(tokens.space.xs);
-    }
+    });
 
     if state.notes.short {
         ui.label(
             egui::RichText::new(crate::notes_sheet::NOTES_SHORT_NOTE)
-                .size(11.5)
+                .font(ty::meta())
                 .color(tokens.ink_soft),
         );
     }
     ui.add_space(tokens.space.s);
 
-    // ---- run ----------------------------------------------------------------
-    ui.horizontal(|ui| {
-        let run = controls::button(
-            ui,
-            tokens,
-            motion,
-            "notes-run",
-            if state.notes.current().is_some() {
-                "Regenerate"
-            } else {
-                "Run"
-            },
-            Tier::Primary,
-            state.notes.can_run(),
-        );
-        if run.clicked() {
-            effects.extend(state.start_notes());
-        }
-        if state.notes.phase.is_running() {
-            let cancel = controls::button(
-                ui,
-                tokens,
-                motion,
-                "notes-cancel",
-                "Cancel",
-                Tier::Tertiary,
-                true,
-            );
-            if cancel.clicked() {
-                effects.push(Effect::CancelNotes);
-            }
-            ui.label(
-                egui::RichText::new("Writing notes…")
-                    .size(12.0)
-                    .color(tokens.ink_soft),
-            );
-        }
-    });
-
     if let Some((preset, message)) = state.notes.failure() {
         ui.add_space(tokens.space.s);
         ui.label(
-            egui::RichText::new(format!("{} failed — {message}", preset.label()))
-                .size(11.5)
-                .color(tokens.record_red_text),
+            egui::RichText::new(format!(
+                "{} could not be written. {message}",
+                preset.label()
+            ))
+            .font(ty::meta())
+            .color(tokens.record_red_text),
         );
     }
 
@@ -453,123 +502,95 @@ fn contents(
     ui.add_space(tokens.space.m);
     ui.label(
         egui::RichText::new(note.result_line())
-            .size(12.0)
+            .font(ty::label())
             .color(tokens.ink),
     );
     if let Some(breakdown) = state.notes.breakdown_line() {
         ui.label(
             egui::RichText::new(breakdown)
-                .size(11.0)
+                .font(ty::meta())
                 .color(tokens.ink_soft),
         );
     }
     if let Some(path) = &state.notes.path {
         ui.label(
             egui::RichText::new(format!("{path} · {}", note.model))
-                .size(11.0)
+                .font(ty::meta())
                 .color(tokens.ink_faint),
         );
     }
     ui.add_space(tokens.space.s);
-    egui::ScrollArea::vertical()
-        .id_salt("notes-body")
-        .max_height(190.0)
-        .show(ui, |ui| {
-            let mut clicked_ms: Option<u32> = None;
-            for line in crate::notes_sheet::note_lines(&note.body_md) {
-                if line.level > 0 {
-                    let mut text = egui::RichText::new(line.text).color(tokens.ink);
-                    text = match line.level {
-                        1 => text.size(16.0).strong(),
-                        _ => text.size(14.5).strong(),
-                    };
-                    ui.label(text);
-                    continue;
-                }
-                let spans = crate::notes_sheet::note_line_spans(&line.text);
-                let has_citation = spans
-                    .iter()
-                    .any(|span| matches!(span, crate::notes_sheet::NoteSpan::Citation { .. }));
-                if !has_citation {
-                    ui.label(egui::RichText::new(line.text).size(12.5).color(tokens.ink));
-                    continue;
-                }
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 3.0;
-                    for span in spans {
-                        match span {
-                            crate::notes_sheet::NoteSpan::Text(chunk) => {
-                                ui.label(egui::RichText::new(chunk).size(12.5).color(tokens.ink));
-                            }
-                            crate::notes_sheet::NoteSpan::Citation { label, ms } => {
-                                let chip = egui::Button::new(
-                                    egui::RichText::new(&label).size(11.5).color(tokens.accent),
-                                )
-                                .fill(tokens.accent_tint)
-                                .stroke(egui::Stroke::new(tokens.stroke.hairline, tokens.hairline))
-                                .corner_radius(egui::CornerRadius::same(4));
-                                if ui
-                                    .add(chip)
-                                    .on_hover_text(format!("Seek transcript to {label}"))
-                                    .clicked()
-                                {
-                                    clicked_ms = Some(ms);
-                                }
+    {
+        let mut clicked_ms: Option<u32> = None;
+        for line in crate::notes_sheet::note_lines(&note.body_md) {
+            if line.level > 0 {
+                let mut text = egui::RichText::new(line.text).color(tokens.ink);
+                text = match line.level {
+                    1 => text.font(ty::title()).strong(),
+                    _ => text.font(ty::body()).strong(),
+                };
+                ui.label(text);
+                continue;
+            }
+            let spans = crate::notes_sheet::note_line_spans(&line.text);
+            let has_citation = spans
+                .iter()
+                .any(|span| matches!(span, crate::notes_sheet::NoteSpan::Citation { .. }));
+            if !has_citation {
+                ui.label(
+                    egui::RichText::new(line.text)
+                        .font(ty::body())
+                        .color(tokens.ink),
+                );
+                continue;
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 3.0;
+                for span in spans {
+                    match span {
+                        crate::notes_sheet::NoteSpan::Text(chunk) => {
+                            ui.label(
+                                egui::RichText::new(chunk)
+                                    .font(ty::body())
+                                    .color(tokens.ink),
+                            );
+                        }
+                        crate::notes_sheet::NoteSpan::Citation { label, ms } => {
+                            let chip = egui::Button::new(
+                                egui::RichText::new(&label)
+                                    .font(ty::meta())
+                                    .color(tokens.accent),
+                            )
+                            .fill(tokens.accent_tint)
+                            .stroke(egui::Stroke::new(tokens.stroke.hairline, tokens.hairline))
+                            .corner_radius(egui::CornerRadius::same(4));
+                            if ui
+                                .add(chip)
+                                .on_hover_text(format!("Go to {label}"))
+                                .clicked()
+                            {
+                                clicked_ms = Some(ms);
                             }
                         }
                     }
-                });
-            }
-            if let Some(ms) = clicked_ms {
-                effects.extend(state.seek_to_citation(ms));
-            }
-        });
-    ui.add_space(tokens.space.s);
-
-    // ---- export + copy ------------------------------------------------------
-    let width = ui.available_width();
-    ui.add_sized(
-        [width, 24.0],
-        egui::TextEdit::singleline(&mut state.notes.dest)
-            .hint_text("output path (.md)")
-            .text_color(tokens.ink),
-    );
-    ui.add_space(tokens.space.s);
-    ui.horizontal(|ui| {
-        let export = controls::button(
-            ui,
-            tokens,
-            motion,
-            "notes-export",
-            "Export .md",
-            Tier::Secondary,
-            state.notes_has_result(),
-        );
-        if export.clicked() {
-            if let Some((dest, markdown)) = state.note_export_request() {
-                effects.push(Effect::ExportNote {
-                    dest: std::path::PathBuf::from(dest),
-                    markdown,
-                });
-            }
+                }
+            });
         }
+        if let Some(ms) = clicked_ms {
+            effects.extend(state.seek_to_citation(ms));
+        }
+    }
+    if !super::home::HAS_NATIVE_DIALOG {
         ui.add_space(tokens.space.s);
-        let copy = controls::button(
+        let width = ui.available_width();
+        super::fields::field(
             ui,
             tokens,
-            motion,
-            "notes-copy",
-            "Copy",
-            Tier::Secondary,
-            state.notes_has_result(),
+            "notes-dest",
+            &mut state.notes.dest,
+            super::fields::Field::new("Save notes as", width).hint("File path"),
         );
-        if copy.clicked() {
-            if let Some(text) = state.note_copy_text() {
-                ui.ctx().copy_text(text);
-                state.set_status("note copied to the clipboard", false);
-            }
-        }
-    });
+    }
 }
 
 #[cfg(test)]

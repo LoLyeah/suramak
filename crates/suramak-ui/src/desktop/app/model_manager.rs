@@ -26,16 +26,6 @@ pub enum InstallState {
     Installed,
 }
 
-impl InstallState {
-    pub fn label(self) -> &'static str {
-        match self {
-            InstallState::Missing => "missing",
-            InstallState::Partial => "partial",
-            InstallState::Installed => "installed",
-        }
-    }
-}
-
 /// State of a model's official Core ML encoder package (M1.5 helpers).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EncoderState {
@@ -47,17 +37,6 @@ pub enum EncoderState {
     Partial,
     /// The extracted package has every required file.
     Installed,
-}
-
-impl EncoderState {
-    pub fn label(self) -> &'static str {
-        match self {
-            EncoderState::NotAvailable => "n/a",
-            EncoderState::Missing => "missing",
-            EncoderState::Partial => "partial",
-            EncoderState::Installed => "installed",
-        }
-    }
 }
 
 /// One table row of the model manager.
@@ -179,58 +158,6 @@ pub struct ModelManager {
     pub download: DownloadState,
     /// Last action result (Ok note / Err message), shown under the table.
     pub status: Option<Result<String, String>>,
-    /// M9c motion: the smoothed download-bar position (chunked progress
-    /// reports ease into one continuous move — no jitter).
-    pub progress_ease: ProgressEase,
-    /// M9c motion: bumped on every table load; rows play their base-token
-    /// arrival once per epoch (the re-check / delete / download-done
-    /// transition is seen, not teleported).
-    pub refresh_epoch: u64,
-}
-
-/// The download bar's smoothing (M9c): each frame the shown value approaches
-/// the reported fraction by a bounded step; it converges exactly, so the
-/// animation ends (and never jitters between two chunk reports).
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct ProgressEase {
-    shown: f32,
-}
-
-impl ProgressEase {
-    /// The smoothing's time constant: the bar covers ~63 % of a jump in this
-    /// time. Sized above the download poll cadence (150 ms) so each chunk
-    /// report moves the bar by a visible fraction instead of snapping.
-    pub const TAU: f32 = 0.30;
-    /// Settle threshold: within this the value snaps to the target (the
-    /// animation ENDS — no perpetual sub-pixel motion).
-    pub const EPSILON: f32 = 0.002;
-
-    /// The current displayed fraction (0..=1).
-    pub fn shown(&self) -> f32 {
-        self.shown
-    }
-
-    /// Approaches `target` over `dt` seconds; `reduce` (Reduce Motion) snaps.
-    /// Monotonic per target; the value lands exactly on the target.
-    pub fn approach(&mut self, target: f32, dt: f32, reduce: bool) -> f32 {
-        let target = target.clamp(0.0, 1.0);
-        if reduce || dt <= 0.0 {
-            self.shown = target;
-            return self.shown;
-        }
-        let delta = target - self.shown;
-        if delta.abs() <= Self::EPSILON {
-            self.shown = target;
-            return self.shown;
-        }
-        // Linear-in-time approach: never overshoots, never oscillates.
-        let step = delta * (dt / Self::TAU).min(1.0);
-        self.shown += step;
-        if (target - self.shown).abs() <= Self::EPSILON {
-            self.shown = target;
-        }
-        self.shown
-    }
 }
 
 /// The human display name for a model id (M9c copy sweep — no quant-suffix
@@ -238,12 +165,12 @@ impl ProgressEase {
 /// unchanged; the raw id stays visible as the model manager's detail line.
 pub fn display_name(id: &str) -> String {
     match id.trim() {
-        "tiny" => "Tiny (fastest)".to_string(),
-        "base" => "Base (legacy)".to_string(),
-        "small" => "Small (fast)".to_string(),
-        "turbo-q5-0" => "Large v3 Turbo (balanced)".to_string(),
-        "turbo-q8-0" => "Large v3 Turbo (high quality)".to_string(),
-        "turbo" => "Large v3 Turbo (full precision)".to_string(),
+        "tiny" => "Tiny".to_string(),
+        "base" => "Base".to_string(),
+        "small" => "Light (Small)".to_string(),
+        "turbo-q5-0" => "Balanced (Large v3 Turbo)".to_string(),
+        "turbo-q8-0" => "High quality (Large v3 Turbo)".to_string(),
+        "turbo" => "Full precision (Large v3 Turbo)".to_string(),
         // M14e: the fast engine's model in the same copy system (the Settings
         // readiness row and the install card both use it).
         "parakeet" => "Parakeet (fast engine)".to_string(),
@@ -278,8 +205,6 @@ impl ModelManager {
             file: None,
             cancelling: false,
         };
-        // A fresh download restarts the smoothed bar at the bottom.
-        self.progress_ease = ProgressEase::default();
         self.status = None;
         true
     }
@@ -288,7 +213,6 @@ impl ModelManager {
     /// makes each refresh a deliberate transition).
     pub fn on_rows_loaded(&mut self, rows: Vec<ModelRow>) {
         self.rows = rows;
-        self.refresh_epoch = self.refresh_epoch.wrapping_add(1);
     }
 
     /// Progress report from the runtime.
@@ -345,7 +269,7 @@ impl ModelManager {
     pub fn on_download_cancelled(&mut self, id: &str) {
         self.download = DownloadState::Cancelled { id: id.to_string() };
         self.status = Some(Ok(format!(
-            "{} download cancelled — the partial files stay, so the next try resumes",
+            "{} download stopped. The next try continues where it left off.",
             display_name(id)
         )));
     }
@@ -355,10 +279,7 @@ impl ModelManager {
         match &result {
             Ok(()) => {
                 self.download = DownloadState::Done { id: id.to_string() };
-                self.status = Some(Ok(format!(
-                    "{} downloaded and sha256-verified",
-                    display_name(id)
-                )));
+                self.status = Some(Ok(format!("{} is ready to use", display_name(id))));
             }
             // A cancel is not a failure: core reports it with the exact
             // `cancelled` message, and the copy says what survived.
@@ -368,10 +289,7 @@ impl ModelManager {
                     id: id.to_string(),
                     message: err.clone(),
                 };
-                self.status = Some(Err(format!(
-                    "download of {} failed: {err}",
-                    display_name(id)
-                )));
+                self.status = Some(Err(format!("{} did not download: {err}", display_name(id))));
             }
         }
     }
@@ -430,10 +348,10 @@ pub fn rows(models_dir: &Path, default_id: &str) -> Vec<ModelRow> {
 /// Display label for one pinned local SLM file's install state (M17.2).
 pub fn slm_state_label(state: models::ModelFileState) -> &'static str {
     match state {
-        models::ModelFileState::Verified => "installed",
-        models::ModelFileState::Partial => "partial",
-        models::ModelFileState::WrongSize => "wrong size",
-        models::ModelFileState::Absent => "missing",
+        models::ModelFileState::Verified => "Installed",
+        models::ModelFileState::Partial => "Download not finished",
+        models::ModelFileState::WrongSize => "Damaged",
+        models::ModelFileState::Absent => "Not installed",
     }
 }
 
@@ -764,7 +682,7 @@ mod tests {
         manager.on_download_done("tiny", Ok(()));
         assert!(matches!(manager.download, DownloadState::Done { .. }));
         let status = manager.status.as_ref().unwrap().as_ref().unwrap();
-        assert!(status.contains("sha256-verified"), "unexpected: {status}");
+        assert_eq!(status, "Tiny is ready to use");
 
         // Zero-total (unknown size) never divides by zero; done → None.
         manager.begin_download("base");
@@ -839,9 +757,8 @@ mod tests {
         assert!(matches!(manager.download, DownloadState::Cancelled { .. }));
         let status = manager.status.as_ref().expect("a status line");
         let note = status.as_ref().expect("a cancel is not an error");
-        assert!(note.contains("cancelled"), "unexpected: {note}");
         assert!(
-            note.contains("resumes"),
+            note.contains("continues where it left off"),
             "the copy says the partial files survive: {note}"
         );
 
@@ -911,66 +828,13 @@ mod tests {
             }
         }
         // The owner's example maps exactly.
-        assert_eq!(display_name("turbo-q5-0"), "Large v3 Turbo (balanced)");
-        assert_eq!(display_name("turbo-q8-0"), "Large v3 Turbo (high quality)");
-        assert_eq!(display_name("small"), "Small (fast)");
+        assert_eq!(display_name("turbo-q5-0"), "Balanced (Large v3 Turbo)");
+        assert_eq!(display_name("turbo-q8-0"), "High quality (Large v3 Turbo)");
+        assert_eq!(display_name("small"), "Light (Small)");
         // Unknown ids (custom paths, `auto`) pass through untouched.
         assert_eq!(display_name("auto"), "auto");
         assert_eq!(display_name("/models/custom.bin"), "/models/custom.bin");
-        assert_eq!(display_name(" turbo-q5-0 "), "Large v3 Turbo (balanced)");
-    }
-
-    #[test]
-    fn progress_ease_is_monotonic_settles_and_snaps_under_reduce_motion() {
-        let mut ease = ProgressEase::default();
-        assert_eq!(ease.shown(), 0.0);
-
-        // Approaching 0.5 in small steps: monotonic, bounded, never overshoots,
-        // and it settles exactly (the ease ENDS).
-        let mut last = 0.0;
-        for _ in 0..600 {
-            let value = ease.approach(0.5, 1.0 / 60.0, false);
-            assert!(value >= last && value <= 0.5 + f32::EPSILON, "{value}");
-            last = value;
-        }
-        assert_eq!(ease.shown(), 0.5, "the ease ends exactly on the target");
-
-        // A chunked report mid-flight does not jitter: the value keeps moving
-        // toward the new target without a jump backwards, and one download
-        // cadence frame (150 ms) moves a visible fraction of the gap.
-        let before = ease.shown();
-        let after = ease.approach(0.7, 0.150, false);
-        assert!(
-            after > before + 0.05 && after <= 0.7,
-            "a poll moves the bar visibly: {before} -> {after}"
-        );
-
-        // Reduce Motion: a snap.
-        let mut reduced = ProgressEase::default();
-        assert_eq!(reduced.approach(0.42, 1.0 / 60.0, true), 0.42);
-        assert_eq!(reduced.approach(0.9, 1.0 / 60.0, true), 0.9);
-        // Out-of-range targets clamp.
-        assert_eq!(reduced.approach(2.0, 1.0 / 60.0, true), 1.0);
-        assert_eq!(reduced.approach(-1.0, 1.0 / 60.0, true), 0.0);
-    }
-
-    #[test]
-    fn a_refresh_bumps_the_epoch_so_rows_replay_their_arrival() {
-        let mut manager = ModelManager::default();
-        assert_eq!(manager.refresh_epoch, 0);
-        manager.on_rows_loaded(Vec::new());
-        manager.on_rows_loaded(Vec::new());
-        assert_eq!(
-            manager.refresh_epoch, 2,
-            "every load is a new arrival epoch"
-        );
-        // A fresh download restarts the smoothed bar.
-        let mut ease = ProgressEase::default();
-        ease.approach(0.8, 1.0, true);
-        assert_eq!(ease.shown(), 0.8);
-        manager.progress_ease = ease;
-        assert!(manager.begin_download("tiny"));
-        assert_eq!(manager.progress_ease.shown(), 0.0);
+        assert_eq!(display_name(" turbo-q5-0 "), "Balanced (Large v3 Turbo)");
     }
 
     #[test]
@@ -988,7 +852,7 @@ mod tests {
         assert!(small.fits_ram);
         assert!(small.selected);
         assert!(small.loaded);
-        assert_eq!(slm_state_label(small.state), "missing");
+        assert_eq!(slm_state_label(small.state), "Not installed");
 
         let large = rows.iter().find(|r| r.id == "qwen2.5-3b-q4").unwrap();
         assert!(!large.fits_ram);

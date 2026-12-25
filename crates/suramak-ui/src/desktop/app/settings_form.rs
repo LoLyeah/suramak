@@ -14,9 +14,6 @@ use suramak_core::settings::{
 /// forced language; auto-detect translated it to English).
 pub const LANGUAGES: [&str; 3] = ["auto", "en", "id"];
 
-/// Label of the free-text entry in the language selector row (M4.5).
-pub const CUSTOM_LANGUAGE_LABEL: &str = "Custom…";
-
 /// Loose validation of a custom whisper language code (M4.5): trimmed; 2–8
 /// chars of ASCII letters/digits/`-` (whisper codes are lowercase
 /// ISO-639-1-ish — deliberately not stricter); returned lowercased. `Err`
@@ -34,29 +31,6 @@ pub fn normalize_language_code(raw: &str) -> Result<String, String> {
         ));
     }
     Ok(code.to_ascii_lowercase())
-}
-
-/// The one-shot "applied" confirm's total envelope (M9c): the pulse is exactly
-/// 0 after this long — a one-shot, never a loop.
-pub const APPLIED_PULSE_MS: u64 = 700;
-/// The confirm pulse's rise (the rest of the envelope is the calm fall).
-pub const APPLIED_PULSE_RISE_MS: u64 = 120;
-
-/// The "applied" confirm pulse's opacity for an age since the save landed:
-/// quick rise, calm fall, exactly 0 by [`APPLIED_PULSE_MS`] (and for anything
-/// older). Drawn around the Save control; under Reduce Motion the view skips
-/// it entirely (the status line carries the confirmation).
-pub fn confirm_pulse(age: std::time::Duration) -> f32 {
-    let t = age.as_millis() as f32;
-    let rise = APPLIED_PULSE_RISE_MS as f32;
-    let total = APPLIED_PULSE_MS as f32;
-    if t >= total {
-        return 0.0;
-    }
-    if t <= rise {
-        return (t / rise).clamp(0.0, 1.0);
-    }
-    1.0 - ((t - rise) / (total - rise)).clamp(0.0, 1.0)
 }
 
 /// Placeholder base URL shown (not persisted until typed).
@@ -179,13 +153,12 @@ pub struct SettingsForm {
     /// Transient API-key input; **never** written to settings.toml (macOS/Windows
     /// keychain only).
     pub api_key: String,
+    /// The key is completely typed (its field lost the focus).
+    pub api_key_ready: bool,
     /// Unsaved-changes marker for the "Save" affordance.
     pub dirty: bool,
     /// Last save result (ok note / error), shown next to the buttons.
     pub status: Option<Result<String, String>>,
-    /// M9c: when the last successful save landed — the view plays the one-shot
-    /// "applied" confirm pulse around Save, then clears this.
-    pub applied_at: Option<std::time::Instant>,
     // ---- M15.5: the text rules (stored in the library, not settings.toml) ---
     /// Glossary field: one term per line.
     pub glossary_text: String,
@@ -264,9 +237,9 @@ impl SettingsForm {
             watch_enabled: settings.watch.enabled,
             watch_folder: settings.watch.folder.clone(),
             api_key: String::new(),
+            api_key_ready: false,
             dirty: false,
             status: None,
-            applied_at: None,
             // M15.5: filled by `seed_text_rules` (the store, not settings.toml).
             glossary_text: String::new(),
             dictionary_text: String::new(),
@@ -360,14 +333,14 @@ impl SettingsForm {
     /// sources**, and the app entry needs at least one app). `None` = valid.
     pub fn sources_problem(&self) -> Option<String> {
         if self.sources.is_empty() {
-            return Some("select at least one input source".to_string());
+            return Some("Choose at least one source.".to_string());
         }
         if self
             .sources
             .iter()
             .any(|source| matches!(source, RecordSource::AppAudio { apps } if apps.is_empty()))
         {
-            return Some("pick at least one app for the \"Only an app…\" entry".to_string());
+            return Some("Choose at least one app.".to_string());
         }
         None
     }
@@ -389,16 +362,13 @@ impl SettingsForm {
         match self.validated_language() {
             Ok(code) => (
                 format!(
-                    "custom: {code} — not officially supported; the model may produce poor results"
+                    "Using \"{code}\". Results may be poor in languages the model knows less well."
                 ),
                 false,
             ),
-            Err(_) if self.language_draft.trim().is_empty() => (
-                "type a code — 2–8 letters, digits or '-' (e.g. es, jv); not officially \
-                 supported — the model may produce poor results"
-                    .to_string(),
-                false,
-            ),
+            Err(_) if self.language_draft.trim().is_empty() => {
+                ("Type a language code, such as es or jv.".to_string(), false)
+            }
             Err(hint) => (hint, true),
         }
     }
@@ -469,12 +439,10 @@ impl SettingsForm {
         settings.watch.folder = self.watch_folder.trim().to_string();
     }
 
-    /// "Reset to defaults": the form goes back to [`Settings::default`] (the user
-    /// still presses Save to persist — Reset alone never touches the file).
+    /// The form goes back to [`Settings::default`].
     pub fn reset(&mut self) {
         let mut form = Self::from_settings(&Settings::default());
         form.dirty = true;
-        form.status = Some(Ok("defaults restored — press Save to persist".to_string()));
         *self = form;
     }
 }
@@ -783,7 +751,6 @@ mod tests {
         assert_eq!(form.model_id, "turbo-q5-0");
         assert!(!form.keep_audio);
         assert!(form.dirty, "reset marks the form dirty so Save lights up");
-        assert!(form.status.as_ref().unwrap().is_ok());
         // The file is untouched until Save (runtime applies the form).
         let on_disk = Settings::load(&path).expect("reload");
         assert_eq!(on_disk.asr.model_id, "turbo");
@@ -866,7 +833,6 @@ mod tests {
         assert!(form.language_custom, "a non-preset code shows as Custom…");
         assert_eq!(form.language_draft, "fr");
         assert_eq!(LANGUAGES, ["auto", "en", "id"]);
-        assert_eq!(CUSTOM_LANGUAGE_LABEL, "Custom…");
     }
 
     // ---- M4.5: custom language codes ----------------------------------------
@@ -946,10 +912,8 @@ mod tests {
 
         // Fixing the code persists it on the next apply.
         form.language_draft = "jv".to_string();
-        assert_eq!(
-            form.language_hint().0,
-            "custom: jv — not officially supported; the model may produce poor results"
-        );
+        let (hint, error) = form.language_hint();
+        assert!(hint.contains("jv") && !error, "{hint}");
         form.apply(&mut settings);
         assert_eq!(settings.asr.language, LangMode::Fixed("jv".to_string()));
     }
@@ -980,29 +944,6 @@ mod tests {
             api_key_supported(),
             cfg!(any(target_os = "macos", target_os = "windows"))
         );
-    }
-
-    #[test]
-    fn the_applied_confirm_pulse_rises_falls_and_ends() {
-        use std::time::Duration;
-        // 0 at the instant, full at the end of the rise…
-        assert_eq!(confirm_pulse(Duration::ZERO), 0.0);
-        assert_eq!(
-            confirm_pulse(Duration::from_millis(APPLIED_PULSE_RISE_MS)),
-            1.0
-        );
-        // …falling monotonically through the hold…
-        let a = confirm_pulse(Duration::from_millis(300));
-        let b = confirm_pulse(Duration::from_millis(500));
-        assert!(a > b && b > 0.0, "the fall is monotonic: {a} -> {b}");
-        // …and exactly 0 once the envelope elapsed (a one-shot, not a loop).
-        assert_eq!(confirm_pulse(Duration::from_millis(APPLIED_PULSE_MS)), 0.0);
-        assert_eq!(confirm_pulse(Duration::from_secs(30)), 0.0);
-        // A fresh form has no armed pulse; a successful save arms one.
-        let mut form = SettingsForm::from_settings(&Settings::default());
-        assert!(form.applied_at.is_none());
-        form.applied_at = Some(std::time::Instant::now());
-        assert!(form.applied_at.is_some());
     }
 
     // ---- M6: the multi-select source list -----------------------------------
@@ -1074,7 +1015,7 @@ mod tests {
         assert!(form.sources.is_empty());
         assert_eq!(
             form.sources_problem().as_deref(),
-            Some("select at least one input source")
+            Some("Choose at least one source.")
         );
         form.apply(&mut settings);
         assert_eq!(
@@ -1102,7 +1043,7 @@ mod tests {
         assert_eq!(form.app_audio_apps(), Some([].as_slice()));
         assert_eq!(
             form.sources_problem().as_deref(),
-            Some("pick at least one app for the \"Only an app…\" entry")
+            Some("Choose at least one app.")
         );
         let mut settings = Settings::default();
         form.apply(&mut settings);

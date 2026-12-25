@@ -253,75 +253,9 @@ impl HudSettings {
     }
 }
 
-/// Whether `text` differs from the canonical spelling of its parsed chord
-/// (the Settings field normalises on blur, so this drives the "normalised"
-/// status line rather than silently rewriting as the user types).
-pub fn needs_canonicalization(text: &str) -> bool {
-    matches!(HotkeyChord::parse(text), Ok(chord) if chord.canonical() != text)
-}
-
-/// A readable list of the *avoided* macOS system chords for the Settings caption.
-pub const AVOIDED_SYSTEM_CHORDS: &[(&str, &str)] = &[
-    ("⌘Space", "Spotlight"),
-    ("⌃⌘Space", "Emoji & Symbols"),
-    ("⌘⇧Q", "Log Out"),
-];
-
-/// A readable list of the *avoided* Windows system chords for the Settings caption.
-pub const AVOIDED_SYSTEM_CHORDS_WINDOWS: &[(&str, &str)] = &[
-    ("Win+L", "Lock Screen"),
-    ("Win+Space", "Input Switcher"),
-    ("Win+Shift+S", "Snipping Tool"),
-];
-
-/// The common macOS app shortcuts that are shown as an advisory when chosen.
-pub const AVOIDED_APP_CHORDS: &[(&str, &str)] = &[
-    ("⌘⇧R", "Safari Reader / Chrome hard reload"),
-    ("⌘⇧S", "Save As"),
-    ("⌘⇧V", "Paste and Match Style"),
-    ("⌘⇧T", "Reopen Tab"),
-];
-
-/// The common Windows/Linux app shortcuts shown as an advisory when chosen.
-pub const AVOIDED_APP_CHORDS_DESKTOP: &[(&str, &str)] = &[
-    ("Ctrl+Shift+R", "Browser hard reload"),
-    ("Ctrl+Shift+V", "Paste without formatting"),
-    ("Ctrl+Shift+T", "Reopen Tab"),
-];
-
-/// Platform-aware avoided system chords for the Settings caption.
-pub fn avoided_system_chords_for(
-    platform: HotkeyPlatform,
-) -> &'static [(&'static str, &'static str)] {
-    match platform {
-        HotkeyPlatform::MacOs => AVOIDED_SYSTEM_CHORDS,
-        HotkeyPlatform::Windows => AVOIDED_SYSTEM_CHORDS_WINDOWS,
-        HotkeyPlatform::Linux => &[],
-    }
-}
-
-/// Avoided system chords for the current OS.
-pub fn avoided_system_chords() -> &'static [(&'static str, &'static str)] {
-    avoided_system_chords_for(HotkeyPlatform::current())
-}
-
-/// Platform-aware advisory app chords for the Settings caption.
-pub fn avoided_app_chords_for(platform: HotkeyPlatform) -> &'static [(&'static str, &'static str)] {
-    match platform {
-        HotkeyPlatform::MacOs => AVOIDED_APP_CHORDS,
-        HotkeyPlatform::Windows | HotkeyPlatform::Linux => AVOIDED_APP_CHORDS_DESKTOP,
-    }
-}
-
-/// Advisory app chords for the current OS.
-pub fn avoided_app_chords() -> &'static [(&'static str, &'static str)] {
-    avoided_app_chords_for(HotkeyPlatform::current())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use suramak_taps::hotkey::{advisory_collision_for, DEFAULT_HOTKEY};
 
     fn temp_path(tag: &str) -> PathBuf {
         std::env::temp_dir().join(format!(
@@ -461,36 +395,5 @@ mod tests {
         assert_eq!(settings.chord, HudSettings::default_chord().canonical());
         assert!(note.as_deref().unwrap_or_default().contains("unusable"));
         let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn the_canonicalize_helper_matches_the_grammar() {
-        assert!(needs_canonicalization("⇧⌘R"));
-        assert!(!needs_canonicalization("cmd+shift+r"));
-        assert!(!needs_canonicalization("not a chord"));
-    }
-
-    #[test]
-    fn the_avoided_lists_cover_the_default_and_the_advertised_alternative() {
-        let mac_default = DEFAULT_HOTKEY.label_for(HotkeyPlatform::MacOs);
-        for (chord, _) in avoided_system_chords_for(HotkeyPlatform::MacOs) {
-            assert_ne!(*chord, mac_default);
-        }
-        let mac_reader = HotkeyChord::parse("cmd+shift+r").unwrap();
-        assert!(advisory_collision_for(&mac_reader, HotkeyPlatform::MacOs).is_some());
-        assert!(avoided_app_chords_for(HotkeyPlatform::MacOs)
-            .iter()
-            .any(|(chord, _)| *chord == "⌘⇧R"));
-
-        let win_default =
-            default_hotkey_for(HotkeyPlatform::Windows).label_for(HotkeyPlatform::Windows);
-        for (chord, _) in avoided_system_chords_for(HotkeyPlatform::Windows) {
-            assert_ne!(*chord, win_default);
-        }
-        let win_reload = HotkeyChord::parse("ctrl+shift+r").unwrap();
-        assert!(advisory_collision_for(&win_reload, HotkeyPlatform::Windows).is_some());
-        assert!(avoided_app_chords_for(HotkeyPlatform::Windows)
-            .iter()
-            .any(|(chord, _)| *chord == "Ctrl+Shift+R"));
     }
 }

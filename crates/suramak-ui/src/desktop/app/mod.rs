@@ -20,7 +20,7 @@ use suramak_core::export as core_export;
 use suramak_core::models as core_models;
 use suramak_core::notes::NotePreset;
 use suramak_core::segment_edit::{
-    EditKind, SegmentHistory, SegmentRow, SegmentSnapshot, MIN_SEGMENT_DURATION_MS, UNDO_DEPTH,
+    EditKind, SegmentHistory, SegmentRow, SegmentSnapshot, MIN_SEGMENT_DURATION_MS,
 };
 use suramak_core::settings::{AfterRecording, Appearance, EngineSetting, RecordSource};
 use suramak_core::store::PendingRecording;
@@ -61,23 +61,34 @@ pub mod copy;
 pub mod diarization;
 pub mod dropdown;
 pub mod editor;
+pub mod error_card;
 pub mod export;
 pub mod fast_engine;
+pub mod fields;
+pub mod find;
 pub mod first_run;
 pub mod home;
+pub mod imports;
 pub mod keymap;
 pub mod library;
+pub mod menu;
 pub mod model_manager;
 pub mod models;
 // M24B: the citation-verified notes flow (the sheet itself is shared).
 pub mod notes;
+pub mod people;
+pub mod player;
 pub mod polish;
 pub mod quit_confirm;
 pub mod record;
+pub mod saves;
 pub mod search;
 pub mod settings;
 pub mod settings_form;
+pub mod shortcuts;
+pub mod toast;
 pub mod transcribe;
+pub mod transcript;
 pub mod views;
 
 /// Autosave debounce: edits are persisted this long after the *last* keystroke.
@@ -106,9 +117,6 @@ pub enum Route {
     Settings,
 }
 
-/// How many meter samples the rolling waveform painter keeps (oldest first).
-pub const RECORD_WAVEFORM_BARS: usize = 96;
-
 /// Recording state machine (M3) — **pure**; the runtime owns the cpal session.
 #[derive(Debug, Clone, PartialEq)]
 #[allow(clippy::large_enum_variant)] // M25B's part fields push Recording past the lint's line; it is one live value, never an array
@@ -128,8 +136,8 @@ pub struct Recording {
     pub elapsed: Duration,
     /// Live rolling RMS (0..=1) from the capture layer.
     pub rms: f32,
-    /// Rolling waveform bars (oldest first), at most [`RECORD_WAVEFORM_BARS`].
-    pub waveform: Vec<f32>,
+    /// The record page's level meter.
+    pub meter: record::Meter,
     /// Input device name, reported by the runtime once capture starts.
     pub device: Option<String>,
     /// M6: one row per live source (label + gain/mute). Empty until the
@@ -159,6 +167,28 @@ pub struct Recording {
     /// M25B: a one-line note shown for a few seconds after a rotation (the
     /// counter just reset; nothing modal).
     pub part_note: Option<(String, Instant)>,
+}
+
+impl Recording {
+    /// A session that starts at `now` with nothing captured yet.
+    pub fn new(title: String, now: Instant) -> Self {
+        Self {
+            title,
+            started_at: now,
+            elapsed: Duration::ZERO,
+            rms: 0.0,
+            meter: record::Meter::default(),
+            device: None,
+            sources: Vec::new(),
+            provisional: Vec::new(),
+            provisional_skipped: 0,
+            provisional_arrivals: Vec::new(),
+            stopping: false,
+            cap_ms: suramak_core::session::session_cap_ms(),
+            part_index: 1,
+            part_note: None,
+        }
+    }
 }
 
 /// One live recording source shown in the record view (M6).
@@ -239,6 +269,9 @@ pub fn part_status_line(elapsed: Duration, part_index: u32, cap_ms: i64) -> Opti
     ))
 }
 
+/// How the status line of a finished job starts.
+const DONE_STATUS: &str = "Transcribed";
+
 /// `mm:ss`, minutes folded no further (the cap's own clock).
 pub fn clock_ms(ms: i64) -> String {
     let total = (ms.max(0) + 500) / 1000;
@@ -277,46 +310,23 @@ pub fn file_label(input: &Path) -> String {
         .unwrap_or_else(|| input.display().to_string())
 }
 
-/// M25B: expands imports that are over the session cap into `Part N of M` files
-/// cut at real pauses. A file at/under the cap (or one whose header cannot be
-/// probed) passes through unchanged; the queue refuses an over-cap file by name
-/// if a split could not be produced, so nothing silently proceeds.
-fn split_over_cap_imports(inputs: Vec<PathBuf>) -> (Vec<PathBuf>, Vec<String>) {
-    let cap = suramak_core::session::session_cap_ms();
-    let mut expanded = Vec::with_capacity(inputs.len());
-    let mut notes = Vec::new();
-    for input in inputs {
-        let over = suramak_core::decode::probe_duration_ms(&input)
-            .is_some_and(|duration| duration as i64 > cap);
-        if !over {
-            expanded.push(input);
-            continue;
-        }
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| duration.as_nanos())
-            .unwrap_or(0);
-        let dir = std::env::temp_dir()
-            .join("suramak-session-parts")
-            .join(stamp.to_string());
-        match suramak_core::session::split_audio_file(&input, &dir, cap) {
-            Ok(Some(output)) => {
-                notes.push(output.plan.summary());
-                expanded.extend(output.parts.into_iter().map(|part| part.path));
-            }
-            Ok(None) => expanded.push(input),
-            Err(err) => {
-                // Leave the over-cap file for the queue's named refusal; the
-                // user sees `session_too_long`, not a decode detail.
-                tracing::warn!(
-                    path = %input.display(),
-                    "could not split an over-cap import: {err}"
-                );
-                expanded.push(input);
-            }
-        }
-    }
-    (expanded, notes)
+/// A stored UTC instant in the reader's own time zone. Every date the desktop
+/// shows goes through here.
+pub fn local_time(at: chrono::DateTime<chrono::Utc>) -> chrono::DateTime<chrono::Local> {
+    at.with_timezone(&chrono::Local)
+}
+
+/// `text` on one line, cut with an ellipsis when it would pass `max_width`.
+pub fn elided_galley(
+    painter: &egui::Painter,
+    text: &str,
+    font: egui::FontId,
+    color: egui::Color32,
+    max_width: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(max_width.max(0.0));
+    painter.layout_job(job)
 }
 
 /// The caret a split uses when no row has focus: the byte offset of the
@@ -584,6 +594,8 @@ pub enum QuitPromptKind {
     Recording,
     /// Queued transcriptions that have not started would be dropped on quit.
     Queue { dropped: usize },
+    /// Something could not be written; quitting would lose it.
+    Unsaved(saves::UnsavedWork),
 }
 
 /// M9e (P1-1): the live quit confirm (the card is up; one answer only).
@@ -610,6 +622,8 @@ pub struct HomeState {
     pub path_field: String,
     /// Set while a file is dragged over the window.
     pub drop_hover: bool,
+    /// The path field is open.
+    pub path_open: bool,
     /// Last import error ("file not found", …).
     pub error: Option<String>,
 }
@@ -685,9 +699,6 @@ pub struct Editor {
     pub last_saved: Option<Instant>,
     /// Last autosave failure (the buffer stays dirty and retries).
     pub save_error: Option<String>,
-    /// Trash affordance armed in the editor header (M4.5): the next frame draws
-    /// the in-place confirm step; cleared on cancel, on delete and on open.
-    pub confirm_delete: bool,
     /// M15.3: the byte caret of the focused row's text edit (`idx`, offset),
     /// read from egui's `TextEditState` each frame. Split-at-caret is the only
     /// thing that reads it; `None` when no row has focus, in which case the
@@ -724,7 +735,6 @@ impl Editor {
             last_edit: None,
             last_saved: None,
             save_error: None,
-            confirm_delete: false,
             caret: None,
             translations: vec![String::new(); count],
             translation_meta: vec![None; count],
@@ -781,9 +791,15 @@ impl Editor {
         let Some(buffer) = self.buffers.get_mut(idx as usize) else {
             return;
         };
-        let changed_text = *buffer != text;
+        // The text field writes into the buffer itself, so "changed" is measured
+        // against the stored text, never against the buffer.
+        let changed_text = self
+            .transcript
+            .segments
+            .get(idx as usize)
+            .is_none_or(|segment| segment.text != text);
+        *buffer = text;
         if changed_text {
-            *buffer = text;
             if let Some(Some(record)) = self.translation_meta.get_mut(idx as usize) {
                 record.mark_stale();
             }
@@ -813,15 +829,13 @@ impl Editor {
         let Some(buffer) = self.translations.get_mut(idx as usize) else {
             return;
         };
-        if self
-            .translation_meta
-            .get(idx as usize)
-            .is_none_or(Option::is_none)
-        {
+        let Some(Some(record)) = self.translation_meta.get(idx as usize) else {
             return;
-        }
-        if *buffer != text {
-            *buffer = text;
+        };
+        // As in `edit`: the field has already written the buffer.
+        let changed = record.text != text;
+        *buffer = text;
+        if changed {
             self.translation_dirty = true;
             self.translation_last_edit = Some(now);
             self.translation_save_error = None;
@@ -903,19 +917,6 @@ impl Editor {
             seg.text = buffer.clone();
         }
         snapshot
-    }
-
-    /// Human-readable save state for the "saved" indicator.
-    pub fn save_state(&self) -> &'static str {
-        if self.save_error.is_some() {
-            "save failed — retrying"
-        } else if self.dirty {
-            "unsaved changes"
-        } else if self.last_saved.is_some() {
-            "saved"
-        } else {
-            ""
-        }
     }
 }
 
@@ -1024,6 +1025,8 @@ pub struct ExportState {
     pub follows_default: bool,
     /// Last result line (error or "wrote …").
     pub result: Option<Result<String, String>>,
+    /// The file is being written on a worker.
+    pub running: bool,
     /// M9a: the export sheet (anchored under the deck's `Export…` button) is
     /// open. The old fixed bottom band is gone — it collided with the floating
     /// record pill (critique P1/H8).
@@ -1060,6 +1063,7 @@ impl Default for ExportState {
             dest: String::new(),
             follows_default: true,
             result: None,
+            running: false,
             open: false,
             mode: ExportTextMode::Verbatim,
             clean: CleanOptions::default(),
@@ -1074,7 +1078,14 @@ impl Default for ExportState {
 pub struct Status {
     pub text: String,
     pub error: bool,
+    /// When a note leaves by itself. Errors stay until something replaces them.
+    pub expires: Option<Instant>,
 }
+
+/// Typed settings are written after this much quiet.
+const SETTINGS_PAUSE: Duration = Duration::from_millis(700);
+/// How long a status note stays.
+pub const STATUS_TTL: Duration = Duration::from_secs(6);
 
 /// The open transcript's waveform envelope (M9b).
 ///
@@ -1356,7 +1367,43 @@ pub struct AppState {
     /// M24A: watched imports that arrived while a recording owned the audio
     /// session; they queue as soon as it stops (`begin_imports` refuses a
     /// live recording by design).
-    watch_deferred: Vec<PathBuf>,
+    deferred_imports: Vec<PathBuf>,
+    /// Batches of long files being probed and split on a worker.
+    preparing_imports: usize,
+    /// Queue ids that came from the watched folder or the command line. They
+    /// never take over the screen.
+    background_jobs: std::collections::HashSet<u64>,
+    /// The running job came from the command line with "do not save".
+    job_unsaved: bool,
+    /// A stopped recording whose audio could not be written; it is still in
+    /// memory.
+    pub unsaved_recording: bool,
+    /// A recording that is on disk but not in the library.
+    pub unlisted_recording: Option<PathBuf>,
+    pub toasts: toast::Toasts,
+    /// How this window likes to look (`ui.toml`).
+    pub ui_prefs: crate::ui_prefs::UiPrefs,
+    /// `ui_prefs` changed and still has to be written.
+    ui_prefs_changed: bool,
+    pub find: find::Find,
+    pub transcript_view: transcript::TranscriptView,
+    /// Counts changes to the open transcript's text, so a search knows when to
+    /// run again.
+    pub text_revision: u64,
+    /// The list of keyboard shortcuts is open.
+    pub shortcuts_open: bool,
+    /// The library is open over the page (narrow windows only).
+    pub drawer_open: bool,
+    /// The setup card, on the first start.
+    pub first_run: Option<first_run::FirstRun>,
+    pub settings_section: settings::Section,
+    /// When a changed setting is written.
+    settings_due: Option<Instant>,
+    /// Files that wait for the first speech model to finish downloading.
+    waiting_for_model: Vec<PathBuf>,
+    pub playback_speed: f32,
+    /// Whether the playback engine can change speed; it hides the control.
+    pub can_set_speed: bool,
     /// M24B: the citation-verified notes sheet (shared with the phone).
     pub notes: crate::notes_sheet::NotesSheet,
     /// M25C: the open editor's session (session id, part count, transcribed
@@ -1400,8 +1447,6 @@ pub struct AppState {
     pub update_status: crate::updates::UpdateUiStatus,
     /// M28: current post-recording mode mirrored from `settings.recording.after_recording`.
     pub after_recording: AfterRecording,
-    /// M28: first-start mode chooser modal (`Some` while open).
-    pub first_run_prompt: Option<AfterRecording>,
     /// M28: saved, untranscribed recordings shown in the Library sidebar.
     pub pending_recordings: Vec<PendingRecording>,
     /// M28: which saved recording is currently preview-playing.
@@ -1472,7 +1517,22 @@ pub enum Effect {
         session: Option<SessionIdentity>,
     },
     /// Persist edited segment text (autosave / flush).
-    SaveEdits { updates: Vec<(u32, String)> },
+    SaveEdits {
+        /// The transcript the edits were made in. The editor may hold another
+        /// one by the time the runtime writes them.
+        transcript: Uuid,
+        updates: Vec<(u32, String)>,
+    },
+    /// Probe and, where needed, split long imports on a worker thread.
+    PrepareImports {
+        inputs: Vec<PathBuf>,
+        origin: imports::ImportOrigin,
+    },
+    /// Write a recording whose save failed again; the audio is still in memory.
+    /// `dir` overrides the destination folder.
+    RetryRecordingSave { dir: Option<PathBuf> },
+    /// Drop the in-memory audio of a recording whose save failed.
+    DiscardFailedRecording,
     /// M25C: write a saved transcript's session identity (the journaled path
     /// inserted the row already and only needs this one column set).
     AssignSession { id: Uuid, identity: SessionIdentity },
@@ -1538,6 +1598,8 @@ pub enum Effect {
     /// mid-run abort, so this means "discard the result at the next await
     /// point" — the surface says so.
     CancelDiarization,
+    /// Write `ui.toml`.
+    SaveUiPrefs { prefs: crate::ui_prefs::UiPrefs },
     /// M16I: persist a speaker's new name (one row; every badge follows).
     RenameSpeaker {
         id: Uuid,
@@ -1804,7 +1866,26 @@ impl AppState {
             hud_status: None,
             hud_loaded_note: None,
             watch: None,
-            watch_deferred: Vec::new(),
+            deferred_imports: Vec::new(),
+            preparing_imports: 0,
+            background_jobs: std::collections::HashSet::new(),
+            job_unsaved: false,
+            unsaved_recording: false,
+            unlisted_recording: None,
+            toasts: toast::Toasts::default(),
+            ui_prefs: crate::ui_prefs::UiPrefs::default(),
+            ui_prefs_changed: false,
+            find: find::Find::default(),
+            transcript_view: transcript::TranscriptView::default(),
+            text_revision: 0,
+            shortcuts_open: false,
+            drawer_open: false,
+            first_run: None,
+            settings_section: settings::Section::default(),
+            settings_due: None,
+            waiting_for_model: Vec::new(),
+            playback_speed: 1.0,
+            can_set_speed: false,
             notes: crate::notes_sheet::NotesSheet::new(),
             editor_session: None,
             waveform_zoom: (0.0, 1.0),
@@ -1824,7 +1905,6 @@ impl AppState {
             polish_warnings: Vec::new(),
             update_status: crate::updates::UpdateUiStatus::default(),
             after_recording: AfterRecording::default(),
-            first_run_prompt: None,
             pending_recordings: Vec::new(),
             playing_pending: None,
             pending_job_map: std::collections::HashMap::new(),
@@ -1850,19 +1930,6 @@ impl AppState {
         }
     }
 
-    /// M28: opens the desktop first-start mode chooser modal.
-    pub fn open_first_run(&mut self, initial: AfterRecording) {
-        self.first_run_prompt = Some(initial);
-    }
-
-    /// M28: confirms the first-start mode chooser and persists it.
-    pub fn complete_first_run(&mut self, after_recording: AfterRecording) -> Vec<Effect> {
-        self.first_run_prompt = None;
-        self.after_recording = after_recording;
-        self.settings_form.after_recording = after_recording;
-        vec![Effect::CompleteFirstRun { after_recording }]
-    }
-
     /// M28: updates the sidebar's saved recordings list.
     pub fn on_pending_loaded(&mut self, items: Vec<PendingRecording>) {
         if let Some(playing) = self.playing_pending {
@@ -1871,16 +1938,6 @@ impl AppState {
             }
         }
         self.pending_recordings = items;
-    }
-
-    /// M28: marks a saved recording stopped cleanly without starting transcription.
-    pub fn on_recording_saved_for_later(&mut self, title: &str) {
-        self.record = RecordState::Idle;
-        self.route = Route::Home;
-        self.set_status(
-            format!("{title} saved for later — click Transcribe in the sidebar when ready"),
-            false,
-        );
     }
 
     /// M17.2: updates both `polish_gate_reason` and `polish_configured` in lockstep.
@@ -1907,7 +1964,7 @@ impl AppState {
     /// a translation run waiting for its batches).
     pub fn busy(&self) -> bool {
         matches!(self.job, Job::Running(_))
-            || self.editor.as_ref().is_some_and(|e| e.dirty)
+            || self.has_unsaved_edits()
             || matches!(self.record, RecordState::Recording(_))
             || self.polish.is_running()
             || self.bilingual.is_running()
@@ -1918,7 +1975,30 @@ impl AppState {
         self.status = Some(Status {
             text: text.into(),
             error,
+            expires: (!error).then(|| Instant::now() + STATUS_TTL),
         });
+    }
+
+    /// Adopts a look preference; the next tick writes it.
+    pub fn set_ui_prefs(&mut self, prefs: crate::ui_prefs::UiPrefs) {
+        if self.ui_prefs != prefs {
+            self.ui_prefs = prefs;
+            self.ui_prefs_changed = true;
+        }
+    }
+
+    /// Writes the look preferences on the next tick (after a drag changed them
+    /// in place).
+    pub fn save_ui_prefs(&mut self) {
+        self.ui_prefs_changed = true;
+    }
+
+    /// Opens the page that shows the running and waiting files.
+    pub fn open_progress(&mut self) -> Vec<Effect> {
+        let mut effects = self.back_home();
+        self.route = Route::Transcribe;
+        effects.extend(self.flush_all_edits());
+        effects
     }
 
     pub fn set_drop_hover(&mut self, hover: bool) {
@@ -1934,6 +2014,7 @@ impl AppState {
         self.capture_available
             && !matches!(self.job, Job::Running(_))
             && !matches!(self.record, RecordState::Recording(_))
+            && !self.unsaved_recording
     }
 
     /// The floating record control pressed (M8.5) — the single record entry
@@ -1955,8 +2036,13 @@ impl AppState {
         if self.can_record() {
             return self.start_recording(now, date);
         }
-        if matches!(self.job, Job::Running(_)) {
-            self.set_status("recording is disabled while a job is running", false);
+        if self.unsaved_recording {
+            self.route = Route::Record;
+        } else if matches!(self.job, Job::Running(_)) {
+            self.set_status(
+                "Recording is not possible while a file is being transcribed",
+                false,
+            );
         } else {
             self.set_status(
                 "recording is not compiled into this build (feature `capture`)",
@@ -1977,22 +2063,9 @@ impl AppState {
         self.home.error = None;
         self.last_insert = None;
         self.record_session = Some(Uuid::new_v4());
-        self.record = RecordState::Recording(Recording {
-            title: format!("Recording {date}"),
-            started_at: now,
-            elapsed: Duration::ZERO,
-            rms: 0.0,
-            waveform: Vec::new(),
-            device: None,
-            sources: Vec::new(),
-            provisional: Vec::new(),
-            provisional_skipped: 0,
-            provisional_arrivals: Vec::new(),
-            stopping: false,
-            cap_ms: suramak_core::session::session_cap_ms(),
-            part_index: 1,
-            part_note: None,
-        });
+        effects.extend(self.flush_all_edits());
+        self.unlisted_recording = None;
+        self.record = RecordState::Recording(Recording::new(format!("Recording {date}"), now));
         self.route = Route::Record;
         effects.push(Effect::StartCapture);
         effects
@@ -2054,14 +2127,7 @@ impl AppState {
         if let RecordState::Recording(recording) = &mut self.record {
             let level = rms.clamp(0.0, 1.0);
             recording.rms = level;
-            recording.waveform.push(level);
-            let overflow = recording
-                .waveform
-                .len()
-                .saturating_sub(RECORD_WAVEFORM_BARS);
-            if overflow > 0 {
-                recording.waveform.drain(..overflow);
-            }
+            recording.meter.feed(Instant::now(), level);
         }
     }
 
@@ -2137,14 +2203,9 @@ impl AppState {
         // M24A: files the watcher found while the recording owned the audio
         // session queue now, through the ordinary import path (behind the
         // recording's own job).
-        let deferred = std::mem::take(&mut self.watch_deferred);
         if let Some(missing) = wavs.iter().find(|wav| !wav.is_file()) {
             self.record_failed(format!("recording file missing: {}", missing.display()));
-            let mut effects = Vec::new();
-            if !deferred.is_empty() {
-                effects.extend(self.begin_imports(deferred));
-            }
-            return effects;
+            return self.start_deferred_imports();
         }
         if !keep {
             self.pending_recording_cleanup.extend(wavs.iter().cloned());
@@ -2154,9 +2215,7 @@ impl AppState {
         let session = self.record_session.take().unwrap_or_else(Uuid::new_v4);
         self.assign_recorded_parts(&wavs, session);
         let mut effects = self.begin_imports(wavs);
-        if !deferred.is_empty() {
-            effects.extend(self.begin_imports(deferred));
-        }
+        effects.extend(self.start_deferred_imports());
         effects
     }
 
@@ -2166,15 +2225,22 @@ impl AppState {
         self.record = RecordState::Failed {
             message: message.clone(),
         };
+        self.unsaved_recording = false;
+        self.unlisted_recording = None;
         self.set_status(message, true);
         self.route = Route::Record;
     }
 
     /// Back from the failed record view.
     pub fn leave_record(&mut self) -> Vec<Effect> {
-        self.record = RecordState::Idle;
         self.route = Route::Home;
-        Vec::new()
+        if self.unsaved_recording {
+            // The audio exists nowhere else: the page stays reachable.
+            return Vec::new();
+        }
+        self.record = RecordState::Idle;
+        self.unlisted_recording = None;
+        self.start_deferred_imports()
     }
 
     // ---- quit confirm (M9e, P1-1) -------------------------------------------
@@ -2196,6 +2262,13 @@ impl AppState {
                     kind: QuitPromptKind::Recording,
                 });
             }
+            return QuitAction::ShowConfirm;
+        }
+        // The caller flushed first: anything still unsaved failed to write.
+        if let Some(work) = self.unsaved_work() {
+            let kind = QuitPromptKind::Unsaved(work);
+            self.quit_prompt_kind = Some(kind);
+            self.quit_prompt = Some(QuitPrompt { source, kind });
             return QuitAction::ShowConfirm;
         }
         // M16.1: queued transcriptions are in-memory only — quitting drops
@@ -2247,6 +2320,10 @@ impl AppState {
                 }
                 QuitAnswer::StopAndSave => QuitOutcome::Stay,
             },
+            QuitPromptKind::Unsaved(_) => match answer {
+                QuitAnswer::Discard => QuitOutcome::ExitNow,
+                QuitAnswer::Keep | QuitAnswer::StopAndSave => QuitOutcome::Stay,
+            },
         })
     }
 
@@ -2288,10 +2365,10 @@ impl AppState {
                 if let Some(name) = name {
                     let remaining = self.queue.waiting_count();
                     let message = if remaining == 0 {
-                        format!("removed {name} from the queue")
+                        format!("Removed {name} from the queue")
                     } else {
                         format!(
-                            "removed {name} — {} still queued",
+                            "Removed {name}. {} still waiting",
                             count_noun(remaining, "file")
                         )
                     };
@@ -2372,7 +2449,7 @@ impl AppState {
             return effects;
         }
         self.set_status(
-            format!("resuming the recording saved at quit — {}", entry.title),
+            format!("Transcribing the recording from last time: {}", entry.title),
             false,
         );
         effects
@@ -2386,13 +2463,8 @@ impl AppState {
     /// state. Everything in it is shaped exactly like a real session's state.
     pub fn seed_demo_recording(&mut self) {
         let now = Instant::now();
-        let waveform: Vec<f32> = (0..RECORD_WAVEFORM_BARS)
-            .map(|index| {
-                let phase = index as f32 * 0.35;
-                (0.24 + 0.6 * (phase.sin().abs() * 0.75 + (index % 7) as f32 * 0.018))
-                    .clamp(0.05, 0.95)
-            })
-            .collect();
+        let mut meter = record::Meter::default();
+        meter.feed(now, 0.3);
         let provisional = vec![
             Segment {
                 idx: 0,
@@ -2424,7 +2496,7 @@ impl AppState {
             started_at: now - Duration::from_millis(2_556_000),
             elapsed: Duration::from_millis(2_556_000),
             rms: 0.62,
-            waveform,
+            meter,
             device: Some(
                 "Default microphone + System audio (all processes except Suramak)".to_string(),
             ),
@@ -2673,18 +2745,6 @@ impl AppState {
         }]
     }
 
-    pub fn delete_person(&mut self, id: Uuid) -> Vec<Effect> {
-        self.people_error = None;
-        if self
-            .people_rename
-            .as_ref()
-            .is_some_and(|(rid, _)| *rid == id)
-        {
-            self.people_rename = None;
-        }
-        vec![Effect::DeletePerson { id }]
-    }
-
     pub fn link_speaker_to_person(&mut self, speaker_id: u32, person_id: Uuid) -> Vec<Effect> {
         let Some(editor) = &self.editor else {
             return Vec::new();
@@ -2736,11 +2796,11 @@ impl AppState {
                     .and_then(|n| n.to_str())
                     .unwrap_or("quote.png");
                 self.quote_card.status = Some(format!("Saved {name}"));
-                self.set_status(format!("quote card saved to {}", dest.display()), false);
+                self.set_status(format!("Quote image saved to {}", dest.display()), false);
             }
             Err(err) => {
                 self.quote_card.status = Some(format!("Failed: {err}"));
-                self.set_status(format!("quote card failed: {err}"), true);
+                self.set_status(format!("The quote image could not be saved: {err}"), true);
             }
         }
     }
@@ -2797,11 +2857,47 @@ impl AppState {
 
     /// Download finished (Ok/Err) → refresh the table (the row's state changed).
     pub fn on_download_done(&mut self, id: &str, result: Result<(), String>) -> Vec<Effect> {
+        let installed = result.is_ok() && core_models::find_model(id).is_some();
         self.model_manager.on_download_done(id, result);
         // The disk changed: the readiness row must re-probe, not trust a stale
         // "Not downloaded" (or a stale "Installed").
         self.refresh_fast_engine();
-        vec![Effect::RefreshModels]
+        let mut effects = Vec::new();
+        if installed {
+            // The only model there is becomes the one in use.
+            let default_missing = self.model_manager.rows.iter().any(|row| {
+                row.is_default
+                    && row.id != id
+                    && row.install != model_manager::InstallState::Installed
+            });
+            if default_missing {
+                effects.push(Effect::SetDefaultModel { id: id.to_string() });
+            }
+            let waiting = std::mem::take(&mut self.waiting_for_model);
+            effects.extend(self.begin_imports_from(waiting, imports::ImportOrigin::Background));
+        } else if !self.waiting_for_model.is_empty() {
+            self.toast("The speech model did not download", true, None);
+        }
+        effects.push(Effect::RefreshModels);
+        effects
+    }
+
+    /// Whether the first speech model is on its way: nothing is installed yet
+    /// and a download is running.
+    pub fn first_model_is_coming(&self) -> bool {
+        let rows = &self.model_manager.rows;
+        self.model_manager
+            .download
+            .active_id()
+            .is_some_and(|id| rows.iter().any(|row| row.id == id))
+            && !rows
+                .iter()
+                .any(|row| row.install == model_manager::InstallState::Installed)
+    }
+
+    /// Files waiting for that model.
+    pub fn waiting_for_model(&self) -> &[PathBuf] {
+        &self.waiting_for_model
     }
 
     /// Delete pressed for `id`.
@@ -2820,13 +2916,8 @@ impl AppState {
             self.refresh_fast_engine();
         }
         self.model_manager.status = Some(match result {
-            Ok(removed) if removed.is_empty() => {
-                Ok(format!("{name} is not installed — nothing to remove"))
-            }
-            Ok(removed) => Ok(format!(
-                "{name}: removed {}",
-                count_noun(removed.len(), "file")
-            )),
+            Ok(removed) if removed.is_empty() => Ok(format!("{name} was not installed")),
+            Ok(_) => Ok(format!("{name} is deleted from this computer")),
             Err(err) => Err(err),
         });
         vec![Effect::RefreshModels]
@@ -2841,7 +2932,7 @@ impl AppState {
     pub fn on_default_set(&mut self, id: &str, result: Result<(), String>) -> Vec<Effect> {
         self.model_manager.status = Some(match result {
             Ok(()) => Ok(format!(
-                "{} is now the default model",
+                "Suramak now uses {}",
                 model_manager::display_name(id)
             )),
             Err(err) => Err(err),
@@ -2885,14 +2976,47 @@ impl AppState {
         self.audio_processes_error = error;
     }
 
-    /// Save pressed: the runtime applies the form (toml write + keychain).
+    /// A setting changed. It is written on the next tick, or after a pause while
+    /// the user is still typing.
+    pub fn settings_changed(&mut self, now: Instant, typing: bool) {
+        let wait = if typing {
+            SETTINGS_PAUSE
+        } else {
+            Duration::ZERO
+        };
+        self.settings_form.dirty = true;
+        self.settings_due = Some(now + wait);
+    }
+
+    /// When the next changed setting is due, for the frame loop.
+    pub fn settings_deadline(&self) -> Option<Instant> {
+        self.settings_due
+    }
+
+    /// Whether a changed setting is not written yet.
+    pub fn settings_waiting(&self) -> bool {
+        self.settings_due.is_some()
+    }
+
+    /// Writes changed settings now (the app is quitting).
+    pub fn flush_settings(&mut self) -> Vec<Effect> {
+        if self.settings_due.is_some() {
+            self.save_settings()
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Writes the settings, and the text rules when they changed.
     pub fn save_settings(&mut self) -> Vec<Effect> {
+        self.settings_due = None;
+        let mut form = self.settings_form.clone();
+        if !form.api_key_ready {
+            form.api_key.clear();
+        }
         let mut effects = vec![Effect::SaveSettings {
-            form: Box::new(self.settings_form.clone()),
+            form: Box::new(form),
         }];
-        // M15.5: the glossary / dictionary / opt-ins live in the library store,
-        // not settings.toml, so they travel as their own effect. Only a real
-        // change is written (an untouched form never rewrites the tables).
         let text = self.settings_form.text_settings();
         if text != self.text_settings {
             effects.push(Effect::SaveTextSettings {
@@ -2902,18 +3026,15 @@ impl AppState {
         effects
     }
 
-    /// Save result from the runtime.
+    /// The runtime's answer to a save.
     pub fn on_settings_saved(&mut self, result: Result<String, String>) {
         self.settings_form.dirty = result.is_err();
-        if result.is_ok() {
-            // M9c: a successful save arms the one-shot "applied" confirm pulse
-            // (drawn by the settings view around Save; it ends and clears).
-            self.settings_form.applied_at = Some(Instant::now());
+        if result.is_ok() && self.settings_form.api_key_ready {
+            self.settings_form.api_key.clear();
+            self.settings_form.api_key_ready = false;
         }
         self.settings_form.status = Some(result);
     }
-
-    // ---- Compact HUD (M16B) -------------------------------------------------
 
     /// Seeds the HUD's persisted half at startup (loaded by the frame loop) and
     /// the permission snapshot. Idempotent.
@@ -2995,7 +3116,7 @@ impl AppState {
                 if self.hud_settings.enabled {
                     self.hud_status = Some((
                         format!(
-                            "{} is registered — press it anywhere to dictate",
+                            "Press {} anywhere to dictate",
                             self.hud_settings
                                 .chord()
                                 .label_for(suramak_taps::hotkey::HotkeyPlatform::current())
@@ -3014,7 +3135,10 @@ impl AppState {
     /// `hud.toml` save outcome.
     pub fn on_hud_saved(&mut self, result: Result<(), String>) {
         if let Err(err) = result {
-            self.hud_status = Some((format!("could not save hud.toml: {err}"), true));
+            self.hud_status = Some((
+                format!("The dictation settings could not be saved: {err}"),
+                true,
+            ));
         }
     }
 
@@ -3028,13 +3152,19 @@ impl AppState {
         self.settings_form.seed_text_rules(&settings);
     }
 
-    // ---- import (M2) --------------------------------------------------------
-
-    /// Import request from a drop, the dialog or the path field. Validates the
-    /// path, switches to the transcribe route and asks the runtime to submit.
-    pub fn begin_import(&mut self, input: PathBuf) -> Vec<Effect> {
-        self.begin_imports(vec![input])
+    /// Whether the running job came from the watched folder or the command line.
+    pub fn running_job_is_background(&self) -> bool {
+        self.queue
+            .running_id()
+            .is_some_and(|id| self.background_jobs.contains(&id))
     }
+
+    /// The running job's transcript goes back to the command line only.
+    pub fn set_job_unsaved(&mut self, unsaved: bool) {
+        self.job_unsaved = unsaved;
+    }
+
+    // ---- import (M2) --------------------------------------------------------
 
     /// M25C: records the session identity of a recording's rotated parts.
     /// A single-part take is an ordinary transcript (no identity, no collapse).
@@ -3112,60 +3242,6 @@ impl AppState {
         Some(self.session_assignments.remove(index).1)
     }
 
-    /// M16.1: imports one or more files in order.
-    ///
-    /// With nothing running the first file starts immediately (today's single
-    /// import behavior, one `SubmitJob`); while a job is running every file is
-    /// appended to the queue and the card grows its list. The whole batch is
-    /// validated first: one missing path refuses the import rather than starting
-    /// half a batch.
-    pub fn begin_imports(&mut self, inputs: Vec<PathBuf>) -> Vec<Effect> {
-        // A live recording owns the audio session: imports are ignored until it stops.
-        if matches!(self.record, RecordState::Recording(_)) || inputs.is_empty() {
-            return Vec::new();
-        }
-        if let Some(missing) = inputs.iter().find(|input| !input.is_file()) {
-            self.home.error = Some(format!("file not found: {}", missing.display()));
-            return Vec::new();
-        }
-        self.home.error = None;
-        // M25B: an import over the session cap is cut at real pauses before it
-        // reaches the queue — every part is a normal job. A file that cannot be
-        // probed is left alone (the queue's named refusal is the safety net).
-        let (inputs, split_notes) = split_over_cap_imports(inputs);
-        // M25C: a cap split is one session; each part gets the identity its
-        // name already carries.
-        self.assign_split_imports(&inputs);
-        let split_note = (!split_notes.is_empty()).then(|| split_notes.join("; "));
-        let starting = !matches!(self.job, Job::Running(_));
-        if starting {
-            self.status = None;
-            self.last_insert = None;
-            // A fresh batch never inherits the previous batch's outcome rows.
-            self.queue.retain_live();
-            self.queue_failure = None;
-            self.job = Job::Idle;
-        }
-        // M8: the editor view is being left — playback stops and resets. This is
-        // a no-op when nothing plays, so a queued import never disturbs a batch.
-        let mut effects = self.stop_playback();
-        self.route = Route::Transcribe;
-        let names: Vec<String> = inputs.iter().map(|input| file_label(input)).collect();
-        for input in inputs {
-            self.queue.enqueue(input);
-        }
-        if starting {
-            effects.extend(self.start_next_from_queue(false));
-            if let Some(note) = split_note {
-                self.set_status(note, false);
-            }
-        } else {
-            let noun = count_noun(names.len(), "file");
-            self.set_status(format!("added {noun} to the queue"), false);
-        }
-        effects
-    }
-
     /// M24A: one poll of the watched inbox, as the runtime drained it.
     ///
     /// The status row is set even when there is no failure (that is how a
@@ -3173,7 +3249,7 @@ impl AppState {
     /// [`Self::begin_imports`] — the same path a picked file takes — so the
     /// queue, model and language rules are the import path's, never a second
     /// transcription route. While a recording owns the audio session the
-    /// imports wait in `watch_deferred` and queue when it stops.
+    /// imports wait in `deferred_imports` and queue when it stops.
     pub fn on_watch_update(&mut self, update: crate::desktop::watch::WatchUpdate) -> Vec<Effect> {
         self.watch = Some(WatchStatus {
             folder: update.folder,
@@ -3183,11 +3259,7 @@ impl AppState {
         if update.imported.is_empty() {
             return Vec::new();
         }
-        if matches!(self.record, RecordState::Recording(_)) {
-            self.watch_deferred.extend(update.imported);
-            return Vec::new();
-        }
-        self.begin_imports(update.imported)
+        self.begin_imports_from(update.imported, imports::ImportOrigin::Background)
     }
 
     /// Starts the next waiting item on the single inference slot.
@@ -3198,6 +3270,7 @@ impl AppState {
         let Some(ticket) = self.queue.next_inference() else {
             return Vec::new();
         };
+        self.job_unsaved = false;
         let resumed = ticket.resumed;
         self.job = Job::Running(RunningJob {
             input: ticket.input.clone(),
@@ -3245,11 +3318,11 @@ impl AppState {
             self.queue_failure = None;
             self.job = Job::Idle;
         }
-        let mut effects = self.stop_playback();
-        self.route = Route::Transcribe;
         for input in inputs {
-            self.queue.enqueue_resumed(input.clone());
+            let id = self.queue.enqueue_resumed(input.clone());
+            self.background_jobs.insert(id);
         }
+        let mut effects = Vec::new();
         if starting {
             effects.extend(self.start_next_from_queue(false));
         }
@@ -3269,7 +3342,7 @@ impl AppState {
                 suramak_asr::ResumeOutcome::Resumed { from_ms, .. } => {
                     resumed += 1;
                     notes.push(format!(
-                        "resumed {name} at {}:{:02}",
+                        "Continuing {name} from {}:{:02}",
                         from_ms / 60_000,
                         (from_ms / 1_000) % 60
                     ));
@@ -3285,13 +3358,13 @@ impl AppState {
                     unavailable = Some(QueueFailure {
                         input: outcome.path.clone(),
                         message: format!(
-                            "killed_by_os: {name} was killed by the OS {attempts} times — \
-                             quarantined, not resumed"
+                            "killed_by_os: the system stopped {name} {attempts} times, so it was \
+                             not started again"
                         ),
                     });
                 }
                 suramak_asr::ResumeOutcome::Skipped { reason } => {
-                    notes.push(format!("left pending: {name} — {reason}"));
+                    notes.push(format!("{name} is still waiting: {reason}"));
                 }
             }
         }
@@ -3301,13 +3374,10 @@ impl AppState {
             return;
         }
         if !notes.is_empty() {
-            self.set_status(notes.join(" · "), false);
+            self.set_status(notes.join(". "), false);
         } else if resumed > 0 && self.status.is_none() {
             self.set_status(
-                format!(
-                    "resumed {resumed} interrupted {}",
-                    count_noun(resumed, "job")
-                ),
+                format!("Continuing {} from last time", count_noun(resumed, "file")),
                 false,
             );
         }
@@ -3317,7 +3387,7 @@ impl AppState {
     pub fn import_from_field(&mut self) -> Vec<Effect> {
         let raw = self.home.path_field.trim().to_string();
         if raw.is_empty() {
-            self.home.error = Some("enter a file path first".to_string());
+            self.home.error = Some("Enter a file path first".to_string());
             return Vec::new();
         }
         self.begin_import(PathBuf::from(raw))
@@ -3348,6 +3418,18 @@ impl AppState {
             if let Some(warning) = warning {
                 run.warnings.push(warning);
             }
+        }
+    }
+
+    /// Puts a failed file aside.
+    pub fn dismiss_failed_job(&mut self) {
+        if matches!(self.job, Job::Failed { .. }) {
+            self.job = Job::Idle;
+            self.queue_failure = None;
+            self.status = None;
+        }
+        if self.route == Route::Transcribe {
+            self.route = Route::Home;
         }
     }
 
@@ -3425,22 +3507,43 @@ impl AppState {
                 }
                 self.job = Job::Idle;
                 self.last_engine = Some(engine_used);
-                let mut status = format!("engine: {}", engine_display(engine_used.as_str()));
-                if !warnings.is_empty() {
-                    status.push_str(&format!(" — {}", warnings.join("; ")));
-                }
+                let mut status = DONE_STATUS.to_string();
                 if auto && self.queue.waiting_count() > 0 {
-                    // A batch continuation reports its count, not just `engine:`.
                     let counts = self.queue.counts();
-                    status.push_str(&format!(" — {} of {} done", counts.done, counts.total()));
+                    status.push_str(&format!(", {} of {} done", counts.done, counts.total()));
+                }
+                if !warnings.is_empty() {
+                    status.push_str(&format!(". {}", warnings.join(". ")));
                 }
                 self.set_status(status, false);
                 let mut effects = Vec::new();
-                if !auto {
+                let unsaved = self.job_unsaved;
+                // Only the page that shows this very job may turn into its
+                // transcript; anywhere else the result waits behind a toast.
+                let watching = !auto && !unsaved && self.route == Route::Transcribe;
+                if watching && !self.has_unsaved_edits() {
                     effects.extend(self.open_editor((*transcript).clone()));
-                    // M15.6: the job's own word timing, current by construction.
                     let alignment = WordAlignment::from_words(&words);
                     self.on_word_alignment_loaded(transcript.id, alignment);
+                } else if unsaved {
+                    self.toast(
+                        format!("Transcribed {} for the command line", transcript.title),
+                        false,
+                        None,
+                    );
+                } else {
+                    self.toast(
+                        format!("Transcribed {}", transcript.title),
+                        false,
+                        Some(toast::ToastAction::Open(transcript.id)),
+                    );
+                    if self.route == Route::Transcribe && self.queue.waiting_count() == 0 {
+                        self.route = Route::Home;
+                    }
+                }
+                if unsaved {
+                    effects.extend(self.start_next_from_queue(true));
+                    return effects;
                 }
                 if self.jobs_are_journaled {
                     // M22A2: the durable driver wrote the transcript and its
@@ -3469,6 +3572,9 @@ impl AppState {
                 effects.extend(self.start_next_from_queue(true));
                 effects
             }
+            // SEAM: `WorkerEvent::Died` (Lane B) lands here too: job_failed()
+            // keeps the queue and offers Retry, and the bridge restarts the
+            // worker on the next job.
             WorkerEvent::Error { message, .. } => self.job_failed(message),
             // M9e (P2-2): the worker stopped the job at a stage boundary. The
             // job is gone (partial results were discarded by the pipeline).
@@ -3487,10 +3593,10 @@ impl AppState {
                 }
                 self.job = Job::Idle;
                 if self.queue.waiting_count() > 0 {
-                    self.set_status("transcription cancelled — continuing with the queue", false);
+                    self.set_status("Transcription cancelled. The next file is starting.", false);
                     self.start_next_from_queue(true)
                 } else {
-                    self.set_status("transcription cancelled", false);
+                    self.set_status("Transcription cancelled", false);
                     self.route = Route::Home;
                     Vec::new()
                 }
@@ -3507,7 +3613,7 @@ impl AppState {
         match result {
             Ok(()) => self.on_transcript_persisted(transcript),
             Err(err) => {
-                self.set_status(format!("could not save to library: {err}"), true);
+                self.set_status(format!("The transcript could not be saved: {err}"), true);
                 self.last_insert = Some(SaveOutcome {
                     transcript,
                     error: Some(err),
@@ -3522,21 +3628,21 @@ impl AppState {
     /// own transaction, so the app adopts that row through this same path
     /// instead of inserting it again.
     fn on_transcript_persisted(&mut self, transcript: Transcript) -> Vec<Effect> {
-        // Keep the engaged-engine line from `Finished` visible next to the save
-        // confirmation (M1.5 outcome reporting).
-        let engine_line = self
+        // Keep what `Finished` reported (warnings, the batch count) visible next
+        // to the save confirmation.
+        let done_line = self
             .status
             .as_ref()
-            .filter(|status| !status.error && status.text.starts_with("engine:"))
+            .filter(|status| !status.error && status.text.starts_with(DONE_STATUS))
             .map(|status| status.text.clone());
         let title = transcript.title.trim();
         let saved_line = if title.is_empty() {
-            "saved to library".to_string()
+            "Saved to your library".to_string()
         } else {
-            format!("saved to library: {title}")
+            format!("Saved to your library: {title}")
         };
-        let text = match engine_line {
-            Some(line) => format!("{line} — {saved_line}"),
+        let text = match done_line {
+            Some(line) => format!("{line}. {saved_line}"),
             None => saved_line,
         };
         self.set_status(text, false);
@@ -3651,7 +3757,7 @@ impl AppState {
         }
         // M8: switching transcripts stops the old one's playback.
         let mut effects = self.stop_playback();
-        effects.extend(self.flush_edits());
+        effects.extend(self.flush_all_edits());
         effects.push(Effect::LoadTranscript(Box::new(item)));
         effects
     }
@@ -3659,6 +3765,9 @@ impl AppState {
     /// Transcript loaded from the store.
     pub fn on_transcript_loaded(&mut self, transcript: Transcript) -> Vec<Effect> {
         let id = transcript.id;
+        if self.keeps_unsaved_editor(id) {
+            return Vec::new();
+        }
         self.editor_session = None;
         let mut effects = self.open_editor(transcript);
         // M15.7: a clicked search result asked for this transcript — park the
@@ -3678,14 +3787,17 @@ impl AppState {
         self.editor_session = info;
     }
 
-    /// Trash confirmed in the editor header (M4.5): delete the open transcript.
+    /// Deletes the open transcript: it leaves the screen now, and the library
+    /// once the Undo window has passed.
     pub fn delete_open_transcript(&mut self) -> Vec<Effect> {
         let Some(editor) = &self.editor else {
             return Vec::new();
         };
-        vec![Effect::DeleteTranscript {
-            id: editor.transcript.id,
-        }]
+        let id = editor.transcript.id;
+        let label = format!("“{}”", editor.transcript.title);
+        let effects = self.back_home();
+        self.defer_delete(toast::DeleteTarget::Transcript(id), &label, Instant::now());
+        effects
     }
 
     /// Delete executed → status + library refresh; the editor closes and the
@@ -3695,21 +3807,6 @@ impl AppState {
         // M15.7: an open search may still list rows of the deleted transcript;
         // re-running it drops them instead of leaving a dead result.
         self.search.invalidate();
-        // The title for the status line: the open editor first, else the
-        // library row (both are read before any state changes).
-        let title = self
-            .editor
-            .as_ref()
-            .filter(|editor| editor.transcript.id == id)
-            .map(|editor| editor.transcript.title.clone())
-            .or_else(|| {
-                self.library
-                    .items
-                    .iter()
-                    .find(|item| item.id == id)
-                    .map(|item| item.title.clone())
-            })
-            .unwrap_or_else(|| id.to_string());
         match result {
             Ok(()) => {
                 let mut effects = Vec::new();
@@ -3728,13 +3825,13 @@ impl AppState {
                     self.polish_undo = None;
                     self.route = Route::Home;
                 }
-                self.set_status(format!("deleted {title}"), false);
                 effects.push(Effect::RefreshLibrary);
                 effects
             }
             Err(err) => {
-                self.set_status(format!("could not delete {title}: {err}"), true);
-                Vec::new()
+                self.set_status(format!("The transcript could not be deleted: {err}"), true);
+                // Its row was hidden; it is still there.
+                vec![Effect::RefreshLibrary]
             }
         }
     }
@@ -3745,7 +3842,7 @@ impl AppState {
         self.route = Route::Home;
         self.export.open = false;
         let mut effects = self.stop_playback();
-        effects.extend(self.flush_edits());
+        effects.extend(self.flush_all_edits());
         effects
     }
 
@@ -3762,6 +3859,23 @@ impl AppState {
         }
         // M15.7: the search debounce runs with or without an open editor.
         effects.extend(self.poll_search(now));
+        effects.extend(self.tick_toasts(now));
+        if self.settings_due.is_some_and(|due| due <= now) {
+            effects.extend(self.save_settings());
+        }
+        if self
+            .status
+            .as_ref()
+            .and_then(|status| status.expires)
+            .is_some_and(|due| due <= now)
+        {
+            self.status = None;
+        }
+        if std::mem::take(&mut self.ui_prefs_changed) {
+            effects.push(Effect::SaveUiPrefs {
+                prefs: self.ui_prefs,
+            });
+        }
         let Some(editor) = &mut self.editor else {
             return effects;
         };
@@ -3799,7 +3913,10 @@ impl AppState {
         }
         // Throttle retries: the debounce clock restarts even on failure.
         editor.last_edit = Some(now);
-        effects.push(Effect::SaveEdits { updates });
+        effects.push(Effect::SaveEdits {
+            transcript: editor.transcript.id,
+            updates,
+        });
         effects
     }
 
@@ -3845,12 +3962,20 @@ impl AppState {
                 }
             }
         };
+        if !on_editor {
+            let open = self.editor.as_ref().map(|editor| editor.transcript.id);
+            self.toast(
+                "Your last edits could not be saved yet. Suramak keeps trying.",
+                true,
+                open.map(toast::ToastAction::Open),
+            );
+        }
         if dropped {
             self.set_status(
                 if translation_was_pending {
-                    "the text could not be saved — the split/merge or translation was not started"
+                    "Your text could not be saved, so the change was not made"
                 } else {
-                    "the text could not be saved — the split/merge was not applied"
+                    "Your text could not be saved, so the segments stay as they were"
                 },
                 true,
             );
@@ -3928,14 +4053,14 @@ impl AppState {
         effects.extend(self.flush_translation_edits());
         if self.export.bilingual && !self.export.format.supports_bilingual() {
             self.export.result = Some(Err(format!(
-                "{} has no bilingual variant — choose SRT, VTT or ASS",
+                "{} cannot hold a translation. Choose SRT, VTT or ASS.",
                 self.export.format.label()
             )));
             return effects;
         }
         if self.export.bilingual && !has_translation {
             self.export.result = Some(Err(
-                "no translation to include — press Translate for export first".to_string(),
+                "There is no translation yet. Press Translate first.".to_string()
             ));
             return effects;
         }
@@ -3995,10 +4120,19 @@ impl AppState {
 
     /// Result of an export write.
     pub fn on_export_done(&mut self, dest: &Path, result: Result<(), String>) {
+        self.export.running = false;
         self.export.result = Some(match result {
-            Ok(()) => Ok(format!("wrote {}", dest.display())),
-            Err(err) => Err(format!("export failed: {err}")),
+            Ok(()) => Ok(format!("Saved to {}", dest.display())),
+            Err(err) => Err(format!("The file could not be saved: {err}")),
         });
+        if matches!(self.export.result, Some(Ok(_))) {
+            self.export.open = false;
+            self.toast(
+                format!("Exported {}", file_label(dest)),
+                false,
+                Some(toast::ToastAction::Reveal(dest.to_path_buf())),
+            );
+        }
     }
 
     // ---- M15.3: structural edits -------------------------------------------
@@ -4009,6 +4143,7 @@ impl AppState {
         if let Some(editor) = self.editor.as_mut() {
             editor.edit(idx, text, now);
         }
+        self.text_revision = self.text_revision.wrapping_add(1);
         self.export.preview = None;
     }
 
@@ -4104,10 +4239,10 @@ impl AppState {
         };
         let id = editor.transcript.id;
         let Some((kind, snapshot)) = self.segment_history.next_undo() else {
-            self.set_status("nothing to undo", false);
+            self.set_status("There is no split or join to undo", false);
             return Vec::new();
         };
-        self.set_status(format!("undoing the last {kind}"), false);
+        self.set_status(format!("Undoing the last {kind}…"), false);
         vec![Effect::RestoreSegments {
             transcript: id,
             rows: snapshot.before,
@@ -4122,10 +4257,10 @@ impl AppState {
         };
         let id = editor.transcript.id;
         let Some((kind, snapshot)) = self.segment_history.next_redo() else {
-            self.set_status("nothing to redo", false);
+            self.set_status("There is no split or join to redo", false);
             return Vec::new();
         };
-        self.set_status(format!("redoing the {kind}"), false);
+        self.set_status(format!("Redoing the {kind}…"), false);
         vec![Effect::RestoreSegments {
             transcript: id,
             rows: snapshot.after,
@@ -4151,18 +4286,20 @@ impl AppState {
             self.segment_history.push(kind, snapshot);
             if let Some(editor) = self.editor.as_mut() {
                 editor.on_segments_changed(transcript);
+                self.text_revision = self.text_revision.wrapping_add(1);
             }
             self.export.preview = None;
             self.set_status(
                 format!(
-                    "{kind} applied — {} (⌘Z undoes it)",
+                    "The transcript now has {}. {} undoes it.",
                     count_noun(
                         self.editor
                             .as_ref()
                             .map(|editor| editor.transcript.segments.len())
                             .unwrap_or(0),
                         "segment"
-                    )
+                    ),
+                    keymap::shown(egui::Key::Z, false)
                 ),
                 false,
             );
@@ -4171,7 +4308,7 @@ impl AppState {
 
     /// A structural edit was refused: nothing changed, and the log stays put.
     pub fn on_segment_edit_failed(&mut self, message: String) {
-        self.set_status(format!("segment edit refused: {message}"), true);
+        self.set_status(format!("That was not possible: {message}"), true);
     }
 
     /// An undo/redo row set was written: move the log cursor and adopt the rows.
@@ -4187,17 +4324,19 @@ impl AppState {
         if let Some(editor) = self.editor.as_mut() {
             if editor.transcript.id == transcript.id {
                 editor.on_segments_changed(transcript);
+                self.text_revision = self.text_revision.wrapping_add(1);
             }
         }
         self.export.preview = None;
         let remaining = self.segment_history.depth();
         self.set_status(
             format!(
-                "{} — {remaining} of {UNDO_DEPTH} undo steps left",
+                "{}. {} left to undo.",
                 match step {
-                    HistoryStep::Undo => "undone",
-                    HistoryStep::Redo => "redone",
-                }
+                    HistoryStep::Undo => "Undone",
+                    HistoryStep::Redo => "Redone",
+                },
+                count_noun(remaining, "step")
             ),
             false,
         );
@@ -4209,9 +4348,9 @@ impl AppState {
             Ok(()) => {
                 self.text_settings = settings;
                 self.export.preview = None;
-                self.set_status("text rules saved", false);
+                self.set_status("Your word list is saved", false);
             }
-            Err(err) => self.set_status(format!("text rules not saved: {err}"), true),
+            Err(err) => self.set_status(format!("Your word list could not be saved: {err}"), true),
         }
     }
 
@@ -4292,7 +4431,10 @@ impl AppState {
             return Vec::new();
         }
         editor.last_edit = Some(Instant::now());
-        vec![Effect::SaveEdits { updates }]
+        vec![Effect::SaveEdits {
+            transcript: editor.transcript.id,
+            updates,
+        }]
     }
 
     /// M15.8: flushes an edited derived column immediately (same call sites as
@@ -4336,6 +4478,9 @@ impl AppState {
         self.quote_card.saving = false;
         self.waveform_zoom = (0.0, 1.0);
         self.boundary_drag = None;
+        self.transcript_view.reset();
+        self.find.open = false;
+        self.text_revision = self.text_revision.wrapping_add(1);
         self.library.selected = self.library.items.iter().position(|t| t.id == id);
         self.editor = Some(Editor::open(transcript));
         // A pending polish review (or one-step undo) belongs to the transcript
@@ -4373,19 +4518,28 @@ impl AppState {
         // M9b: the strip's envelope is decoded once per source load, off the UI
         // thread. A source with no audio starts no job — the strip draws the
         // flat baseline instead (never fake data).
-        self.peaks = EditorPeaks::default();
         let mut effects = Vec::new();
         if cancel_running {
             effects.push(Effect::CancelTranslation);
         }
-        if let Some(path) = self.playback.ready_path().map(Path::to_path_buf) {
-            self.peaks.transcript = Some(id);
-            effects.push(Effect::LoadPeaks {
-                transcript: id,
-                path,
-            });
-        }
+        effects.extend(self.begin_peaks());
         effects
+    }
+
+    /// Asks for the waveform of the open transcript's audio, when it has any.
+    fn begin_peaks(&mut self) -> Vec<Effect> {
+        self.peaks = EditorPeaks::default();
+        let Some(id) = self.editor.as_ref().map(|editor| editor.transcript.id) else {
+            return Vec::new();
+        };
+        let Some(path) = self.playback.ready_path().map(Path::to_path_buf) else {
+            return Vec::new();
+        };
+        self.peaks.transcript = Some(id);
+        vec![Effect::LoadPeaks {
+            transcript: id,
+            path,
+        }]
     }
 }
 
@@ -4418,7 +4572,7 @@ pub fn resolve_model_path(settings_model_id: &str, models_dir: &Path) -> Result<
         }
     }
     Err(format!(
-        "no model installed in {} — run `suramak-cli models download <id>`",
+        "no speech model is installed (looked in {}) — open Models to download one",
         models_dir.display()
     ))
 }
@@ -4674,7 +4828,9 @@ mod tests {
         assert_eq!(state.last_insert.as_ref().unwrap().error, None);
         let status = state.status.as_ref().unwrap();
         assert!(
-            status.text.starts_with("engine: CPU — saved to library:"),
+            status
+                .text
+                .starts_with("Transcribed. Saved to your library:"),
             "unexpected status: {}",
             status.text
         );
@@ -4758,7 +4914,7 @@ mod tests {
     fn import_from_field_validates_and_trims() {
         let mut state = AppState::new();
         assert!(state.import_from_field().is_empty());
-        assert_eq!(state.home.error.as_deref(), Some("enter a file path first"));
+        assert_eq!(state.home.error.as_deref(), Some("Enter a file path first"));
 
         let path = temp_wav("field");
         state.home.path_field = format!("  {}  ", path.display());
@@ -4785,7 +4941,7 @@ mod tests {
         );
         let effects = state.tick(t0 + AUTOSAVE_DEBOUNCE);
         match effects.as_slice() {
-            [Effect::SaveEdits { updates }] => {
+            [Effect::SaveEdits { updates, .. }] => {
                 assert_eq!(updates, &[(0, "edited".to_string())]);
             }
             other => panic!("expected one save, got {other:?}"),
@@ -4817,7 +4973,7 @@ mod tests {
         assert!(state.tick(t0 + Duration::from_millis(1000)).is_empty());
         let effects = state.tick(t0 + Duration::from_millis(1600));
         match effects.as_slice() {
-            [Effect::SaveEdits { updates }] => {
+            [Effect::SaveEdits { updates, .. }] => {
                 assert_eq!(updates, &[(0, "one-b".to_string()), (1, "two".to_string())]);
             }
             other => panic!("expected one coalesced save, got {other:?}"),
@@ -4829,8 +4985,54 @@ mod tests {
         assert!(!editor.dirty);
         assert_eq!(editor.last_saved, Some(at));
         assert_eq!(editor.transcript.segments[0].text, "one-b");
-        assert_eq!(editor.save_state(), "saved");
         assert!(!state.busy());
+    }
+
+    /// The text field writes into the buffer before `edit` hears about it, so
+    /// the change is only visible against the stored text.
+    #[test]
+    fn typing_marks_the_translation_as_out_of_date() {
+        let mut state = AppState::new();
+        state.on_transcript_loaded(transcript("typed.wav"));
+        let editor = state.editor.as_mut().unwrap();
+        let record = |text: &str| TranslationRecord {
+            text: text.to_string(),
+            model: "test".to_string(),
+            translated_at: "2026-10-14T09:00:00Z".to_string(),
+            source_ids: vec![0],
+            stale: false,
+        };
+        editor.translation_meta[0] = Some(record("satu"));
+        editor.translations[0] = "satu".to_string();
+        editor.buffers[0] = "typed by the field".to_string();
+        editor.edit(0, "typed by the field".to_string(), Instant::now());
+        assert!(editor.translation_meta[0].as_ref().unwrap().stale);
+    }
+
+    /// Typed translations are saved by themselves, like the transcript is.
+    #[test]
+    fn a_typed_translation_is_saved() {
+        let mut state = AppState::new();
+        state.on_transcript_loaded(transcript("translated.wav"));
+        let editor = state.editor.as_mut().unwrap();
+        editor.translation_meta[0] = Some(TranslationRecord {
+            text: "satu".to_string(),
+            model: "test".to_string(),
+            translated_at: "2026-10-14T09:00:00Z".to_string(),
+            source_ids: vec![0],
+            stale: false,
+        });
+        let now = Instant::now();
+        editor.translations[0] = "satu dua".to_string();
+        editor.edit_translation(0, "satu dua".to_string(), now);
+        assert!(editor.translation_dirty);
+        let effects = state.tick(now + AUTOSAVE_DEBOUNCE);
+        assert!(
+            effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::SaveTranslations { .. })),
+            "{effects:?}"
+        );
     }
 
     #[test]
@@ -4849,7 +5051,7 @@ mod tests {
         state.on_edits_saved(save_at, Err("database is locked".to_string()));
         let editor = state.editor.as_ref().unwrap();
         assert!(editor.dirty, "a failed save must keep the buffer dirty");
-        assert_eq!(editor.save_state(), "save failed — retrying");
+        assert!(editor.save_error.is_some());
         // …and the retry waits for a fresh debounce window.
         assert!(state.tick(save_at + Duration::from_millis(500)).is_empty());
         assert_eq!(state.tick(save_at + AUTOSAVE_DEBOUNCE).len(), 1);
@@ -4913,6 +5115,7 @@ mod tests {
             "flush first"
         );
         assert!(matches!(effects[1], Effect::LoadTranscript(_)), "then load");
+        state.on_edits_saved(Instant::now(), Ok(()));
 
         state.on_transcript_loaded(other.clone());
         assert_eq!(state.route, Route::Editor);
@@ -5043,7 +5246,7 @@ mod tests {
             std::env::temp_dir().join(format!("suramak-ui-empty-models-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let err = resolve_model_path("turbo-q5-0", &dir).unwrap_err();
-        assert!(err.contains("no model installed"), "unexpected: {err}");
+        assert!(err.contains("open Models"), "unexpected: {err}");
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -5140,7 +5343,6 @@ mod tests {
         match &state.record {
             RecordState::Recording(rec) => {
                 assert_eq!(rec.device.as_deref(), Some("MacBook Microphone"));
-                assert_eq!(rec.waveform, vec![0.4, 0.6]);
                 assert!((rec.rms - 0.6).abs() < 1e-6);
                 assert_eq!(rec.elapsed, Duration::from_millis(7_300));
                 assert_eq!(format_elapsed(rec.elapsed), "00:00:07");
@@ -5335,19 +5537,6 @@ mod tests {
         assert!(state.begin_import(temp_wav("import")).is_empty());
         assert!(state.select_library(0).is_empty());
         assert_eq!(state.route, Route::Record);
-
-        // The waveform is a rolling window of RECORD_WAVEFORM_BARS samples.
-        for i in 0..(RECORD_WAVEFORM_BARS + 10) {
-            state.record_sample(i as f32 / 200.0);
-        }
-        match &state.record {
-            RecordState::Recording(rec) => {
-                assert_eq!(rec.waveform.len(), RECORD_WAVEFORM_BARS);
-                assert!((rec.rms - (RECORD_WAVEFORM_BARS as f32 + 9.0) / 200.0).abs() < 1e-6);
-                assert_eq!(rec.waveform[0], 10.0 / 200.0, "oldest samples dropped");
-            }
-            other => panic!("expected a recording, got {other:?}"),
-        }
     }
 
     #[test]
@@ -5459,7 +5648,10 @@ mod tests {
         assert!(state.toggle_record(Instant::now(), "d").is_empty());
         let status = state.status.as_ref().unwrap();
         assert!(!status.error);
-        assert_eq!(status.text, "recording is disabled while a job is running");
+        assert_eq!(
+            status.text,
+            "Recording is not possible while a file is being transcribed"
+        );
         assert!(matches!(state.record, RecordState::Idle));
 
         // Without capture compiled in the control is dead too (Linux default).
@@ -5640,7 +5832,7 @@ mod tests {
             .unwrap()
             .as_ref()
             .unwrap()
-            .contains("removed 1 file"));
+            .contains("deleted from this computer"));
 
         // Set default → effect; the marker refresh follows.
         let effects = state.set_default_model("tiny");
@@ -5650,14 +5842,10 @@ mod tests {
         ));
         let effects = state.on_default_set("tiny", Ok(()));
         assert!(matches!(effects.as_slice(), [Effect::RefreshModels]));
-        assert!(state
-            .model_manager
-            .status
-            .as_ref()
-            .unwrap()
-            .as_ref()
-            .unwrap()
-            .contains("default"));
+        assert_eq!(
+            state.model_manager.status,
+            Some(Ok("Suramak now uses Tiny".to_string()))
+        );
     }
 
     // ---- M4.5: transcript delete --------------------------------------------
@@ -5670,26 +5858,27 @@ mod tests {
         state.on_transcript_loaded(open.clone());
         state.on_library_loaded(vec![open], None);
         assert_eq!(state.route, Route::Editor);
-        assert!(
-            !state.editor.as_ref().unwrap().confirm_delete,
-            "a freshly opened editor is not armed"
-        );
 
-        // Trash confirmed → the delete effect carries the open transcript's id.
-        let effects = state.delete_open_transcript();
-        match effects.as_slice() {
-            [Effect::DeleteTranscript { id: effect_id }] => assert_eq!(*effect_id, id),
-            other => panic!("expected a delete effect, got {other:?}"),
-        }
+        // Deleting goes Home at once; the store is asked when Undo has passed.
+        assert!(!state
+            .delete_open_transcript()
+            .iter()
+            .any(|effect| matches!(effect, Effect::DeleteTranscript { .. })));
+        assert_eq!(state.route, Route::Home);
+        let effects = state.tick(Instant::now() + toast::UNDO_WINDOW + Duration::from_secs(1));
+        assert!(
+            effects.iter().any(
+                |effect| matches!(effect, Effect::DeleteTranscript { id: gone } if *gone == id)
+            ),
+            "{effects:?}"
+        );
+        assert!(state.library.items.is_empty(), "the row does not come back");
 
         // The runtime answers Ok: Home + status + a library refresh.
         let effects = state.on_transcript_deleted(id, Ok(()));
         assert!(matches!(effects.as_slice(), [Effect::RefreshLibrary]));
         assert!(state.editor.is_none());
         assert_eq!(state.route, Route::Home);
-        let status = state.status.as_ref().unwrap();
-        assert!(!status.error);
-        assert_eq!(status.text, "deleted trash.wav");
 
         // The refreshed list no longer holds the row (the sidebar row is gone).
         state.on_library_loaded(Vec::new(), None);
@@ -5709,7 +5898,6 @@ mod tests {
         assert!(matches!(effects.as_slice(), [Effect::RefreshLibrary]));
         assert_eq!(state.route, Route::Editor, "the open transcript stays open");
         assert_eq!(state.editor.as_ref().unwrap().transcript.id, open.id);
-        assert_eq!(state.status.as_ref().unwrap().text, "deleted other.wav");
     }
 
     #[test]
@@ -5719,12 +5907,14 @@ mod tests {
         state.on_transcript_loaded(open.clone());
 
         let effects = state.on_transcript_deleted(open.id, Err("database is locked".to_string()));
-        assert!(effects.is_empty());
+        assert!(
+            matches!(effects.as_slice(), [Effect::RefreshLibrary]),
+            "its row comes back: {effects:?}"
+        );
         assert_eq!(state.route, Route::Editor, "no navigation on failure");
         assert!(state.editor.is_some());
         let status = state.status.as_ref().unwrap();
         assert!(status.error);
-        assert!(status.text.contains("could not delete"), "{}", status.text);
         assert!(
             status.text.contains("database is locked"),
             "{}",
@@ -6398,35 +6588,13 @@ mod tests {
         state.on_library_loaded(vec![a.clone(), c.clone()], None);
         assert_eq!(state.library.leaving.len(), 1);
         assert!(state.library.arrivals.is_empty(), "no new rows");
-        let slots = list_slots(&state.library, None);
+        let slots = list_slots(&state.library);
         // a(0) → b-leaving(1) → c(1): the ghost keeps its slot while the live
         // row that took the index follows it, so c slides up as b collapses.
         assert_eq!(slots.len(), 3);
         assert_eq!(slots[0], ListSlot::Live(0));
         assert_eq!(slots[1], ListSlot::Leaving(0));
         assert_eq!(slots[2], ListSlot::Live(1));
-        // The home recents cap applies to live rows and to ghosts that were
-        // visible within it: cap 2 keeps the ghost (old index 1 < 2), cap 1
-        // drops it (it lived beyond the visible rows).
-        assert_eq!(list_slots(&state.library, Some(2)).len(), 3);
-        assert_eq!(list_slots(&state.library, Some(1)).len(), 1);
-    }
-
-    // ---- M9c: settings confirm ----------------------------------------------
-
-    #[test]
-    fn a_successful_settings_save_arms_the_applied_confirm() {
-        let mut state = AppState::new();
-        assert!(state.settings_form.applied_at.is_none());
-        state.on_settings_saved(Ok("settings saved".to_string()));
-        assert!(
-            state.settings_form.applied_at.is_some(),
-            "Ok arms the one-shot confirm pulse"
-        );
-        // A failed save never arms it (the error line is the message).
-        let mut failed = AppState::new();
-        failed.on_settings_saved(Err("disk full".to_string()));
-        assert!(failed.settings_form.applied_at.is_none());
     }
 
     #[test]
@@ -6491,7 +6659,7 @@ mod tests {
         assert!(state.busy(), "a live recording keeps the tick alive");
         match &state.record {
             RecordState::Recording(rec) => {
-                assert_eq!(rec.waveform.len(), RECORD_WAVEFORM_BARS);
+                assert!(rec.meter.fraction() > 0.0);
                 assert_eq!(rec.sources.len(), 2);
                 assert_eq!(rec.provisional.len(), 3);
                 assert_eq!(rec.provisional_arrivals.len(), 3);
@@ -6612,7 +6780,7 @@ mod tests {
         assert!(matches!(state.job, Job::Idle));
         assert_eq!(state.route, Route::Home, "cancel lands on Home");
         let status = state.status.as_ref().expect("a status line");
-        assert_eq!(status.text, "transcription cancelled");
+        assert_eq!(status.text, "Transcription cancelled");
         assert!(!status.error);
         assert!(!state.busy());
     }
@@ -6666,7 +6834,7 @@ mod tests {
         assert!(
             status
                 .text
-                .starts_with("resuming the recording saved at quit"),
+                .starts_with("Transcribing the recording from last time"),
             "unexpected status: {}",
             status.text
         );
@@ -6803,7 +6971,7 @@ mod tests {
         );
         assert_eq!(
             state.status.as_ref().map(|status| status.text.as_str()),
-            Some("the text could not be saved — the split/merge was not applied")
+            Some("Your text could not be saved, so the segments stay as they were")
         );
     }
 
@@ -6911,7 +7079,7 @@ mod tests {
         assert!(effects.is_empty());
         assert_eq!(
             state.status.as_ref().map(|status| status.text.as_str()),
-            Some("nothing to undo")
+            Some("There is no split or join to undo")
         );
     }
 
@@ -7145,7 +7313,7 @@ mod tests {
             .unwrap()
             .as_ref()
             .unwrap_err()
-            .contains("no bilingual variant"));
+            .contains("cannot hold a translation"));
     }
 
     // ---- M16.1: the bounded queue ------------------------------------------
@@ -7211,7 +7379,7 @@ mod tests {
             .as_ref()
             .unwrap()
             .text
-            .contains("removed cancel-queued.wav"));
+            .contains("Removed cancel-queued.wav"));
     }
 
     #[test]
@@ -7339,11 +7507,9 @@ mod tests {
     }
 
     #[test]
-    fn importing_a_batch_of_missing_files_starts_nothing() {
+    fn importing_only_missing_files_starts_nothing() {
         let mut state = AppState::new();
-        let existing = temp_wav("batch-ok");
-        let effects =
-            state.begin_imports(vec![existing, PathBuf::from("/definitely/not/here.wav")]);
+        let effects = state.begin_imports(vec![PathBuf::from("/definitely/not/here.wav")]);
         assert!(effects.is_empty());
         assert!(state.queue.is_empty());
         assert!(state.home.error.as_deref().unwrap().contains("not found"));
@@ -7673,25 +7839,8 @@ mod tests {
     // ---- M28: record first, transcribe later (desktop) ----------------------
 
     #[test]
-    fn first_run_chooser_and_saved_for_later_flow() {
+    fn a_saved_for_later_recording_waits_in_the_sidebar() {
         let mut state = AppState::new();
-        assert_eq!(state.first_run_prompt, None);
-        state.open_first_run(AfterRecording::TranscribeNow);
-        assert_eq!(state.first_run_prompt, Some(AfterRecording::TranscribeNow));
-
-        let effects = state.complete_first_run(AfterRecording::SaveForLater);
-        assert_eq!(state.first_run_prompt, None);
-        assert_eq!(state.after_recording, AfterRecording::SaveForLater);
-        assert_eq!(
-            state.settings_form.after_recording,
-            AfterRecording::SaveForLater
-        );
-        assert!(matches!(
-            effects.as_slice(),
-            [Effect::CompleteFirstRun {
-                after_recording: AfterRecording::SaveForLater
-            }]
-        ));
 
         // Stopping in SaveForLater returns to Home with no SubmitJob.
         state.on_recording_saved_for_later("Interview");
@@ -7744,5 +7893,79 @@ mod tests {
             Effect::MarkPendingTranscribed { id, transcript_id }
                 if *id == rec_id && *transcript_id == tid
         )));
+    }
+
+    /// A character the bundled faces lack is drawn as an empty box, or not at
+    /// all. macOS chords are spelled only on macOS, where the system face has
+    /// them.
+    #[test]
+    fn every_symbol_in_the_copy_has_a_glyph() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        let _ = ctx.run(egui::RawInput::default(), |_| {});
+        let mut missing = std::collections::BTreeSet::new();
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/desktop/app");
+        for entry in std::fs::read_dir(dir).expect("source dir").flatten() {
+            let text = std::fs::read_to_string(entry.path()).unwrap_or_default();
+            let shipped = text.split("#[cfg(test)]\nmod ").next().unwrap_or_default();
+            for line in shipped.lines() {
+                let line = line.trim_start();
+                if line.starts_with("//") || !line.contains('"') {
+                    continue;
+                }
+                let line = line.split(" // ").next().unwrap_or_default();
+                for symbol in line.chars().filter(|c| !c.is_ascii()) {
+                    if "⌘⇧⌃⌥⌫".contains(symbol) {
+                        continue;
+                    }
+                    let font = suramak_ui::deck::type_scale::desktop::body();
+                    if !ctx.fonts_mut(|fonts| fonts.has_glyph(&font, symbol)) {
+                        missing.insert((symbol, entry.file_name()));
+                    }
+                }
+            }
+        }
+        assert!(missing.is_empty(), "{missing:?}");
+    }
+
+    /// Sizes come from the seven styles in `type_scale::desktop`, so a new view
+    /// cannot bring a size of its own.
+    #[test]
+    fn no_view_sets_its_own_font_size() {
+        fn sources(dir: &Path, found: &mut Vec<PathBuf>) {
+            for entry in std::fs::read_dir(dir).expect("source dir").flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    sources(&path, found);
+                } else if path.extension().is_some_and(|ext| ext == "rs") {
+                    found.push(path);
+                }
+            }
+        }
+        let mut files = Vec::new();
+        sources(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("src/desktop/app"),
+            &mut files,
+        );
+        let mut raw = Vec::new();
+        for file in files {
+            let text = std::fs::read_to_string(&file).expect("source");
+            // Split so that this test does not find itself.
+            for pattern in [
+                concat!("FontId", "::new("),
+                concat!("FontId", "::monospace("),
+                concat!("FontId", "::proportional("),
+                concat!(".", "size("),
+            ] {
+                for (at, _) in text.match_indices(pattern) {
+                    let argument = text[at + pattern.len()..].trim_start();
+                    if argument.starts_with(|c: char| c.is_ascii_digit()) {
+                        let line = text[..at].lines().count();
+                        raw.push(format!("{}:{line}", file.display()));
+                    }
+                }
+            }
+        }
+        assert!(raw.is_empty(), "{raw:#?}");
     }
 }

@@ -1,34 +1,30 @@
-//! Sidebar: the library list bound to the real store (replaces the M1
-//! placeholder rows). Selecting a recording loads it into the editor.
+//! The sidebar: search, what is in progress, saved recordings, and the
+//! transcripts grouped by local day.
 //!
-//! M15.7: the same panel carries the library search — a field above the list,
-//! and, while it has a query, ranked hits with the segment's start and a
-//! snippet instead of the recording list. Clicking a hit opens the transcript
-//! and parks the playhead at that segment (the seek is the editor's existing
-//! playback state, not a second one). No new screen is involved.
+//! While the search field has a query, ranked hits replace the lists; a hit
+//! opens its transcript at that segment.
 //!
-//! M9a: the selected and hovered states are distinct (critique: they shared one
-//! fill) — selected carries the accent tint, hover the quiet wash — and the
-//! two crossfade with the fast token.
-//!
-//! M9c list motion: a row that appears after the first load fades + rises in
-//! once (insert ease, base token); a row that leaves the list (delete, or a
-//! refresh that drops it) is drawn while its height collapses and it fades out
-//! in place (remove ease) — the rows below slide up as it shrinks. Both
-//! animations END; the bookkeeping is pruned once the token elapsed.
+//! A row that arrives fades and rises once; a row that leaves collapses in
+//! place. Both end, and their bookkeeping is pruned.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use egui::{pos2, vec2, Align2, Color32, CornerRadius, FontFamily, FontId, Rect};
+use chrono::{Datelike, NaiveDate};
+use egui::{pos2, vec2, Align2, Color32, CornerRadius, FontId, Rect};
+use suramak_core::store::PendingRecordingStatus;
+use suramak_ui::deck::icons::{self, Icon};
+use suramak_ui::deck::type_scale::desktop as ty;
 
+use crate::app::controls::{self, Tier};
 use crate::motion::{self, Motion};
 use crate::theme::Tokens;
 
 use super::search::fmt_timestamp;
+use super::toast::DeleteTarget;
 use super::views::{arriving_caption, truncated_galley};
-use super::{AppState, Effect, LibraryState};
+use super::{menu, AppState, Effect, Job, LibraryState, RecordState};
 
-/// One drawable slot of a library list (sidebar or home recents).
+/// One drawable slot of the library list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ListSlot {
     /// A live row, by its index into `LibraryState::items`.
@@ -37,21 +33,309 @@ pub enum ListSlot {
     Leaving(usize),
 }
 
-/// The draw order of a library list: live rows (capped when `cap` is set) and
-/// leaving rows merged by their old index — a leaving row keeps its place and
+/// The draw order of the library list: live rows and leaving rows merged by their old index — a leaving row keeps its place and
 /// collapses in situ, so the rows below slide up as its height shrinks.
-pub fn list_slots(state: &LibraryState, cap: Option<usize>) -> Vec<ListSlot> {
-    let live_count = cap.map_or(state.items.len(), |cap| cap.min(state.items.len()));
-    let mut slots: Vec<(usize, u8, ListSlot)> = (0..live_count)
+pub fn list_slots(state: &LibraryState) -> Vec<ListSlot> {
+    let mut slots: Vec<(usize, u8, ListSlot)> = (0..state.items.len())
         .map(|index| (index, 1, ListSlot::Live(index)))
         .collect();
     for (index, row) in state.leaving.iter().enumerate() {
-        if cap.is_none_or(|cap| row.index < cap) {
-            slots.push((row.index, 0, ListSlot::Leaving(index)));
-        }
+        slots.push((row.index, 0, ListSlot::Leaving(index)));
     }
     slots.sort_by_key(|(index, rank, _)| (*index, *rank));
     slots.into_iter().map(|(_, _, slot)| slot).collect()
+}
+
+/// The heading a day's transcripts stand under.
+pub fn day_label(day: NaiveDate, today: NaiveDate) -> String {
+    match (today - day).num_days() {
+        0 => "Today".to_owned(),
+        1 => "Yesterday".to_owned(),
+        2..=6 => day.format("%A").to_string(),
+        _ if day.year() == today.year() => day.format("%-d %B").to_string(),
+        _ => day.format("%-d %B %Y").to_string(),
+    }
+}
+
+/// What an in-progress row opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Opens {
+    Jobs,
+    Models,
+    Recording,
+}
+
+/// One line of work that is not finished.
+struct Unfinished {
+    title: String,
+    detail: String,
+    fraction: Option<f32>,
+    opens: Opens,
+}
+
+/// How many waiting files are listed by name.
+const WAITING_SHOWN: usize = 3;
+
+fn unfinished(state: &AppState) -> Vec<Unfinished> {
+    let mut rows = Vec::new();
+    if let RecordState::Recording(recording) = &state.record {
+        rows.push(Unfinished {
+            title: recording.title.clone(),
+            detail: if recording.stopping {
+                "Saving…".to_owned()
+            } else {
+                "Recording".to_owned()
+            },
+            fraction: None,
+            opens: Opens::Recording,
+        });
+    }
+    if state.first_model_is_coming() || !state.waiting_for_model().is_empty() {
+        let percent = state.model_manager.download.percent();
+        rows.push(Unfinished {
+            title: "Speech model".to_owned(),
+            detail: percent.map_or_else(|| "Not downloaded".to_owned(), |pct| format!("{pct}%")),
+            fraction: percent.map(|pct| f32::from(pct) / 100.0),
+            opens: Opens::Models,
+        });
+    }
+    if let Job::Running(run) = &state.job {
+        let progress = run.progress(Instant::now());
+        rows.push(Unfinished {
+            title: super::file_label(&run.input),
+            detail: progress.label,
+            fraction: Some(progress.fraction),
+            opens: Opens::Jobs,
+        });
+    }
+    let waiting: Vec<String> = state
+        .queue_rows()
+        .iter()
+        .map(|item| item.name())
+        .chain(
+            state
+                .waiting_for_model()
+                .iter()
+                .map(|path| super::file_label(path)),
+        )
+        .collect();
+    let more = waiting.len().saturating_sub(WAITING_SHOWN);
+    for name in waiting.into_iter().take(WAITING_SHOWN) {
+        rows.push(Unfinished {
+            title: name,
+            detail: "Waiting".to_owned(),
+            fraction: None,
+            opens: Opens::Jobs,
+        });
+    }
+    if more > 0 {
+        rows.push(Unfinished {
+            title: format!("{more} more waiting"),
+            detail: String::new(),
+            fraction: None,
+            opens: Opens::Jobs,
+        });
+    }
+    rows
+}
+
+/// Lists the running and waiting work under a heading. Draws nothing, and
+/// returns false, when there is none.
+pub fn in_progress(
+    ui: &mut egui::Ui,
+    tokens: &Tokens,
+    state: &mut AppState,
+    effects: &mut Vec<Effect>,
+    inset: f32,
+) -> bool {
+    let rows = unfinished(state);
+    if rows.is_empty() {
+        return false;
+    }
+    heading(ui, tokens, "In progress", inset);
+    let mut open = None;
+    for (index, row) in rows.iter().enumerate() {
+        let (slot, response) =
+            ui.allocate_exact_size(vec2(ui.available_width(), 38.0), egui::Sense::click());
+        let rect = slot.shrink2(vec2((inset - 8.0).max(0.0), 1.0));
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::WidgetType::Button,
+                true,
+                format!("{}, {}", row.title, row.detail),
+            )
+        });
+        row_backdrop(ui, tokens, rect, &response, false);
+        let painter = ui.painter();
+        let detail = painter.text(
+            pos2(rect.right() - 8.0, rect.top() + 14.0),
+            Align2::RIGHT_CENTER,
+            &row.detail,
+            ty::meta(),
+            tokens.ink_soft,
+        );
+        let left = rect.left() + 8.0;
+        let title = super::elided_galley(
+            painter,
+            &row.title,
+            ty::body(),
+            tokens.ink,
+            detail.left() - 8.0 - left,
+        );
+        painter.galley(
+            pos2(left, rect.top() + 14.0 - title.size().y / 2.0),
+            title,
+            tokens.ink,
+        );
+        if let Some(fraction) = row.fraction {
+            let bar = Rect::from_min_max(
+                pos2(left, rect.bottom() - 9.0),
+                pos2(rect.right() - 8.0, rect.bottom() - 5.0),
+            );
+            super::views::paint_bar(painter, tokens, bar, fraction);
+        }
+        if response.clicked() {
+            open = Some(rows[index].opens);
+        }
+    }
+    if matches!(&state.job, Job::Running(run) if run.progress(Instant::now()).animating) {
+        ui.ctx().request_repaint_after(Duration::from_millis(500));
+    }
+    match open {
+        Some(Opens::Jobs) => effects.extend(state.open_progress()),
+        Some(Opens::Models) => effects.extend(state.open_models()),
+        Some(Opens::Recording) => state.route = super::Route::Record,
+        None => {}
+    }
+    ui.add_space(tokens.space.s);
+    true
+}
+
+fn heading(ui: &mut egui::Ui, tokens: &Tokens, text: &str, inset: f32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), egui::Sense::hover());
+    ui.painter().text(
+        pos2(rect.left() + inset, rect.bottom() - 6.0),
+        Align2::LEFT_BOTTOM,
+        text,
+        ty::label(),
+        tokens.ink_soft,
+    );
+}
+
+/// The hover wash, the selected tint and the focus ring every row shares.
+fn row_backdrop(
+    ui: &egui::Ui,
+    tokens: &Tokens,
+    rect: Rect,
+    response: &egui::Response,
+    selected: bool,
+) {
+    let radius = CornerRadius::same(tokens.radius.row);
+    if selected {
+        ui.painter().rect_filled(rect, radius, tokens.accent_tint);
+    } else if response.hovered() {
+        ui.painter().rect_filled(rect, radius, tokens.surface_hover);
+    }
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            rect,
+            radius,
+            egui::Stroke::new(tokens.stroke.focus, tokens.accent),
+            egui::StrokeKind::Inside,
+        );
+    }
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+}
+
+/// The narrow window's navigation: one column of symbols.
+pub fn rail(
+    ui: &mut egui::Ui,
+    tokens: &Tokens,
+    motion: &Motion,
+    state: &mut AppState,
+    effects: &mut Vec<Effect>,
+) {
+    use super::Route;
+    let _ = motion;
+    let rect = ui.max_rect();
+    let mut y = rect.top() + 12.0;
+    let entry = |ui: &mut egui::Ui, y: f32, icon: Icon, label: &str, active: bool| {
+        let slot = Rect::from_center_size(pos2(rect.center().x, y + 20.0), vec2(40.0, 40.0));
+        let response = ui.interact(
+            slot,
+            egui::Id::new(("suramak-rail", label)),
+            egui::Sense::click(),
+        );
+        response.widget_info(|| {
+            egui::WidgetInfo::selected(egui::WidgetType::Button, true, active, label)
+        });
+        row_backdrop(ui, tokens, slot, &response, active);
+        let ink = if active {
+            tokens.accent_ink
+        } else {
+            tokens.ink_soft
+        };
+        icons::paint(ui.painter(), slot, icon, 18.0, ink);
+        response.on_hover_text(label).clicked()
+    };
+    if entry(
+        ui,
+        y,
+        Icon::ImportWave,
+        "New transcription",
+        state.route == Route::Home,
+    ) {
+        effects.extend(state.back_home());
+    }
+    y += 44.0;
+    if entry(ui, y, Icon::Search, "Library and search", state.drawer_open) {
+        state.drawer_open = !state.drawer_open;
+    }
+    let work = unfinished(state);
+    if !work.is_empty() {
+        y += 44.0;
+        let label = match work.iter().find_map(|row| row.fraction) {
+            Some(fraction) => format!("In progress, {}%", (fraction * 100.0).round() as u8),
+            None => "In progress".to_owned(),
+        };
+        if entry(
+            ui,
+            y,
+            Icon::Download,
+            "In progress",
+            state.route == Route::Transcribe,
+        ) {
+            effects.extend(state.open_progress());
+        }
+        ui.painter().text(
+            pos2(rect.center().x, y + 46.0),
+            Align2::CENTER_CENTER,
+            label.rsplit(", ").next().unwrap_or_default(),
+            ty::meta(),
+            tokens.ink_soft,
+        );
+    }
+    let bottom = rect.bottom() - 12.0;
+    if entry(
+        ui,
+        bottom - 84.0,
+        Icon::Speaker,
+        "Models",
+        state.route == Route::Models,
+    ) {
+        effects.extend(state.open_models());
+    }
+    if entry(
+        ui,
+        bottom - 40.0,
+        Icon::Gear,
+        "Settings",
+        state.route == Route::Settings,
+    ) {
+        effects.extend(state.open_settings());
+    }
 }
 
 pub fn ui(
@@ -98,12 +382,12 @@ pub fn ui(
             };
             ui.label(
                 egui::RichText::new(watch.line())
-                    .font(FontId::new(11.0, FontFamily::Proportional))
+                    .font(ty::meta())
                     .color(ink),
             );
             ui.label(
                 egui::RichText::new(format!("· {}", watch.folder))
-                    .font(FontId::new(11.0, FontFamily::Proportional))
+                    .font(ty::meta())
                     .color(tokens.ink_faint),
             );
         });
@@ -115,13 +399,16 @@ pub fn ui(
         return;
     }
 
-    // M28: saved (untranscribed) recordings section above the transcript list.
-    if !state.pending_recordings.is_empty() {
-        saved_recordings_section(&mut body, tokens, motion, state, effects);
-        body.add_space(6.0);
-    }
+    let working = in_progress(&mut body, tokens, state, effects, 12.0);
 
-    if state.library.items.is_empty()
+    if let Some(error) = &state.library.error {
+        body.horizontal(|ui| {
+            ui.add_space(12.0);
+            super::views::pane_caption(ui, error, tokens, true);
+        });
+    }
+    if !working
+        && state.library.items.is_empty()
         && state.library.leaving.is_empty()
         && state.pending_recordings.is_empty()
     {
@@ -131,8 +418,8 @@ pub fn ui(
         // The empty state fades in on arrival (base; a snap under Reduce
         // Motion) — nothing loops.
         for (row, text) in [
-            (0.0_f32, "No recordings yet."),
-            (20.0, "Drop a file to transcribe it."),
+            (0.0_f32, "No transcripts yet."),
+            (20.0, "Drop a file, or press Record."),
         ] {
             body.scope_builder(
                 egui::UiBuilder::new().max_rect(Rect::from_min_size(
@@ -164,68 +451,65 @@ pub fn ui(
         .id_salt("sidebar-recordings")
         .auto_shrink([false, false])
         .show(&mut body, |ui| {
-            ui.add_space(4.0);
-            let slots = list_slots(&state.library, None);
-            for slot in slots {
+            saved_recordings_section(ui, tokens, motion, state, effects);
+            let today = chrono::Local::now().date_naive();
+            let mut day = None;
+            for slot in list_slots(&state.library) {
                 match slot {
                     ListSlot::Live(index) => {
-                        let (id, title, meta, badge) = {
-                            let item = &state.library.items[index];
-                            let lang = item
-                                .language
-                                .as_deref()
-                                .filter(|l| !l.trim().is_empty())
-                                .map(|l| l.to_uppercase());
-                            (
-                                item.id,
-                                item.title.clone(),
-                                format!(
-                                    "{}{} · {}",
-                                    part_prefix(item),
-                                    item.created_at.format("%d %b · %H:%M"),
-                                    super::model_manager::display_name(&item.model)
-                                ),
-                                lang,
-                            )
-                        };
-                        let selected = state.library.selected == Some(index);
+                        let item = &state.library.items[index];
+                        if state.toasts.is_deferred(DeleteTarget::Transcript(item.id)) {
+                            continue;
+                        }
+                        let at = super::local_time(item.created_at);
+                        if day != Some(at.date_naive()) {
+                            day = Some(at.date_naive());
+                            heading(ui, tokens, &day_label(at.date_naive(), today), 14.0);
+                        }
+                        let id = item.id;
                         let arrival = state
                             .library
                             .row_arrival(id, now, motion::BASE)
                             .unwrap_or(1.0);
-                        if sidebar_row(
-                            ui,
-                            tokens,
-                            motion,
-                            index,
-                            &title,
-                            &meta,
-                            badge.as_deref(),
-                            selected,
+                        let row = SidebarRow {
+                            id,
+                            title: &item.title,
+                            meta: &row_meta(item),
+                            badge: item
+                                .language
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|language| !language.is_empty()),
+                            selected: state.library.selected == Some(index)
+                                && state.route == super::Route::Editor,
                             arrival,
-                        ) {
+                        };
+                        if sidebar_row(ui, tokens, motion, &row) {
                             effects.extend(state.select_library(index));
                         }
                     }
                     ListSlot::Leaving(leaving_index) => {
                         let row = &state.library.leaving[leaving_index];
-                        let title = row.item.title.clone();
-                        let meta = format!(
-                            "{}{} · {}",
-                            part_prefix(&row.item),
-                            row.item.created_at.format("%d %b · %H:%M"),
-                            super::model_manager::display_name(&row.item.model)
-                        );
                         let progress = motion::arrival_progress(
                             now.saturating_duration_since(row.at),
                             motion::BASE,
                         );
-                        leaving_row(ui, tokens, &title, &meta, progress);
+                        leaving_row(ui, tokens, &row.item.title, &row_meta(&row.item), progress);
                     }
                 }
             }
             ui.add_space(8.0);
         });
+}
+
+/// The time of day (the group's heading has the date), with the part of a
+/// split recording.
+fn row_meta(item: &suramak_core::transcript::Transcript) -> String {
+    format!(
+        "{}{}",
+        part_prefix(item),
+        super::local_time(item.created_at).format("%H:%M")
+    )
 }
 
 /// Sidebar header: "Library" title + count pill + compact "+ New" action.
@@ -238,7 +522,7 @@ fn sidebar_header(
 ) {
     let width = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(vec2(width, 40.0), egui::Sense::hover());
-    let title_font = FontId::new(13.0, crate::theme::sans_semibold());
+    let title_font = ty::body_strong();
     let title_galley = ui
         .painter()
         .layout_no_wrap("Library".to_owned(), title_font, tokens.ink);
@@ -252,11 +536,9 @@ fn sidebar_header(
     let count = state.library.items.len();
     if count > 0 {
         let count_text = count.to_string();
-        let count_galley = ui.painter().layout_no_wrap(
-            count_text,
-            FontId::new(10.5, crate::theme::sans_medium()),
-            tokens.ink_soft,
-        );
+        let count_galley = ui
+            .painter()
+            .layout_no_wrap(count_text, ty::label(), tokens.ink_soft);
         let pill_w = (count_galley.size().x + 10.0).max(18.0);
         let pill = Rect::from_min_size(
             pos2(
@@ -383,7 +665,7 @@ fn sidebar_footer(
             target_rect.center(),
             Align2::CENTER_CENTER,
             label,
-            FontId::new(12.0, crate::theme::sans_medium()),
+            ty::label(),
             ink,
         );
         if resp.hovered() {
@@ -410,106 +692,48 @@ fn part_prefix(transcript: &suramak_core::transcript::Transcript) -> String {
         .unwrap_or_default()
 }
 
-/// The library search box (M15.7): recessed rounded pill container with a
-/// leading search icon and a clear button while active.
+/// The search field. Esc inside it clears the query.
 fn search_field(ui: &mut egui::Ui, tokens: &Tokens, state: &mut AppState) {
-    let width = (ui.available_width() - 20.0).max(80.0);
-    let (slot, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), egui::Sense::hover());
-    let box_rect = Rect::from_min_size(
-        pos2(slot.left() + 10.0, slot.top() + 1.0),
-        vec2(width, 30.0),
-    );
-    ui.painter().rect_filled(
-        box_rect,
-        CornerRadius::same(tokens.radius.control),
-        tokens.card,
-    );
-    ui.painter().rect_stroke(
-        box_rect,
-        CornerRadius::same(tokens.radius.control),
-        egui::Stroke::new(tokens.stroke.hairline, tokens.hairline),
-        egui::StrokeKind::Inside,
-    );
-    // Leading magnifier icon.
-    let icon_rect = Rect::from_center_size(
-        pos2(box_rect.left() + 15.0, box_rect.center().y),
-        vec2(14.0, 14.0),
-    );
-    suramak_ui::deck::icons::paint(
-        ui.painter(),
-        icon_rect,
-        suramak_ui::deck::icons::Icon::Search,
-        14.0,
-        tokens.ink_faint,
-    );
-
-    let has_query = !state.search.query.is_empty();
-    let trailing = if has_query { 24.0 } else { 8.0 };
-    let text_rect = Rect::from_min_max(
-        pos2(box_rect.left() + 26.0, box_rect.top() + 4.0),
-        pos2(box_rect.right() - trailing, box_rect.bottom() - 4.0),
-    );
     let mut changed = false;
-    ui.scope_builder(egui::UiBuilder::new().max_rect(text_rect), |ui| {
-        let response = ui.add_sized(
-            text_rect.size(),
-            egui::TextEdit::singleline(&mut state.search.query)
-                .frame(false)
-                .font(FontId::new(12.5, FontFamily::Proportional))
-                .hint_text("Search transcripts…")
-                .text_color(tokens.ink),
+    let mut clear = false;
+    ui.horizontal(|ui| {
+        ui.add_space(10.0);
+        let width = (ui.available_width() - 10.0).max(80.0);
+        let field = super::fields::field(
+            ui,
+            tokens,
+            "sidebar-search",
+            &mut state.search.query,
+            super::fields::Field::new("Search transcripts", width)
+                .hint("Search transcripts…")
+                .trailing(26.0),
         );
-        response.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, "Search the library")
+        changed = field.changed();
+        let mark = Rect::from_center_size(
+            pos2(field.rect.right() - 16.0, field.rect.center().y),
+            vec2(24.0, 24.0),
+        );
+        if state.search.query.is_empty() {
+            icons::paint(ui.painter(), mark, Icon::Search, 14.0, tokens.ink_faint);
+            return;
+        }
+        let button = ui.interact(
+            mark,
+            egui::Id::new("sidebar-search-clear"),
+            egui::Sense::click(),
+        );
+        button.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Clear search")
         });
-        if response.changed() {
-            changed = true;
-        }
-        if response.has_focus() {
-            ui.painter().rect_stroke(
-                box_rect,
-                CornerRadius::same(tokens.radius.control),
-                egui::Stroke::new(tokens.stroke.focus, tokens.accent),
-                egui::StrokeKind::Inside,
-            );
-        }
+        row_backdrop(ui, tokens, mark, &button, false);
+        icons::paint(ui.painter(), mark, Icon::Close, 11.0, tokens.ink_soft);
+        clear = button.clicked()
+            || (field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Escape)));
     });
     if changed {
         state.on_search_edited(Instant::now());
     }
-    if has_query {
-        let clear_rect = Rect::from_center_size(
-            pos2(box_rect.right() - 13.0, box_rect.center().y),
-            vec2(20.0, 20.0),
-        );
-        let clear_resp = ui.interact(
-            clear_rect,
-            egui::Id::new("sidebar-search-clear"),
-            egui::Sense::click(),
-        );
-        clear_resp.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Clear search")
-        });
-        let icon_color = if clear_resp.hovered() {
-            tokens.ink
-        } else {
-            tokens.ink_faint
-        };
-        suramak_ui::deck::icons::paint(
-            ui.painter(),
-            Rect::from_center_size(clear_rect.center(), vec2(11.0, 11.0)),
-            suramak_ui::deck::icons::Icon::Close,
-            11.0,
-            icon_color,
-        );
-        if clear_resp.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
-        if clear_resp.clicked() {
-            state.search.clear();
-        }
-    }
-    if ui.input(|input| input.key_pressed(egui::Key::Escape)) && state.search.is_active() {
+    if clear {
         state.search.clear();
     }
 }
@@ -526,7 +750,7 @@ fn search_results(
             ui.add_space(10.0);
             ui.label(
                 egui::RichText::new(note)
-                    .font(FontId::new(11.0, FontFamily::Proportional))
+                    .font(ty::meta())
                     .color(tokens.ink_soft),
             );
         });
@@ -537,7 +761,7 @@ fn search_results(
             ui.add_space(10.0);
             ui.label(
                 egui::RichText::new(error)
-                    .font(FontId::new(11.0, FontFamily::Proportional))
+                    .font(ty::meta())
                     .color(tokens.record_red_text),
             );
         });
@@ -553,7 +777,7 @@ fn search_results(
             ui.add_space(10.0);
             ui.label(
                 egui::RichText::new(message)
-                    .font(FontId::new(12.0, FontFamily::Proportional))
+                    .font(ty::label())
                     .color(tokens.ink_faint),
             );
         });
@@ -588,7 +812,7 @@ fn search_results(
         };
         ui.label(
             egui::RichText::new(label)
-                .font(FontId::new(11.0, FontFamily::Proportional))
+                .font(ty::meta())
                 .color(tokens.ink_faint),
         );
     });
@@ -651,7 +875,7 @@ fn search_row(
         pos2(rect.left() + 10.0, rect.top() + 7.0),
         Align2::LEFT_TOP,
         &stamp,
-        FontId::new(11.0, FontFamily::Monospace),
+        ty::mono(),
         tokens.accent,
     );
 
@@ -663,7 +887,7 @@ fn search_row(
     let galley = truncated_galley(
         ui,
         &title,
-        FontId::new(13.0, FontFamily::Proportional),
+        ty::body(),
         tokens.ink,
         (rect.right() - title_x - 8.0).max(40.0),
     );
@@ -687,7 +911,7 @@ fn search_row(
         ui,
         &second,
         highlight,
-        FontId::new(11.5, FontFamily::Proportional),
+        ty::meta(),
         tokens.ink_soft,
         tokens.ink,
         (rect.width() - 20.0).max(60.0),
@@ -746,32 +970,40 @@ fn snippet_galley(
     job.wrap = egui::text::TextWrapping {
         max_width,
         max_rows: 1,
-        break_anywhere: false,
+        break_anywhere: true,
         overflow_character: Some('…'),
     };
     ui.ctx().fonts_mut(|fonts| fonts.layout_job(job))
 }
 
-/// One sidebar row (title + language pill + meta): 54 pt structured row.
-/// Selected = accent tint + left edge bar, hover = quiet wash (distinct
-/// states, both animated); `arrival` fades + rises the row on an insert
-/// (1.0 = settled). Returns true when clicked.
-#[allow(clippy::too_many_arguments)]
-fn sidebar_row(
-    ui: &mut egui::Ui,
-    tokens: &Tokens,
-    motion: &Motion,
-    index: usize,
-    title: &str,
-    meta: &str,
-    badge: Option<&str>,
+/// What a transcript row shows.
+struct SidebarRow<'a> {
+    id: uuid::Uuid,
+    title: &'a str,
+    meta: &'a str,
+    badge: Option<&'a str>,
     selected: bool,
+    /// 0 → 1 while the row fades in after it was added; 1 at rest.
     arrival: f32,
-) -> bool {
+}
+
+/// One transcript. Returns true when clicked.
+fn sidebar_row(ui: &mut egui::Ui, tokens: &Tokens, motion: &Motion, row: &SidebarRow<'_>) -> bool {
+    let SidebarRow {
+        id,
+        title,
+        meta,
+        badge,
+        selected,
+        arrival,
+    } = *row;
     let width = (ui.available_width() - 16.0).max(80.0);
     let (slot, response) =
-        ui.allocate_exact_size(vec2(ui.available_width(), 54.0), egui::Sense::click());
-    let rect = Rect::from_min_size(pos2(slot.left() + 8.0, slot.top() + 2.0), vec2(width, 50.0));
+        ui.allocate_exact_size(vec2(ui.available_width(), 50.0), egui::Sense::click());
+    if !ui.is_rect_visible(slot) {
+        return false;
+    }
+    let rect = Rect::from_min_size(pos2(slot.left() + 8.0, slot.top() + 1.0), vec2(width, 48.0));
     // M9b a11y: the painted row is a labeled button; the selected state rides
     // along, and focus draws the one ring.
     response.widget_info(|| {
@@ -792,13 +1024,13 @@ fn sidebar_row(
     }
     let hover = motion.factor(
         ui.ctx(),
-        egui::Id::new(("suramak-sidebar-hover", index)),
+        egui::Id::new(("suramak-sidebar-hover", id)),
         response.hovered() && !selected,
         motion::FAST,
     );
     let tint = motion.factor(
         ui.ctx(),
-        egui::Id::new(("suramak-sidebar-selected", index)),
+        egui::Id::new(("suramak-sidebar-selected", id)),
         selected,
         motion::FAST,
     );
@@ -828,8 +1060,8 @@ fn sidebar_row(
     let mut title_right = rect.right() - 10.0;
     if let Some(code) = badge {
         let code_galley = painter.layout_no_wrap(
-            code.to_owned(),
-            FontId::new(9.5, crate::theme::sans_semibold()),
+            code.to_uppercase(),
+            ty::meta(),
             if selected {
                 tokens.accent.gamma_multiply(arrival)
             } else {
@@ -860,7 +1092,7 @@ fn sidebar_row(
     let title_galley = truncated_galley(
         ui,
         title,
-        FontId::new(13.0, crate::theme::sans_medium()),
+        ty::body_strong(),
         tokens.ink.gamma_multiply(arrival),
         (title_right - text_left).max(40.0),
     );
@@ -872,7 +1104,7 @@ fn sidebar_row(
     let meta_galley = truncated_galley(
         ui,
         meta,
-        FontId::new(11.0, FontFamily::Proportional),
+        ty::meta(),
         tokens.ink_soft.gamma_multiply(arrival),
         (rect.right() - 10.0 - text_left).max(40.0),
     );
@@ -889,18 +1121,11 @@ fn sidebar_row(
 
 /// A row that is leaving: it collapses its height and fades out in place
 /// (`progress` 0 → 1 over the base token), so the list closes the gap
-/// smoothly. Non-interactive — it is on its way out. Shared by the sidebar and
-/// the home recents list.
-pub(super) fn leaving_row(
-    ui: &mut egui::Ui,
-    tokens: &Tokens,
-    title: &str,
-    meta: &str,
-    progress: f32,
-) {
+/// smoothly. Non-interactive — it is on its way out.
+fn leaving_row(ui: &mut egui::Ui, tokens: &Tokens, title: &str, meta: &str, progress: f32) {
     let alpha = (1.0 - progress).clamp(0.0, 1.0);
     let width = (ui.available_width() - 16.0).max(80.0);
-    let height = 54.0 * alpha;
+    let height = 50.0 * alpha;
     let (rect, _) =
         ui.allocate_exact_size(vec2(ui.available_width(), height), egui::Sense::hover());
     if height < 10.0 {
@@ -915,19 +1140,19 @@ pub(super) fn leaving_row(
         pos2(rect.left() + 12.0, rect.top() + 8.0),
         Align2::LEFT_TOP,
         title,
-        FontId::new(13.0, crate::theme::sans_medium()),
+        ty::body_strong(),
         tokens.ink.gamma_multiply(alpha),
     );
     painter.text(
         pos2(rect.left() + 12.0, rect.top() + 28.0),
         Align2::LEFT_TOP,
         meta,
-        FontId::new(11.0, FontFamily::Proportional),
+        ty::meta(),
         tokens.ink_soft.gamma_multiply(alpha),
     );
 }
 
-/// M28: compact "Saved recordings" block at the top of the Library sidebar.
+/// Recordings that wait to be transcribed.
 fn saved_recordings_section(
     ui: &mut egui::Ui,
     tokens: &Tokens,
@@ -935,124 +1160,248 @@ fn saved_recordings_section(
     state: &mut AppState,
     effects: &mut Vec<Effect>,
 ) {
-    let count = state.pending_recordings.len();
+    let rows: Vec<_> = state
+        .pending_recordings
+        .iter()
+        .filter(|recording| {
+            !state
+                .toasts
+                .is_deferred(DeleteTarget::Recording(recording.id))
+        })
+        .cloned()
+        .collect();
+    if rows.is_empty() {
+        return;
+    }
+    let transcribable = rows
+        .iter()
+        .filter(|recording| recording.status != PendingRecordingStatus::Queued)
+        .count();
     ui.horizontal(|ui| {
-        ui.add_space(12.0);
+        ui.add_space(14.0);
         ui.label(
-            egui::RichText::new(format!("Saved recordings ({count})"))
-                .font(FontId::new(11.0, crate::theme::sans_semibold()))
+            egui::RichText::new("Saved recordings")
+                .font(ty::label())
                 .color(tokens.ink_soft),
         );
-        if count >= 2 {
+        if transcribable >= 2 {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add_space(10.0);
-                if ui
-                    .small_button(
-                        egui::RichText::new("Transcribe all")
-                            .size(10.5)
-                            .color(tokens.accent),
-                    )
-                    .clicked()
+                ui.add_space(8.0);
+                if controls::button(
+                    ui,
+                    tokens,
+                    motion,
+                    "saved-all",
+                    "Transcribe all",
+                    Tier::Tertiary,
+                    true,
+                )
+                .clicked()
                 {
                     effects.push(Effect::TranscribeAllPending);
                 }
             });
         }
     });
-    ui.add_space(4.0);
-    let rows = state.pending_recordings.clone();
-    for rec in rows {
-        let is_playing = state.playing_pending == Some(rec.id);
-        let first_path = rec.parts.first().map(|p| p.path.clone());
-        let dur = fmt_timestamp(rec.duration_ms.max(0));
-        let mb = rec.bytes as f64 / (1024.0 * 1024.0);
-        let meta = if rec.parts.len() > 1 {
-            format!("{dur} · {mb:.1} MB · {} parts", rec.parts.len())
-        } else {
-            format!("{dur} · {mb:.1} MB")
-        };
-        let status_label = match rec.status {
-            suramak_core::store::PendingRecordingStatus::Queued => " · Queued",
-            suramak_core::store::PendingRecordingStatus::Failed => " · Failed",
-            _ => "",
-        };
-        ui.scope(|ui| {
-            ui.horizontal(|ui| {
-                ui.add_space(10.0);
-                ui.vertical(|ui| {
-                    ui.set_max_width((ui.available_width() - 12.0).max(120.0));
-                    ui.label(
-                        egui::RichText::new(&rec.title)
-                            .font(FontId::new(12.0, crate::theme::sans_medium()))
-                            .color(tokens.ink),
-                    );
-                    ui.label(
-                        egui::RichText::new(format!("{meta}{status_label}"))
-                            .font(FontId::new(10.5, FontFamily::Proportional))
-                            .color(
-                                if rec.status == suramak_core::store::PendingRecordingStatus::Failed
-                                {
-                                    tokens.record_red_text
-                                } else {
-                                    tokens.ink_soft
-                                },
-                            ),
-                    );
-                    ui.horizontal(|ui| {
-                        let _ = motion;
-                        if let Some(path) = &first_path {
-                            let play_lbl = if is_playing { "Stop" } else { "Play" };
-                            if ui
-                                .small_button(egui::RichText::new(play_lbl).size(10.5))
-                                .clicked()
-                            {
-                                if is_playing {
-                                    state.playing_pending = None;
-                                    effects.push(Effect::Playback {
-                                        source: None,
-                                        command: suramak_playback::Command::Stop,
-                                    });
-                                } else {
-                                    state.playing_pending = Some(rec.id);
-                                    effects.push(Effect::Playback {
-                                        source: Some(path.clone()),
-                                        command: suramak_playback::Command::Play { from_ms: 0 },
-                                    });
-                                }
-                            }
+    for recording in &rows {
+        saved_recording_row(ui, tokens, motion, state, effects, recording);
+    }
+    ui.add_space(tokens.space.s);
+}
+
+fn saved_recording_row(
+    ui: &mut egui::Ui,
+    tokens: &Tokens,
+    motion: &Motion,
+    state: &mut AppState,
+    effects: &mut Vec<Effect>,
+    recording: &suramak_core::store::PendingRecording,
+) {
+    let failed = recording.status == PendingRecordingStatus::Failed;
+    let queued = recording.status == PendingRecordingStatus::Queued;
+    let playing = state.playing_pending == Some(recording.id);
+    let first_file = recording.parts.first().map(|part| part.path.clone());
+    let (slot, _) = ui.allocate_exact_size(vec2(ui.available_width(), 66.0), egui::Sense::hover());
+    let rect = Rect::from_min_max(
+        pos2(slot.left() + 14.0, slot.top()),
+        pos2(slot.right() - 8.0, slot.bottom()),
+    );
+    let title = truncated_galley(
+        ui,
+        &recording.title,
+        ty::body_strong(),
+        tokens.ink,
+        rect.width(),
+    );
+    ui.painter()
+        .galley(pos2(rect.left(), rect.top() + 2.0), title, tokens.ink);
+    let mut meta = fmt_timestamp(recording.duration_ms.max(0));
+    if recording.parts.len() > 1 {
+        meta.push_str(&format!(" · {} parts", recording.parts.len()));
+    }
+    let ink = if failed {
+        meta.push_str(" · Could not be transcribed");
+        tokens.record_red_text
+    } else {
+        if queued {
+            meta.push_str(" · Waiting");
+        }
+        tokens.ink_soft
+    };
+    let meta = truncated_galley(ui, &meta, ty::meta(), ink, rect.width());
+    ui.painter()
+        .galley(pos2(rect.left(), rect.top() + 20.0), meta, ink);
+    let buttons = Rect::from_min_max(pos2(rect.left(), rect.top() + 37.0), rect.max);
+    ui.scope_builder(egui::UiBuilder::new().max_rect(buttons), |ui| {
+        ui.horizontal(|ui| {
+            let id = recording.id;
+            if controls::button(
+                ui,
+                tokens,
+                motion,
+                ("saved-transcribe", id),
+                if failed { "Try again" } else { "Transcribe" },
+                Tier::Secondary,
+                !queued,
+            )
+            .clicked()
+            {
+                effects.push(Effect::TranscribePending { id });
+            }
+            if let Some(path) = &first_file {
+                let label = if playing { "Stop" } else { "Play" };
+                if controls::button(
+                    ui,
+                    tokens,
+                    motion,
+                    ("saved-play", id),
+                    label,
+                    Tier::Tertiary,
+                    true,
+                )
+                .clicked()
+                {
+                    state.playing_pending = (!playing).then_some(id);
+                    effects.push(if playing {
+                        Effect::Playback {
+                            source: None,
+                            command: suramak_playback::Command::Stop,
                         }
-                        if ui
-                            .small_button(
-                                egui::RichText::new("Transcribe")
-                                    .size(10.5)
-                                    .color(tokens.accent),
-                            )
-                            .clicked()
-                        {
-                            effects.push(Effect::TranscribePending { id: rec.id });
-                        }
-                        if let Some(path) = &first_path {
-                            if ui
-                                .small_button(egui::RichText::new("Reveal").size(10.5))
-                                .clicked()
-                            {
-                                effects.push(Effect::RevealPending { path: path.clone() });
-                            }
-                        }
-                        if ui
-                            .small_button(
-                                egui::RichText::new("Delete")
-                                    .size(10.5)
-                                    .color(tokens.record_red_text),
-                            )
-                            .clicked()
-                        {
-                            effects.push(Effect::DeletePending { id: rec.id });
+                    } else {
+                        Effect::Playback {
+                            source: Some(path.clone()),
+                            command: suramak_playback::Command::Play { from_ms: 0 },
                         }
                     });
-                });
+                }
+            }
+            let more = controls::glyph_button(
+                ui,
+                tokens,
+                motion,
+                ("saved-more", id),
+                controls::Glyph::More,
+                Tier::Tertiary,
+                true,
+                "More actions",
+            );
+            menu::under(&more, tokens, 180.0, |ui| {
+                if let Some(path) = &first_file {
+                    if menu::item(ui, tokens, super::copy::reveal_label_here(), "", true) {
+                        effects.push(Effect::RevealPending { path: path.clone() });
+                    }
+                    menu::separator(ui, tokens);
+                }
+                if menu::danger(ui, tokens, "Delete recording") {
+                    if playing {
+                        state.playing_pending = None;
+                        effects.push(Effect::Playback {
+                            source: None,
+                            command: suramak_playback::Command::Stop,
+                        });
+                    }
+                    state.defer_delete(
+                        DeleteTarget::Recording(id),
+                        &format!("“{}”", recording.title),
+                        Instant::now(),
+                    );
+                }
             });
         });
-        ui.add_space(4.0);
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transcripts_stand_under_the_local_day() {
+        let today = NaiveDate::from_ymd_opt(2026, 3, 2).expect("date");
+        let day = |y, m, d| day_label(NaiveDate::from_ymd_opt(y, m, d).expect("date"), today);
+        assert_eq!(day(2026, 3, 2), "Today");
+        assert_eq!(day(2026, 3, 1), "Yesterday");
+        assert_eq!(day(2026, 2, 26), "Thursday");
+        assert_eq!(day(2026, 2, 23), "23 February");
+        assert_eq!(day(2025, 12, 31), "31 December 2025");
+        // The label of a stored time follows the clock on the wall, not UTC.
+        let late = chrono::Local::now();
+        let stored = late.with_timezone(&chrono::Utc);
+        assert_eq!(
+            crate::app::local_time(stored).date_naive(),
+            late.date_naive()
+        );
+    }
+
+    #[test]
+    fn a_deleted_transcript_leaves_at_once_and_comes_back_on_undo() {
+        let mut state = AppState::new();
+        let item = suramak_core::transcript::Transcript::new(
+            "Standup".to_owned(),
+            suramak_core::transcript::Source::File {
+                name: "standup.wav".to_owned(),
+            },
+            "tiny".to_owned(),
+            None,
+            None,
+            Vec::new(),
+        );
+        let target = DeleteTarget::Transcript(item.id);
+        state.on_library_loaded(vec![item], None);
+        let painted = |state: &mut AppState| {
+            let ctx = egui::Context::default();
+            crate::theme::install_fonts(&ctx);
+            let mut found = false;
+            for time in [0.0, 0.5] {
+                let output = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(264.0, 600.0))),
+                        time: Some(time),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default()
+                            .frame(egui::Frame::NONE)
+                            .show(ctx, |panel| {
+                                let tokens = crate::theme::tokens(crate::theme::AppTheme::Light);
+                                let motion = Motion::new(false);
+                                ui(panel, &tokens, &motion, state, &mut Vec::new());
+                            });
+                    },
+                );
+                found = output.shapes.iter().any(|clipped| {
+                    matches!(&clipped.shape, egui::Shape::Text(text) if text.galley.text() == "Standup")
+                });
+            }
+            found
+        };
+        assert!(painted(&mut state));
+        state.defer_delete(target, "Standup", Instant::now());
+        assert!(
+            !painted(&mut state),
+            "hidden while the delete can be undone"
+        );
+        state.undo_delete(target);
+        assert!(painted(&mut state), "back where it was");
     }
 }

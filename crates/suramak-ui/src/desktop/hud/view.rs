@@ -11,14 +11,15 @@
 //! what keeps the card screenshot-testable on Linux and the transitions tested
 //! without egui.
 
-use egui::{Align, Color32, FontFamily, FontId, Layout, RichText, Stroke};
+use egui::{Align, Color32, FontFamily, Layout, RichText, Stroke};
+use suramak_ui::deck::type_scale::desktop as ty;
 
 use crate::app::controls::{self, Tier};
 use crate::app::format_elapsed;
 use crate::motion::Motion;
 use crate::theme::{self, AppTheme, Tokens};
 
-use super::settings::{InsertionPreference, AVOIDED_SYSTEM_CHORDS};
+use super::settings::InsertionPreference;
 use super::state::{HudChrome, HudIntent, HudState, PermissionKind, CANCELLED_DWELL};
 use super::{HUD_HEIGHT, HUD_WIDTH};
 
@@ -135,14 +136,14 @@ fn header(
         ui.add_space(4.0);
         ui.label(
             RichText::new(state.title())
-                .size(14.0)
+                .font(ty::body())
                 .strong()
                 .color(tokens.ink),
         );
         if state.capture_live() {
             ui.label(
                 RichText::new("microphone open")
-                    .size(11.0)
+                    .font(ty::meta())
                     .color(tokens.record_red_text),
             );
         }
@@ -157,7 +158,7 @@ fn header(
             if !hint.is_empty() {
                 ui.label(
                     RichText::new(hint)
-                        .size(11.0)
+                        .font(ty::meta())
                         .family(FontFamily::Proportional)
                         .color(tokens.ink_soft),
                 );
@@ -178,7 +179,7 @@ fn recording_body(
         // Elapsed — the one clock format (M9c): hh:mm:ss.
         ui.label(
             RichText::new(format_elapsed(recording.elapsed))
-                .font(FontId::new(32.0, FontFamily::Monospace))
+                .font(ty::clock())
                 .color(tokens.ink),
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -199,7 +200,7 @@ fn recording_body(
     ui.add_space(2.0);
     ui.label(
         RichText::new("The microphone is open — everything is transcribed locally.")
-            .size(12.0)
+            .font(ty::label())
             .color(tokens.ink_soft),
     );
     ui.add_space(12.0);
@@ -233,7 +234,7 @@ fn recording_body(
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.label(
                 RichText::new(format!("{} or the button", chrome.hotkey_label))
-                    .size(11.0)
+                    .font(ty::meta())
                     .color(tokens.ink_soft),
             );
         });
@@ -243,7 +244,7 @@ fn recording_body(
     ui.add_space(6.0);
     ui.label(
         RichText::new("Recording is visible here and in the main window until it stops.")
-            .size(10.5)
+            .font(ty::meta())
             .color(tokens.ink_soft),
     );
 }
@@ -268,7 +269,7 @@ fn processing_body(
         .progress
         .map(|pct| format!("{stage} — {pct}%"))
         .unwrap_or_else(|| format!("{stage}…"));
-    ui.label(RichText::new(progress).size(13.0).color(tokens.ink));
+    ui.label(RichText::new(progress).font(ty::body()).color(tokens.ink));
     ui.add_space(8.0);
     // Indeterminate when the worker has not reported a percentage yet; a
     // determinate fill once it has. Reduce Motion: a static third.
@@ -320,7 +321,7 @@ fn result_body(
 ) {
     ui.label(
         RichText::new("Your transcript")
-            .size(12.0)
+            .font(ty::label())
             .color(tokens.ink_soft),
     );
     ui.add_space(4.0);
@@ -337,7 +338,7 @@ fn result_body(
                     ui.add(
                         egui::Label::new(
                             RichText::new(&result.text)
-                                .size(13.0)
+                                .font(ty::body())
                                 .color(tokens.ink)
                                 .family(FontFamily::Proportional),
                         )
@@ -422,7 +423,7 @@ fn result_body(
         ui.add(
             egui::Label::new(
                 RichText::new(note)
-                    .size(11.0)
+                    .font(ty::meta())
                     .color(tokens.record_red_text)
                     .family(FontFamily::Proportional),
             )
@@ -437,7 +438,7 @@ fn result_body(
                     "Insert writes this text to your clipboard, then presses ⌘V in the app you \
                      were in. Copy only writes the clipboard.",
                 )
-                .size(10.5)
+                .font(ty::meta())
                 .color(tokens.ink_soft)
                 .family(FontFamily::Proportional),
             )
@@ -450,7 +451,7 @@ fn result_body(
                     "Copy puts the transcript on your clipboard. Insert needs the Accessibility \
                      permission — Suramak presses ⌘V for you in the app you were in.",
                 )
-                .size(10.5)
+                .font(ty::meta())
                 .color(tokens.ink_soft)
                 .family(FontFamily::Proportional),
             )
@@ -484,7 +485,7 @@ fn cancelled_body(
     ui.add(
         egui::Label::new(
             RichText::new(&cancelled.reason)
-                .size(13.0)
+                .font(ty::body())
                 .color(tokens.ink)
                 .family(FontFamily::Proportional),
         )
@@ -507,7 +508,7 @@ fn cancelled_body(
         }
         ui.label(
             RichText::new(format!("closes in {:.1} s", CANCELLED_DWELL.as_secs_f32()))
-                .size(11.0)
+                .font(ty::meta())
                 .color(tokens.ink_soft),
         );
     });
@@ -526,12 +527,12 @@ fn permission_body(
             ("Accessibility access is off", "Open Accessibility settings")
         }
     };
-    ui.label(RichText::new(title).size(15.0).color(tokens.ink));
+    ui.label(RichText::new(title).font(ty::title()).color(tokens.ink));
     ui.add_space(4.0);
     ui.add(
         egui::Label::new(
             RichText::new(&permission.message)
-                .size(12.0)
+                .font(ty::label())
                 .color(tokens.ink_soft)
                 .family(FontFamily::Proportional),
         )
@@ -545,7 +546,7 @@ fn permission_body(
                     "System Settings › Privacy & Security › Accessibility — add Suramak there, \
                      then come back. Copy remains available without it.",
                 )
-                .size(10.5)
+                .font(ty::meta())
                 .color(tokens.ink_soft)
                 .family(FontFamily::Proportional),
             )
@@ -618,15 +619,11 @@ fn permission_body(
     ui.add_space(6.0);
     ui.label(
         RichText::new(format!(
-            "Default chord: {}. Avoids {}.",
-            suramak_taps::hotkey::DEFAULT_HOTKEY.label(),
-            AVOIDED_SYSTEM_CHORDS
-                .iter()
-                .map(|(chord, owner)| format!("{chord} ({owner})"))
-                .collect::<Vec<_>>()
-                .join(", ")
+            "The usual shortcut is {}.",
+            suramak_taps::hotkey::default_hotkey()
+                .label_for(suramak_taps::hotkey::HotkeyPlatform::current())
         ))
-        .size(10.0)
+        .font(ty::meta())
         .color(tokens.ink_soft),
     );
 }

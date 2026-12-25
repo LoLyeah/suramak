@@ -746,7 +746,7 @@ pub fn permission_from_message(message: &str) -> Option<PermissionKind> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::{Recording, RECORD_WAVEFORM_BARS};
+    use crate::app::Recording;
     use std::path::PathBuf;
 
     fn t0() -> Instant {
@@ -773,7 +773,7 @@ mod tests {
             started_at,
             elapsed: Duration::from_secs(3),
             rms: 0.25,
-            waveform: vec![0.25; RECORD_WAVEFORM_BARS],
+            meter: Default::default(),
             device: Some("Test mic".to_string()),
             sources: Vec::new(),
             provisional: Vec::new(),

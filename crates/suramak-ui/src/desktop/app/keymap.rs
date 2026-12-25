@@ -2,16 +2,19 @@
 //!
 //! | key | action | scope |
 //! |---|---|---|
-//! | Space | play / pause | editor, with a playable source |
+//! | Space | play / pause | editor, unless a control or a field has the focus |
 //! | ⌘R | start / stop recording | anywhere (the pill's action) |
+//! | ⌘F | find in the transcript | editor, also while typing |
+//! | ⌘⇧C | copy the selection, else the transcript | editor, also while typing |
 //! | ⌘E | open / close the export sheet | editor |
-//! | Esc | close the sheet, else leave the editor | anywhere the sheet is open, else the editor |
+//! | Esc | cancel the field or drag, else close the top sheet, else leave | everywhere |
 //! | ↑ / ↓ | previous / next segment (seek to its start) | editor, with a playable source |
-//! | ⌘⌫ | arm the delete confirm (the existing flow) | editor |
+//! | ⌘⌫ | delete the transcript (with Undo) | editor, not while typing |
 //! | ⌘⇧S | split the focused segment at the caret | editor |
 //! | ⌘⇧M | merge the focused segment with the next | editor |
 //! | ⌘Z | undo the last split/merge | editor, not while typing |
 //! | ⌘⇧Z | redo the last undone split/merge | editor, not while typing |
+//! | ? | the list of these shortcuts | anywhere, not while typing |
 //!
 //! **Modifiers:** every `⌘` above is `egui::Modifiers::COMMAND`, which is ⌘ on
 //! macOS and **Ctrl on Windows and Linux** — egui-winit fills `modifiers.command`
@@ -24,12 +27,11 @@
 //! (`⌘Z` / `⌘⇧Z`) must never fire for each other, and a shifted ⌘E must not
 //! toggle the sheet.
 //!
-//! **The guard:** no shortcut fires while a text edit has focus — the exceptions
-//! are Esc (closing the sheet / leaving the editor is the way out) and the two
-//! structural edits (⌘⇧S / ⌘⇧M), which *need* the caret that only a focused row
-//! has and cannot collide with a typing key. Undo/redo stay guarded: while
-//! typing, ⌘Z is the text edit's own undo. The guard is read from the focus as
-//! of the frame's start (`TextEditState::load` on `Memory::focused`).
+//! **The guard:** no plain key fires while a text field has the focus. Find, copy
+//! and the two structural edits do, because they act on the text being edited.
+//! Esc in a field belongs to the field: it leaves the field, and only the next
+//! press reaches the sheet or the view. The guard is read from the focus as of
+//! the frame's start (`TextEditState::load` on `Memory::focused`).
 //!
 //! **The seam:** [`dispatch`] runs in `Shell::render` on the raw input *before*
 //! egui sees it. A matched shortcut's key event is removed from the event list,
@@ -48,6 +50,19 @@ use suramak_core::transcript::Segment;
 
 use super::{AppState, Effect, RecordState, Route};
 
+/// How a shortcut is written on this system: `⌘⇧C`, or `Ctrl+Shift+C`.
+pub fn shown(key: Key, shift: bool) -> String {
+    let name = match key {
+        Key::Backspace if cfg!(target_os = "macos") => "⌫",
+        key => key.name(),
+    };
+    if cfg!(target_os = "macos") {
+        format!("⌘{}{name}", if shift { "⇧" } else { "" })
+    } else {
+        format!("Ctrl+{}{name}", if shift { "Shift+" } else { "" })
+    }
+}
+
 /// Every shortcut the app defines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Shortcut {
@@ -63,8 +78,14 @@ pub enum Shortcut {
     SegmentUp,
     /// ↓ — next segment (editor).
     SegmentDown,
-    /// ⌘⌫ — arm the delete confirm (editor).
+    /// ⌘⌫ — delete the transcript, with Undo (editor).
     Delete,
+    /// ⌘F — find in the transcript (editor).
+    Find,
+    /// ⌘⇧C — copy the selection or the transcript (editor).
+    Copy,
+    /// ? — the shortcut list.
+    Help,
     /// ⌘⇧S — split the focused segment at the caret (editor, needs the caret).
     SplitSegment,
     /// ⌘⇧M — merge the focused segment with the next (editor).
@@ -91,9 +112,44 @@ pub struct KeyContext {
     /// M9e (P1-1): the quit confirm is up — it is modal, and Esc answers it
     /// (Keep Recording).
     pub quit_prompt: bool,
+    /// A button, slider or other control holds the focus: Space presses it.
+    pub widget_focused: bool,
+    /// A menu is open or a segment edge is being dragged: Esc ends that first.
+    pub transient: bool,
+    pub notes_open: bool,
+    pub find_open: bool,
+    pub shortcuts_open: bool,
+    /// The library is open over a narrow window.
+    pub drawer_open: bool,
+    /// The first-run card is up; it is modal.
+    pub first_run: bool,
     /// M9e (P2-2): the transcribe screen has a job in flight — Esc cancels it
     /// (the same path as the card's Cancel control).
     pub job_cancellable: bool,
+}
+
+impl KeyContext {
+    /// The facts the state knows; the caller adds what only egui knows.
+    pub fn of(state: &AppState, text_focused: bool) -> Self {
+        Self {
+            route: state.route,
+            text_focused,
+            export_open: state.export.open,
+            has_editor: state.editor.is_some(),
+            can_play: state.playback.can_play(),
+            recording: matches!(state.record, RecordState::Recording(_)),
+            can_record: state.can_record(),
+            quit_prompt: state.quit_prompt.is_some(),
+            widget_focused: false,
+            transient: state.boundary_drag.is_some(),
+            notes_open: state.notes.open,
+            find_open: state.find.open,
+            shortcuts_open: state.shortcuts_open,
+            drawer_open: state.drawer_open,
+            first_run: state.first_run.is_some(),
+            job_cancellable: state.job_cancellable(),
+        }
+    }
 }
 
 /// What a shortcut resolves to, given the context.
@@ -103,10 +159,16 @@ pub enum Action {
     ToggleRecord,
     ToggleExport,
     CloseExport,
+    CloseNotes,
+    CloseFind,
+    CloseDrawer,
+    OpenFind,
+    CopyTranscript,
+    ToggleShortcuts,
     LeaveEditor,
     SegmentPrev,
     SegmentNext,
-    ArmDelete,
+    DeleteTranscript,
     /// M15.3: split the focused row at the caret.
     SplitSegment,
     /// M15.3: merge the focused row with the next one.
@@ -139,10 +201,21 @@ pub fn resolve(shortcut: Shortcut, context: &KeyContext) -> Option<Action> {
             None
         };
     }
+    if context.first_run {
+        return None; // the card answers its own keys
+    }
+    if shortcut == Shortcut::Escape && (context.transient || context.text_focused) {
+        // The find field closes with its bar; any other field, menu or drag
+        // takes this press for itself.
+        return (context.find_open && context.text_focused && !context.transient)
+            .then_some(Action::CloseFind);
+    }
     let editor = context.route == Route::Editor && context.has_editor;
     match shortcut {
         // Space: the transport, but never while typing.
-        Shortcut::PlayPause if !context.text_focused && editor && context.can_play => {
+        Shortcut::PlayPause
+            if !context.text_focused && !context.widget_focused && editor && context.can_play =>
+        {
             Some(Action::TogglePlayback)
         }
         // ⌘R: recording is global (it is the floating pill's action).
@@ -151,7 +224,14 @@ pub fn resolve(shortcut: Shortcut, context: &KeyContext) -> Option<Action> {
         }
         Shortcut::Export if !context.text_focused && editor => Some(Action::ToggleExport),
         // Esc is the guard's exception: the way out always works.
+        Shortcut::Find if editor => Some(Action::OpenFind),
+        Shortcut::Copy if editor => Some(Action::CopyTranscript),
+        Shortcut::Help if !context.text_focused => Some(Action::ToggleShortcuts),
+        Shortcut::Escape if context.shortcuts_open => Some(Action::ToggleShortcuts),
+        Shortcut::Escape if context.drawer_open => Some(Action::CloseDrawer),
         Shortcut::Escape if context.export_open => Some(Action::CloseExport),
+        Shortcut::Escape if context.notes_open => Some(Action::CloseNotes),
+        Shortcut::Escape if editor && context.find_open => Some(Action::CloseFind),
         Shortcut::Escape if editor => Some(Action::LeaveEditor),
         // M9e (P2-2): Esc on the transcribe screen cancels the running job —
         // the same path as the card's Cancel control.
@@ -162,7 +242,7 @@ pub fn resolve(shortcut: Shortcut, context: &KeyContext) -> Option<Action> {
         Shortcut::SegmentDown if !context.text_focused && editor && context.can_play => {
             Some(Action::SegmentNext)
         }
-        Shortcut::Delete if !context.text_focused && editor => Some(Action::ArmDelete),
+        Shortcut::Delete if !context.text_focused && editor => Some(Action::DeleteTranscript),
         // M15.3: the structural edits are the guard's second exception — they
         // act on the caret a focused row holds, and ⌘⇧ is no typing key.
         Shortcut::SplitSegment if editor => Some(Action::SplitSegment),
@@ -186,7 +266,19 @@ struct Binding {
 
 /// ⌘-shortcuts first, then the plain keys (the patterns cannot overlap, but the
 /// order documents the intent).
-const BINDINGS: [Binding; 11] = [
+const BINDINGS: [Binding; 13] = [
+    Binding {
+        shortcut: Shortcut::Find,
+        modifiers: Modifiers::COMMAND,
+        key: Key::F,
+        repeat: false,
+    },
+    Binding {
+        shortcut: Shortcut::Copy,
+        modifiers: Modifiers::COMMAND.plus(Modifiers::SHIFT),
+        key: Key::C,
+        repeat: false,
+    },
     Binding {
         shortcut: Shortcut::Record,
         modifiers: Modifiers::COMMAND,
@@ -271,17 +363,10 @@ pub fn text_edit_focused(ctx: &egui::Context) -> bool {
 /// removed **only** when an action fires — a guarded key (Space while typing,
 /// arrows outside the editor) is left for egui.
 pub fn dispatch(ctx: &egui::Context, state: &mut AppState, events: &mut Vec<Event>) -> Vec<Effect> {
-    let context = KeyContext {
-        route: state.route,
-        text_focused: text_edit_focused(ctx),
-        export_open: state.export.open,
-        has_editor: state.editor.is_some(),
-        can_play: state.playback.can_play(),
-        recording: matches!(state.record, RecordState::Recording(_)),
-        can_record: state.can_record(),
-        quit_prompt: state.quit_prompt.is_some(),
-        job_cancellable: state.job_cancellable(),
-    };
+    let text_focused = text_edit_focused(ctx);
+    let mut context = KeyContext::of(state, text_focused);
+    context.widget_focused = !text_focused && ctx.memory(|memory| memory.focused()).is_some();
+    context.transient |= egui::Popup::is_any_open(ctx);
     let mut effects = Vec::new();
     for binding in BINDINGS {
         if !pressed(events, &binding) {
@@ -291,7 +376,22 @@ pub fn dispatch(ctx: &egui::Context, state: &mut AppState, events: &mut Vec<Even
             continue;
         };
         consume(events, &binding);
-        effects.extend(apply(action, state));
+        if action == Action::CopyTranscript {
+            // The system's own copy event would replace it with the bare
+            // selection.
+            events.retain(|event| !matches!(event, Event::Copy));
+        }
+        effects.extend(apply(ctx, action, state));
+    }
+    // Where "?" sits differs between keyboards, so it is read as text.
+    if events
+        .iter()
+        .any(|event| matches!(event, Event::Text(text) if text == "?"))
+    {
+        if let Some(action) = resolve(Shortcut::Help, &context) {
+            events.retain(|event| !matches!(event, Event::Text(text) if text == "?"));
+            effects.extend(apply(ctx, action, state));
+        }
     }
     effects
 }
@@ -325,7 +425,7 @@ fn matches_binding(event: &Event, binding: &Binding) -> bool {
 }
 
 /// Executes an action against the state, returning the effects it wants run.
-fn apply(action: Action, state: &mut AppState) -> Vec<Effect> {
+fn apply(ctx: &egui::Context, action: Action, state: &mut AppState) -> Vec<Effect> {
     match action {
         Action::TogglePlayback => state.toggle_playback(),
         Action::ToggleRecord => {
@@ -343,10 +443,29 @@ fn apply(action: Action, state: &mut AppState) -> Vec<Effect> {
         Action::LeaveEditor => state.back_home(),
         Action::SegmentPrev => segment_nav(state, Direction::Previous),
         Action::SegmentNext => segment_nav(state, Direction::Next),
-        Action::ArmDelete => {
-            if let Some(editor) = state.editor.as_mut() {
-                editor.confirm_delete = true;
-            }
+        Action::DeleteTranscript => state.delete_open_transcript(),
+        Action::CloseNotes => {
+            state.close_notes();
+            Vec::new()
+        }
+        Action::OpenFind => {
+            state.open_find();
+            Vec::new()
+        }
+        Action::CloseFind => {
+            state.close_find();
+            Vec::new()
+        }
+        Action::CloseDrawer => {
+            state.drawer_open = false;
+            Vec::new()
+        }
+        Action::CopyTranscript => {
+            state.copy_transcript(ctx);
+            Vec::new()
+        }
+        Action::ToggleShortcuts => {
+            state.shortcuts_open = !state.shortcuts_open;
             Vec::new()
         }
         // M9e: Esc answers the quit confirm — Keep Recording; the outcome
@@ -452,17 +571,7 @@ mod tests {
     }
 
     fn context(state: &AppState, text_focused: bool) -> KeyContext {
-        KeyContext {
-            route: state.route,
-            text_focused,
-            export_open: state.export.open,
-            has_editor: state.editor.is_some(),
-            can_play: state.playback.can_play(),
-            recording: matches!(state.record, RecordState::Recording(_)),
-            can_record: state.can_record(),
-            quit_prompt: state.quit_prompt.is_some(),
-            job_cancellable: state.job_cancellable(),
-        }
+        KeyContext::of(state, text_focused)
     }
 
     fn key_event(key: Key, modifiers: Modifiers, repeat: bool) -> Event {
@@ -525,11 +634,22 @@ mod tests {
                 "{shortcut:?} must not fire while a text edit has focus"
             );
         }
-        // …while Esc is the documented exception and still leaves the editor.
+        // Esc belongs to the field first; the next press leaves the editor.
+        assert_eq!(resolve(Shortcut::Escape, &typing), None);
         assert_eq!(
-            resolve(Shortcut::Escape, &typing),
+            resolve(Shortcut::Escape, &context(&state, false)),
             Some(Action::LeaveEditor)
         );
+    }
+
+    #[test]
+    fn escape_closes_the_library_drawer_before_leaving_the_editor() {
+        let mut state = editor_state();
+        state.drawer_open = true;
+        let action = resolve(Shortcut::Escape, &context(&state, false)).expect("bound");
+        apply(&egui::Context::default(), action, &mut state);
+        assert!(!state.drawer_open);
+        assert_eq!(state.route, Route::Editor);
     }
 
     /// M14b (keyboard audit): `Modifiers::COMMAND` is what egui-winit delivers
@@ -687,16 +807,16 @@ mod tests {
     }
 
     #[test]
-    fn command_backspace_arms_the_existing_confirm_flow() {
+    fn command_backspace_deletes_with_undo() {
         let mut state = editor_state();
+        let id = state.editor.as_ref().expect("editor").transcript.id;
         let open = context(&state, false);
-        assert_eq!(resolve(Shortcut::Delete, &open), Some(Action::ArmDelete));
-        // Arming never deletes: the trash confirm step is the only path to the
-        // delete effect, and this shortcut only arms it.
-        assert!(!state.editor.as_ref().unwrap().confirm_delete);
-        let effects = apply(Action::ArmDelete, &mut state);
-        assert!(effects.is_empty(), "arming emits no delete effect");
-        assert!(state.editor.as_ref().unwrap().confirm_delete);
+        let action = resolve(Shortcut::Delete, &open).expect("bound in the editor");
+        apply(&egui::Context::default(), action, &mut state);
+        assert_eq!(state.route, Route::Home);
+        assert!(state
+            .toasts
+            .is_deferred(crate::app::toast::DeleteTarget::Transcript(id)));
     }
 
     // ---- M9e: the quit confirm + the job cancel ------------------------------
@@ -730,7 +850,7 @@ mod tests {
         }
         // Esc answers it — and only Esc.
         assert_eq!(resolve(Shortcut::Escape, &ctx), Some(Action::QuitKeep));
-        let effects = apply(Action::QuitKeep, &mut state);
+        let effects = apply(&egui::Context::default(), Action::QuitKeep, &mut state);
         assert!(
             matches!(
                 effects.as_slice(),
@@ -753,13 +873,13 @@ mod tests {
         assert_eq!(state.route, Route::Transcribe);
         let ctx = context(&state, false);
         assert_eq!(resolve(Shortcut::Escape, &ctx), Some(Action::CancelJob));
-        let effects = apply(Action::CancelJob, &mut state);
+        let effects = apply(&egui::Context::default(), Action::CancelJob, &mut state);
         assert!(
             matches!(effects.as_slice(), [Effect::CancelJob]),
             "Esc sets the cancel token: {effects:?}"
         );
         // Idempotent: a second Esc (or a second Cancel click) is a no-op.
-        assert!(apply(Action::CancelJob, &mut state).is_empty());
+        assert!(apply(&egui::Context::default(), Action::CancelJob, &mut state).is_empty());
 
         // The failure state has no job: Esc is inert there (unchanged).
         state.job_failed("boom".to_string());
@@ -825,14 +945,14 @@ mod tests {
         ];
         assert!(dispatch(&ctx, &mut state, &mut events).is_empty());
         assert_eq!(events.len(), 2);
-        assert!(!state.editor.as_ref().unwrap().confirm_delete);
+        assert_eq!(state.route, Route::Editor);
 
-        // Esc is the exception: it still closes the sheet / leaves the editor.
+        // Esc too: the field gives up the focus first, the sheet stays.
         state.export.open = true;
         let mut events = vec![key_event(Key::Escape, Modifiers::NONE, false)];
         assert!(dispatch(&ctx, &mut state, &mut events).is_empty());
-        assert!(events.is_empty(), "Esc is consumed");
-        assert!(!state.export.open, "the sheet closed while typing");
+        assert_eq!(events.len(), 1, "Esc is left for the text edit");
+        assert!(state.export.open);
     }
 
     #[test]

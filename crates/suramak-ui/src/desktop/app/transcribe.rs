@@ -5,13 +5,14 @@
 //! M9a: tokens, the unified control system and the one navigation pattern
 //! (Home, top-right) only — the composition is unchanged.
 
-use egui::{pos2, vec2, Align2, CornerRadius, FontFamily, FontId, Rect};
+use egui::{pos2, vec2, Align2, Rect};
+use suramak_ui::deck::type_scale::desktop as ty;
 
 use crate::app::controls::{self, Tier};
 use crate::motion::Motion;
 use crate::theme::Tokens;
 
-use super::views::{paint_card, pane_caption, pane_title, PANE_PAD_X};
+use super::views::{paint_bar, paint_card, pane_caption, pane_title, PANE_PAD_X};
 use super::{AppState, Effect, Job, JobStage};
 
 /// The queue card's fixed geometry (Deck density): four rows visible, the rest
@@ -120,25 +121,25 @@ pub fn ui(
     };
 
     ui.horizontal(|ui| {
-        ui.add_space(PANE_PAD_X - 8.0);
+        ui.add_space(PANE_PAD_X);
         ui.vertical(|ui| {
             pane_title(ui, &file_name, tokens);
             let caption = match (&failure, cancelling) {
-                (Some(_), _) => "transcription failed".to_string(),
+                (Some(_), _) => "Not transcribed".to_string(),
                 // M9e (P2-2): the cancel was pressed — the worker answers at
                 // its next stage boundary; the card says what is happening.
-                (None, true) => "cancelling…".to_string(),
+                (None, true) => "Cancelling…".to_string(),
                 // M16.1: the per-item state machine is visible. `decoding` is
                 // the honest label until the engine actually starts.
                 (None, false) => match stage {
-                    Some(JobStage::Decoding) => "decoding the audio…".to_string(),
-                    _ => "transcribing on this machine…".to_string(),
+                    Some(JobStage::Decoding) => "Reading the audio…".to_string(),
+                    _ => "Transcribing on this computer…".to_string(),
                 },
             };
             // M22A2: a job the journal resumed says so on the same caption line
             // (no new sheet, no layout change).
             let caption = if resumed {
-                format!("resumed · {caption}")
+                format!("Continued after a restart · {caption}")
             } else {
                 caption
             };
@@ -152,46 +153,58 @@ pub fn ui(
         });
     });
 
+    if failure.is_some() || !running {
+        let body = Rect::from_min_max(pos2(left, rect.top() + 96.0), pos2(right, rect.bottom()));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
+            if let (Job::Failed { input, .. }, Some(message)) = (&state.job, &failure) {
+                let input = input.clone();
+                let explained = super::error_card::explain(message);
+                super::home::failed_job(ui, tokens, motion, state, effects, &input, &explained);
+            } else {
+                pane_caption(ui, "Nothing is being transcribed.", tokens, false);
+                ui.add_space(tokens.space.m);
+                super::library::in_progress(ui, tokens, state, effects, 0.0);
+            }
+        });
+        return;
+    }
+
     // ---- progress card ------------------------------------------------------
     let card = Rect::from_min_size(pos2(left, rect.top() + 96.0), vec2(right - left, 104.0));
     let painter = ui.painter();
     paint_card(painter, card, tokens);
 
     let bar = Rect::from_min_size(
-        pos2(card.left() + 22.0, card.center().y - 7.0),
-        vec2(card.width() - 44.0, 14.0),
+        pos2(card.left() + 22.0, card.center().y - 4.0),
+        vec2(card.width() - 44.0, 8.0),
     );
-    painter.rect_filled(bar, CornerRadius::same(7), tokens.panel_faint);
-    if fraction > 0.0 {
-        let filled = Rect::from_min_size(bar.min, vec2(bar.width() * fraction, bar.height()));
-        painter.rect_filled(filled, CornerRadius::same(7), tokens.accent);
-    }
+    paint_bar(painter, tokens, bar, fraction);
     painter.text(
         pos2(bar.center().x, bar.top() - 14.0),
         Align2::CENTER_CENTER,
         label,
-        FontId::new(12.0, FontFamily::Monospace),
+        ty::meta(),
         tokens.ink,
     );
     // The engine line in plain words (M9c copy sweep: no `planned`, human
     // engine names). While the plan resolves it says so.
     let engine_line = match &planned {
-        Some(planned) => format!("engine: {}", super::engine_display(planned)),
-        _ => "engine: choosing…".to_string(),
+        Some(planned) => format!("Engine: {}", super::engine_display(planned)),
+        _ => "Engine: choosing…".to_string(),
     };
     painter.text(
         pos2(bar.left(), bar.bottom() + 14.0),
         Align2::LEFT_TOP,
         engine_line,
-        FontId::new(11.5, FontFamily::Monospace),
+        ty::meta(),
         tokens.ink_soft,
     );
     if let Some(model) = &model {
         painter.text(
             pos2(bar.right(), bar.bottom() + 14.0),
             Align2::RIGHT_TOP,
-            format!("model: {}", super::model_manager::display_name(model)),
-            FontId::new(11.5, FontFamily::Monospace),
+            format!("Model: {}", super::model_manager::display_name(model)),
+            ty::meta(),
             tokens.ink_soft,
         );
     }
@@ -243,43 +256,16 @@ pub fn ui(
                 .max_rect(Rect::from_min_size(pos2(left, y), vec2(right - left, 18.0))),
             |ui| {
                 ui.horizontal(|ui| {
-                    pane_caption(ui, &format!("warning: {warning}"), tokens, false);
-                });
-            },
-        );
-        y += 18.0;
-    }
-
-    if let Some(message) = &failure {
-        ui.scope_builder(
-            egui::UiBuilder::new()
-                .max_rect(Rect::from_min_size(pos2(left, y), vec2(right - left, 24.0))),
-            |ui| {
-                ui.horizontal(|ui| {
-                    // The failure line fades in base / out fast (M9c status
-                    // discipline) — called every frame so a retry clears it.
-                    super::views::status_caption(
+                    pane_caption(
                         ui,
+                        &format!("Note: {}", super::error_card::without_commands(warning)),
                         tokens,
-                        motion,
-                        "transcribe-failure",
-                        Some((message.as_str(), true)),
+                        false,
                     );
                 });
             },
         );
-    } else {
-        // Keep the fade id registered while the job runs (so a failure that
-        // lands later animates in, and a cleared one animates out).
-        ui.scope_builder(
-            egui::UiBuilder::new()
-                .max_rect(Rect::from_min_size(pos2(left, y), vec2(right - left, 24.0))),
-            |ui| {
-                ui.horizontal(|ui| {
-                    super::views::status_caption(ui, tokens, motion, "transcribe-failure", None);
-                });
-            },
-        );
+        y += 18.0;
     }
 
     // ---- M16.1: the queue ---------------------------------------------------
@@ -314,7 +300,7 @@ pub fn ui(
             pos2(card.left() + 18.0, card.top() + 15.0),
             Align2::LEFT_CENTER,
             format!("Up next · {}", super::count_noun(rows.len(), "file")),
-            FontId::new(11.0, FontFamily::Proportional),
+            ty::meta(),
             tokens.ink_soft,
         );
 
@@ -325,7 +311,7 @@ pub fn ui(
                 pos2(card.left() + 18.0, row_top + QUEUE_ROW_HEIGHT / 2.0),
                 Align2::LEFT_CENTER,
                 format!("{seq}. {}", elide(name, max_chars)),
-                FontId::new(12.0, FontFamily::Proportional),
+                ty::label(),
                 tokens.ink,
             );
             painter.text(
@@ -335,7 +321,7 @@ pub fn ui(
                 ),
                 Align2::RIGHT_CENTER,
                 label,
-                FontId::new(10.5, FontFamily::Monospace),
+                ty::meta(),
                 tokens.ink_soft,
             );
             let controls_rect = Rect::from_min_size(
@@ -397,7 +383,7 @@ pub fn ui(
                 ),
                 Align2::LEFT_CENTER,
                 format!("+{more} more"),
-                FontId::new(11.0, FontFamily::Proportional),
+                ty::meta(),
                 tokens.ink_soft,
             );
         }
@@ -410,9 +396,9 @@ pub fn ui(
     if let Some(last) = &state.queue_failure {
         if matches!(state.job, Job::Running(_)) {
             let line = format!(
-                "failed earlier: {} — {}",
+                "{} was not transcribed: {}",
                 super::file_label(&last.input),
-                last.message
+                super::error_card::explain(&last.message).title
             );
             ui.scope_builder(
                 egui::UiBuilder::new().max_rect(Rect::from_min_size(
@@ -602,9 +588,8 @@ mod tests {
         let output = frame(&ctx, &mut state, 0.2);
         let painted = labels(&output);
         assert!(
-            painted
-                .iter()
-                .any(|label| label.starts_with("failed earlier: queue-0.wav — decode failed")),
+            painted.iter().any(|label| label
+                .starts_with("queue-0.wav was not transcribed: This file could not be read")),
             "the failed reason must not vanish when the next item starts: {painted:?}"
         );
     }

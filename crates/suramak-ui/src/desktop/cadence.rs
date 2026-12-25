@@ -28,6 +28,8 @@ use crate::app::{AppState, RecordState};
 
 /// Recording: the meter/timer cadence (~10 fps).
 pub const RECORDING_INTERVAL: Duration = Duration::from_millis(100);
+/// The level meter's 30 Hz.
+pub const METER_INTERVAL: Duration = Duration::from_millis(33);
 /// Playback: the playhead cadence (≤30 fps).
 pub const PLAYBACK_INTERVAL: Duration = Duration::from_millis(33);
 /// Model download: progress is polled, so the loop must wake for it.
@@ -62,6 +64,41 @@ impl Cadence {
 /// worker events — progress is polled), everything else with an interval is a
 /// sub-case of it.
 pub fn repaint_interval(state: &AppState, now: Instant) -> Cadence {
+    let running = activity(state, now);
+    let Some(due) = next_deadline(state) else {
+        return running;
+    };
+    let remaining = due.saturating_duration_since(now).max(MIN_WAKE);
+    match running {
+        Cadence::Interval(interval) if interval <= remaining => running,
+        _ => Cadence::Interval(remaining),
+    }
+}
+
+/// The next moment something on screen changes by itself: a note or a toast
+/// leaves, an Undo window closes, a debounced save is due.
+fn next_deadline(state: &AppState) -> Option<Instant> {
+    let status = state.status.as_ref().and_then(|status| status.expires);
+    let editor = state.editor.as_ref();
+    let edits = editor
+        .filter(|editor| editor.dirty)
+        .and_then(|editor| editor.last_edit);
+    let translation = editor
+        .filter(|editor| editor.translation_dirty)
+        .and_then(|editor| editor.translation_last_edit);
+    [edits, translation]
+        .into_iter()
+        .map(|last| last.map(|last| last + crate::app::AUTOSAVE_DEBOUNCE))
+        .chain([
+            status,
+            state.toasts.next_deadline(),
+            state.settings_deadline(),
+        ])
+        .flatten()
+        .min()
+}
+
+fn activity(state: &AppState, now: Instant) -> Cadence {
     if state.model_manager.download.is_running() {
         return Cadence::Interval(DOWNLOAD_INTERVAL);
     }
@@ -70,7 +107,12 @@ pub fn repaint_interval(state: &AppState, now: Instant) -> Cadence {
         return Cadence::EventDriven;
     }
     if matches!(state.record, RecordState::Recording(_)) {
-        return Cadence::Interval(RECORDING_INTERVAL);
+        // Only the page shows the level meter; elsewhere the clock is enough.
+        return Cadence::Interval(if state.route == crate::app::Route::Record {
+            METER_INTERVAL
+        } else {
+            RECORDING_INTERVAL
+        });
     }
     if state.playback.is_playing() {
         return Cadence::Interval(PLAYBACK_INTERVAL);
@@ -137,10 +179,15 @@ mod tests {
     }
 
     #[test]
-    fn recording_meters_at_ten_fps() {
+    fn the_level_meter_runs_at_thirty_fps_and_only_on_its_page() {
         let mut state = idle();
         state.capture_available = true;
         state.start_recording(Instant::now(), "2026-10-14 09:00:00");
+        assert_eq!(
+            repaint_interval(&state, Instant::now()),
+            Cadence::Interval(METER_INTERVAL)
+        );
+        state.route = crate::app::Route::Home;
         assert_eq!(
             repaint_interval(&state, Instant::now()),
             Cadence::Interval(RECORDING_INTERVAL)
@@ -234,6 +281,7 @@ mod tests {
         // Playback then recording: recording's cadence wins.
         state.toggle_playback();
         state.start_recording(Instant::now(), "2026-10-14 09:00:00");
+        state.route = crate::app::Route::Editor;
         assert_eq!(
             repaint_interval(&state, Instant::now()),
             Cadence::Interval(RECORDING_INTERVAL)

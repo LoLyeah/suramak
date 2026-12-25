@@ -1,29 +1,65 @@
-//! Export sheet (M9a): the deck's `Export…` button opens an anchored card —
-//! format chips, destination, `Save as…` (macOS/Windows rfd dialog) and the
-//! primary `Export` action — instead of the old fixed 148 px bottom band that
-//! collided with the floating record pill (critique H8/P1).
+//! The export sheet: choose a format, see the first lines, then copy or save.
 //!
-//! Formats are rendered by `suramak-core`'s export module; Linux uses the
-//! output path field (rfd is not a dependency there).
+//! The footer with **Copy** and **Export…** is outside the scrolling part, so it
+//! is on screen at every window size.
 
 use std::path::PathBuf;
 
-use egui::{pos2, Rect};
+use egui::Rect;
+use suramak_ui::deck::type_scale::desktop as ty;
 
 use crate::app::controls::{self, Tier};
 use crate::motion::Motion;
 use crate::theme::Tokens;
 
+use super::fields::{self, Field};
+use super::home::HAS_NATIVE_DIALOG;
+use super::views::{self, Sheet, SheetPart};
 use super::{AppState, Effect, ExportFormat, ExportTextMode};
 
-/// The sheet's designed width.
-pub const SHEET_WIDTH: f32 = 460.0;
+pub const SHEET_WIDTH: f32 = 480.0;
+const FOOTER: f32 = 56.0;
+/// Lines of the live preview.
+const PREVIEW_LINES: usize = 6;
+/// Segments rendered for it: more than six lines in every format.
+const PREVIEW_SEGMENTS: usize = 6;
+
+/// What a file is for; each kind offers only its own formats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Document,
+    Subtitles,
+    Data,
+}
+
+impl Kind {
+    const ALL: [(Kind, &'static str); 3] = [
+        (Kind::Document, "Document"),
+        (Kind::Subtitles, "Subtitles"),
+        (Kind::Data, "Data"),
+    ];
+
+    pub fn of(format: ExportFormat) -> Self {
+        match format {
+            ExportFormat::Md | ExportFormat::Txt => Kind::Document,
+            ExportFormat::Srt | ExportFormat::Vtt | ExportFormat::Ass => Kind::Subtitles,
+            ExportFormat::Json | ExportFormat::Tsv => Kind::Data,
+        }
+    }
+
+    pub fn formats(self) -> Vec<ExportFormat> {
+        ExportFormat::ALL
+            .into_iter()
+            .filter(|format| Kind::of(*format) == self)
+            .collect()
+    }
+}
 
 /// macOS/Windows: native save dialog (rfd). Linux: `None` — the path field is
 /// the destination affordance there.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-fn pick_save_dest(suggested: &str) -> Option<PathBuf> {
-    let mut dialog = rfd::FileDialog::new().set_title("Export transcript");
+pub fn pick_save_dest(title: &str, suggested: &str) -> Option<PathBuf> {
+    let mut dialog = rfd::FileDialog::new().set_title(title);
     let path = PathBuf::from(suggested);
     if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
         dialog = dialog.set_file_name(name);
@@ -35,7 +71,7 @@ fn pick_save_dest(suggested: &str) -> Option<PathBuf> {
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-fn pick_save_dest(_suggested: &str) -> Option<PathBuf> {
+pub fn pick_save_dest(_title: &str, _suggested: &str) -> Option<PathBuf> {
     None
 }
 
@@ -45,7 +81,7 @@ fn pick_save_dest(_suggested: &str) -> Option<PathBuf> {
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 fn pick_quote_card_dest(suggested: &std::path::Path) -> Option<PathBuf> {
     let mut dialog = rfd::FileDialog::new()
-        .set_title("Save quote card (PNG)")
+        .set_title("Save quote image")
         .add_filter("PNG image", &["png"]);
     if let Some(name) = suggested.file_name().and_then(|n| n.to_str()) {
         dialog = dialog.set_file_name(name);
@@ -67,18 +103,84 @@ fn pick_quote_card_dest(_suggested: &std::path::Path) -> Option<PathBuf> {
     None
 }
 
-/// Whether this build offers the native save dialog.
-const HAS_NATIVE_DIALOG: bool = cfg!(any(target_os = "macos", target_os = "windows"));
+impl AppState {
+    /// The chosen format's text, exactly as Export… would write it.
+    pub fn export_text(&self) -> Result<String, String> {
+        let editor = self.editor.as_ref().ok_or("No transcript is open.")?;
+        self.render_for_export(&editor.snapshot(), None)
+    }
 
-/// The export sheet: an anchored card under the deck's `Export…` button.
-/// Closes on a click outside (or when the editor is left).
-///
-/// M9c motion: **open = base fade + 2 pt rise; close = fast fade** (the brief's
-/// "exits faster than enters"). The fade id is computed on every editor frame —
-/// including while the sheet is closed — so the animation is registered at 0
-/// before the first open, and a rapid open/close flip retargets from the
-/// current value (never a snap-back, never a queue). Under Reduce Motion both
-/// directions snap.
+    /// The first lines of [`Self::export_text`], from the first segments only:
+    /// the length of the transcript must not cost anything here.
+    fn export_sample(&self) -> Result<String, String> {
+        let editor = self.editor.as_ref().ok_or("No transcript is open.")?;
+        let mut head = suramak_core::transcript::Transcript {
+            segments: Vec::new(),
+            title: editor.transcript.title.clone(),
+            source: editor.transcript.source.clone(),
+            model: editor.transcript.model.clone(),
+            language: editor.transcript.language.clone(),
+            audio_path: editor.transcript.audio_path.clone(),
+            ..editor.transcript
+        };
+        head.segments = editor
+            .transcript
+            .segments
+            .iter()
+            .zip(&editor.buffers)
+            .take(PREVIEW_SEGMENTS)
+            .map(|(segment, text)| suramak_core::transcript::Segment {
+                text: text.clone(),
+                ..segment.clone()
+            })
+            .collect();
+        let count = head.segments.len();
+        let text = self.render_for_export(&head, Some(count))?;
+        Ok(text
+            .lines()
+            .take(PREVIEW_LINES)
+            .collect::<Vec<_>>()
+            .join("\n"))
+    }
+
+    fn render_for_export(
+        &self,
+        snapshot: &suramak_core::transcript::Transcript,
+        translations: Option<usize>,
+    ) -> Result<String, String> {
+        let format = self.export.format;
+        let cleaned;
+        let transcript = if self.export.mode == ExportTextMode::Clean {
+            cleaned = suramak_core::textrules::preview(
+                snapshot,
+                &self.text_settings.rules(),
+                &self.export.clean,
+            )
+            .apply(snapshot);
+            &cleaned
+        } else {
+            snapshot
+        };
+        if self.export.bilingual && format.supports_bilingual() {
+            if let Some(editor) = &self.editor {
+                let mut records = editor.translation_records_for_export();
+                if let Some(count) = translations {
+                    records.retain(|(idx, _)| {
+                        transcript.segments[..count.min(transcript.segments.len())]
+                            .iter()
+                            .any(|segment| segment.idx == *idx)
+                    });
+                }
+                if !records.is_empty() {
+                    return format.render_bilingual(transcript, &records);
+                }
+            }
+        }
+        format.render(transcript)
+    }
+}
+
+/// Draws the sheet under `anchor` while it is open or fading out.
 pub fn sheet(
     ctx: &egui::Context,
     tokens: &Tokens,
@@ -87,53 +189,33 @@ pub fn sheet(
     effects: &mut Vec<Effect>,
     anchor: Rect,
 ) {
+    let id = egui::Id::new("suramak-export-sheet");
+    let settled = views::was_open(ctx, id, state.export.open);
     let fade = sheet_fade(motion, ctx, state.export.open);
     if !sheet_visible(fade) {
         return;
     }
-    let pos = pos2(
-        (anchor.right() - SHEET_WIDTH).max(anchor.left()),
-        anchor.bottom() + 8.0 + crate::motion::rise(fade, 2.0),
-    );
-    let area = egui::Area::new(egui::Id::new("suramak-export-sheet"))
-        .order(egui::Order::Foreground)
-        .fixed_pos(pos)
-        .movable(false)
-        .constrain(true)
-        // The sheet does its own fade; a closing sheet takes no input.
-        .interactable(state.export.open)
-        .fade_in(false)
-        .show(ctx, |ui| {
-            ui.set_opacity(fade);
-            egui::Frame::NONE
-                .fill(tokens.card)
-                .stroke(egui::Stroke::new(tokens.stroke.hairline, tokens.hairline))
-                .corner_radius(egui::CornerRadius::same(tokens.radius.card))
-                .shadow(tokens.card_shadow)
-                .inner_margin(egui::Margin::same(tokens.space.l as i8))
-                .show(ui, |ui| {
-                    ui.set_min_width(SHEET_WIDTH - tokens.space.l * 2.0);
-                    ui.set_max_width(SHEET_WIDTH - tokens.space.l * 2.0);
-                    let max_h = (ctx.content_rect().height() - 120.0).max(260.0);
-                    egui::ScrollArea::vertical()
-                        .id_salt("suramak-export-sheet-scroll")
-                        .max_height(max_h)
-                        .show(ui, |ui| {
-                            ui.vertical(|ui| {
-                                contents(ui, tokens, motion, state, effects);
-                            });
-                        });
-                });
-        });
-
-    // Click outside the sheet (and outside the deck button) dismisses it —
-    // only while it is open (the closing fade takes no input).
-    if state.export.open && ctx.input(|i| i.pointer.any_click()) {
-        if let Some(pointer) = ctx.input(|i| i.pointer.interact_pos()) {
-            if !area.response.rect.contains(pointer) && !anchor.contains(pointer) {
-                state.export.open = false;
-            }
-        }
+    // Clean text is always computed from the current words.
+    if state.export.open
+        && state.export.mode == ExportTextMode::Clean
+        && state.export.preview.is_none()
+    {
+        state.preview_clean_export();
+    }
+    let sheet = Sheet {
+        id,
+        anchor,
+        width: SHEET_WIDTH,
+        footer: FOOTER,
+        fade,
+        open: state.export.open,
+    };
+    let rect = sheet.show(ctx, tokens, |ui, part| match part {
+        SheetPart::Body => contents(ui, tokens, motion, state, effects),
+        SheetPart::Footer => footer(ui, tokens, motion, state, effects),
+    });
+    if settled && !egui::Popup::is_any_open(ctx) && views::clicked_outside(ctx, &[rect, anchor]) {
+        state.export.open = false;
     }
 }
 
@@ -156,7 +238,17 @@ pub fn sheet_visible(fade: f32) -> bool {
     fade > 0.002
 }
 
-/// The sheet's contents: format chips, destination + actions, result line.
+fn caption(ui: &mut egui::Ui, tokens: &Tokens, text: &str) {
+    ui.add(
+        egui::Label::new(
+            egui::RichText::new(text)
+                .font(ty::meta())
+                .color(tokens.ink_soft),
+        )
+        .wrap(),
+    );
+}
+
 fn contents(
     ui: &mut egui::Ui,
     tokens: &Tokens,
@@ -164,133 +256,177 @@ fn contents(
     state: &mut AppState,
     effects: &mut Vec<Effect>,
 ) {
-    ui.horizontal(|ui| {
-        ui.label(
-            egui::RichText::new("Export")
-                .font(egui::FontId::new(17.0, crate::theme::sans_semibold()))
-                .color(tokens.ink),
-        );
-    });
+    ui.label(
+        egui::RichText::new("Export")
+            .font(ty::title())
+            .color(tokens.ink),
+    );
     ui.add_space(tokens.space.s);
-
-    // ---- format: one segmented control (secondary tier) ---------------------
+    let mut kind = Kind::of(state.export.format);
+    if controls::segmented(ui, tokens, motion, "export-kind", &mut kind, &Kind::ALL) {
+        state.set_export_format(kind.formats()[0]);
+    }
+    ui.add_space(tokens.space.s);
     let mut format = state.export.format;
-    let options: Vec<(ExportFormat, &str)> = ExportFormat::ALL
-        .iter()
-        .map(|format| (*format, format.label()))
+    let formats: Vec<(ExportFormat, &str)> = kind
+        .formats()
+        .into_iter()
+        .map(|format| (format, format.label()))
         .collect();
-    if controls::segmented(ui, tokens, motion, "export-format", &mut format, &options) {
+    if controls::segmented(ui, tokens, motion, "export-format", &mut format, &formats) {
         state.set_export_format(format);
     }
 
     ui.add_space(tokens.space.m);
-
-    // ---- M15.5: verbatim | clean, and the preview gate ----------------------
-    let mut mode = state.export.mode;
-    let options = [
-        (ExportTextMode::Verbatim, "Verbatim"),
-        (ExportTextMode::Clean, "Clean"),
-    ];
-    if controls::segmented(ui, tokens, motion, "export-text-mode", &mut mode, &options) {
-        state.set_export_mode(mode);
-    }
-    if state.export.mode == ExportTextMode::Clean {
-        clean_section(ui, tokens, motion, state);
-    }
+    preview(ui, tokens, state);
 
     ui.add_space(tokens.space.m);
-    bilingual_section(ui, tokens, motion, state, effects);
-
-    ui.add_space(tokens.space.m);
-
-    // ---- destination --------------------------------------------------------
-    ui.label(
-        egui::RichText::new("Destination")
-            .size(12.0)
-            .color(tokens.ink_soft),
-    );
-    ui.add_space(tokens.space.xs);
-    let width = ui.available_width();
-    let response = ui.add_sized(
-        [width, 24.0],
-        egui::TextEdit::singleline(&mut state.export.dest)
-            .hint_text("output path")
-            .text_color(tokens.ink),
-    );
-    if response.changed() {
-        let value = state.export.dest.clone();
-        state.set_export_dest(value);
+    let mut clean = state.export.mode == ExportTextMode::Clean;
+    if ui
+        .checkbox(&mut clean, "Clean up the text in this copy")
+        .changed()
+    {
+        state.set_export_mode(if clean {
+            ExportTextMode::Clean
+        } else {
+            ExportTextMode::Verbatim
+        });
     }
-
-    ui.add_space(tokens.space.m);
-    ui.horizontal(|ui| {
-        if HAS_NATIVE_DIALOG {
-            let save_as = controls::button(
-                ui,
-                tokens,
-                motion,
-                "export-save-as",
-                "Save as…",
-                Tier::Secondary,
-                true,
-            );
-            if save_as.clicked() {
-                let suggested = state.export.dest.clone();
-                if let Some(path) = pick_save_dest(&suggested) {
-                    state.set_export_dest(path.to_string_lossy().into_owned());
-                }
-            }
-            ui.add_space(tokens.space.s);
+    if clean {
+        clean_section(ui, tokens, state);
+    }
+    if kind == Kind::Subtitles {
+        ui.add_space(tokens.space.m);
+        bilingual_section(ui, tokens, motion, state, effects);
+    }
+    if !HAS_NATIVE_DIALOG {
+        ui.add_space(tokens.space.m);
+        ui.label(
+            egui::RichText::new("Save as")
+                .font(ty::label())
+                .color(tokens.ink_soft),
+        );
+        let mut dest = state.export.dest.clone();
+        let width = ui.available_width();
+        if fields::field(
+            ui,
+            tokens,
+            "export-dest",
+            &mut dest,
+            Field::new("Save as", width).hint("File path"),
+        )
+        .changed()
+        {
+            state.set_export_dest(dest);
         }
+    }
+    if kind == Kind::Document {
+        ui.add_space(tokens.space.m);
+        quote_card_section(ui, tokens, motion, state, effects);
+    }
+}
+
+/// The first lines of the file, always up to date.
+fn preview(ui: &mut egui::Ui, tokens: &Tokens, state: &AppState) {
+    let sample = state.export_sample();
+    let (text, ink) = match &sample {
+        Ok(text) if text.trim().is_empty() => ("This transcript is empty.", tokens.ink_soft),
+        Ok(text) => (text.as_str(), tokens.ink),
+        Err(reason) => (reason.as_str(), tokens.record_red_text),
+    };
+    let row = ui.fonts_mut(|fonts| fonts.row_height(&ty::mono()));
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(
+            ui.available_width(),
+            row * PREVIEW_LINES as f32 + tokens.space.s * 2.0,
+        ),
+        egui::Sense::hover(),
+    );
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Label, true, format!("Preview: {text}"))
+    });
+    let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+    painter.rect_filled(
+        rect,
+        egui::CornerRadius::same(tokens.radius.control),
+        tokens.panel_faint,
+    );
+    for (index, line) in text.lines().take(PREVIEW_LINES).enumerate() {
+        let galley = super::elided_galley(
+            &painter,
+            line,
+            ty::mono(),
+            ink,
+            rect.width() - tokens.space.m * 2.0,
+        );
+        painter.galley(
+            rect.min + egui::vec2(tokens.space.m, tokens.space.s + row * index as f32),
+            galley,
+            ink,
+        );
+    }
+}
+
+fn footer(
+    ui: &mut egui::Ui,
+    tokens: &Tokens,
+    motion: &Motion,
+    state: &mut AppState,
+    effects: &mut Vec<Effect>,
+) {
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        let label = match (state.export.running, HAS_NATIVE_DIALOG) {
+            (true, _) => "Exporting…",
+            (false, true) => "Export…",
+            (false, false) => "Export",
+        };
+        let ready = state.editor.is_some() && !state.export.running;
         let export = controls::button(
             ui,
             tokens,
             motion,
             "export-run",
-            if state.export.mode == ExportTextMode::Clean && state.export.preview.is_some() {
-                "Apply & export"
-            } else {
-                "Export"
-            },
+            label,
             Tier::Primary,
-            state.editor.is_some(),
+            ready,
         );
         if export.clicked() {
-            effects.extend(state.start_export());
+            if HAS_NATIVE_DIALOG {
+                if let Some(path) = pick_save_dest("Export transcript", &state.export.dest) {
+                    state.set_export_dest(path.to_string_lossy().into_owned());
+                    effects.extend(state.start_export());
+                }
+            } else {
+                effects.extend(state.start_export());
+            }
         }
+        let copy = controls::button(
+            ui,
+            tokens,
+            motion,
+            "export-copy",
+            "Copy",
+            Tier::Secondary,
+            ready,
+        );
+        if copy.clicked() {
+            state.export.result = Some(state.export_text().map(|text| {
+                ui.ctx().copy_text(text);
+                format!("Copied as {}", state.export.format.label())
+            }));
+        }
+        let (text, ink) = match &state.export.result {
+            Some(Ok(note)) => (note.as_str(), tokens.ink_soft),
+            Some(Err(reason)) => (reason.as_str(), tokens.record_red_text),
+            None => return,
+        };
+        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            ui.add(
+                egui::Label::new(egui::RichText::new(text).font(ty::meta()).color(ink)).truncate(),
+            )
+            .on_hover_text(text);
+        });
     });
-
-    ui.add_space(tokens.space.s);
-    match &state.export.result {
-        Some(Ok(message)) => {
-            ui.label(
-                egui::RichText::new(message)
-                    .size(11.5)
-                    .color(tokens.ink_soft),
-            );
-        }
-        Some(Err(message)) => {
-            ui.label(
-                egui::RichText::new(message)
-                    .size(11.5)
-                    .color(tokens.record_red_text),
-            );
-        }
-        None => {
-            ui.label(
-                egui::RichText::new(
-                    "Markdown, plain text, JSON, SRT, WebVTT or ASS — written locally.",
-                )
-                .size(11.5)
-                .color(tokens.ink_soft),
-            );
-        }
-    }
-
-    ui.add_space(tokens.space.m);
-    ui.separator();
-    ui.add_space(tokens.space.s);
-    quote_card_section(ui, tokens, motion, state, effects);
 }
 
 /// Emits [`Effect::SaveQuoteCard`] once the user confirms saving a quote card.
@@ -314,9 +450,7 @@ fn confirm_quote_card_save(state: &mut AppState, effects: &mut Vec<Effect>) -> b
     true
 }
 
-/// M18.2: local quote-card PNG export (1200 px wide, auto height).
-/// Nothing is written until the user clicks "Save PNG"; cancelling the save
-/// dialog writes nothing and never leaves a spinner running.
+/// An image of one segment, for sharing.
 fn quote_card_section(
     ui: &mut egui::Ui,
     tokens: &Tokens,
@@ -324,238 +458,152 @@ fn quote_card_section(
     state: &mut AppState,
     effects: &mut Vec<Effect>,
 ) {
-    ui.label(
-        egui::RichText::new("Quote card (PNG)")
-            .font(egui::FontId::new(15.0, crate::theme::sans_semibold()))
-            .color(tokens.ink),
-    );
-    let target_desc = match state.quote_card.segment_idx {
-        Some(idx) => format!("Segment {} · 1200 px wide, auto height", idx + 1),
-        None => "Active segment · 1200 px wide, auto height".to_string(),
+    let Some(segment) = state.quote_card.segment_idx else {
+        if controls::button(
+            ui,
+            tokens,
+            motion,
+            "quote-card-open",
+            "Make a quote image…",
+            Tier::Tertiary,
+            state.editor.is_some(),
+        )
+        .clicked()
+        {
+            let focused = state
+                .editor
+                .as_ref()
+                .and_then(|editor| editor.caret)
+                .map_or(0, |(idx, _)| idx);
+            state.open_quote_card(focused);
+        }
+        return;
     };
     ui.label(
-        egui::RichText::new(target_desc)
-            .size(11.0)
-            .color(tokens.ink_soft),
+        egui::RichText::new(format!("Quote image of segment {}", segment + 1))
+            .font(ty::body_strong())
+            .color(tokens.ink),
     );
     ui.add_space(tokens.space.xs);
-
-    let speaker_toggle = ui.checkbox(
-        &mut state.quote_card.include_speakers,
-        "Include speaker attribution",
-    );
-    if speaker_toggle.changed() {
-        state.quote_card.status = None;
-    }
-
-    ui.add_space(tokens.space.xs);
-    let mut dark = state.quote_card.dark_theme;
-    let theme_options = [(false, "Light"), (true, "Dark")];
-    if controls::segmented(
-        ui,
-        tokens,
-        motion,
-        "quote-card-theme",
-        &mut dark,
-        &theme_options,
-    ) {
-        state.quote_card.dark_theme = dark;
-        state.quote_card.status = None;
-    }
-
-    ui.add_space(tokens.space.s);
-    ui.label(
-        egui::RichText::new("Image destination")
-            .size(12.0)
-            .color(tokens.ink_soft),
-    );
-    ui.add_space(tokens.space.xs);
-    let mut dest_str = state.quote_card.dest.to_string_lossy().into_owned();
-    let width = ui.available_width();
-    let edit = ui.add_sized(
-        [width, 24.0],
-        egui::TextEdit::singleline(&mut dest_str)
-            .hint_text("quote-card.png")
-            .text_color(tokens.ink),
-    );
-    if edit.changed() {
-        state.quote_card.dest = PathBuf::from(dest_str);
-        state.quote_card.status = None;
-    }
-
-    ui.add_space(tokens.space.s);
     ui.horizontal(|ui| {
-        if HAS_NATIVE_DIALOG {
-            let save_as = controls::button(
-                ui,
-                tokens,
-                motion,
-                "quote-card-save-as",
-                "Save as…",
-                Tier::Secondary,
-                !state.quote_card.saving,
-            );
-            if save_as.clicked() {
-                if let Some(path) = pick_quote_card_dest(&state.quote_card.dest) {
-                    state.quote_card.dest = path;
-                    state.quote_card.status = None;
-                }
-            }
-            ui.add_space(tokens.space.s);
+        let mut dark = state.quote_card.dark_theme;
+        if controls::segmented(
+            ui,
+            tokens,
+            motion,
+            "quote-card-theme",
+            &mut dark,
+            &[(false, "Light"), (true, "Dark")],
+        ) {
+            state.quote_card.dark_theme = dark;
+            state.quote_card.status = None;
         }
-        let can_save = state.editor.is_some()
-            && !state.quote_card.saving
-            && !state.quote_card.dest.as_os_str().is_empty();
-        let save_btn = controls::button(
+        if ui
+            .checkbox(&mut state.quote_card.include_speakers, "Speaker name")
+            .changed()
+        {
+            state.quote_card.status = None;
+        }
+    });
+    if !HAS_NATIVE_DIALOG {
+        let mut dest = state.quote_card.dest.to_string_lossy().into_owned();
+        let width = ui.available_width();
+        if fields::field(
+            ui,
+            tokens,
+            "quote-card-dest",
+            &mut dest,
+            Field::new("Save the image as", width).hint("quote.png"),
+        )
+        .changed()
+        {
+            state.quote_card.dest = PathBuf::from(dest);
+        }
+    }
+    ui.add_space(tokens.space.xs);
+    ui.horizontal(|ui| {
+        let saving = state.quote_card.saving;
+        let save = controls::button(
             ui,
             tokens,
             motion,
             "quote-card-save",
-            if state.quote_card.saving {
-                "Saving…"
-            } else {
-                "Save PNG"
-            },
-            Tier::Primary,
-            can_save,
+            if saving { "Saving…" } else { "Save image…" },
+            Tier::Secondary,
+            state.editor.is_some() && !saving,
         );
-        if save_btn.clicked() {
-            confirm_quote_card_save(state, effects);
+        if save.clicked() {
+            let dest = if HAS_NATIVE_DIALOG {
+                pick_quote_card_dest(&state.quote_card.dest)
+            } else {
+                Some(state.quote_card.dest.clone())
+            };
+            if let Some(dest) = dest {
+                state.quote_card.dest = dest;
+                confirm_quote_card_save(state, effects);
+            }
+        }
+        if let Some(status) = &state.quote_card.status {
+            let ink = if status.starts_with("Failed") {
+                tokens.record_red_text
+            } else {
+                tokens.ink_soft
+            };
+            ui.label(egui::RichText::new(status).font(ty::meta()).color(ink));
         }
     });
-
-    ui.add_space(tokens.space.xs);
-    if state.quote_card.saving {
-        ui.label(
-            egui::RichText::new("Rendering quote card locally…")
-                .size(11.0)
-                .color(tokens.ink_soft),
-        );
-    } else if let Some(status) = &state.quote_card.status {
-        let color = if status.starts_with("Failed") {
-            tokens.record_red_text
-        } else {
-            tokens.ink_soft
-        };
-        ui.label(egui::RichText::new(status).size(11.0).color(color));
-    } else {
-        ui.label(
-            egui::RichText::new(
-                "Local PNG only — nothing is uploaded or written until you confirm Save PNG.",
-            )
-            .size(11.0)
-            .color(tokens.ink_soft),
-        );
-    }
 }
 
-/// The clean-export controls: three opt-in transforms, the Preview action, and
-/// the diff the preview produced.
-///
-/// The diff is the only thing between the toggle and a cleaned file: Export is
-/// refused (and says so) until a preview exists, and the preview is dropped
-/// whenever the transcript or an option changes. Nothing here writes.
-fn clean_section(ui: &mut egui::Ui, tokens: &Tokens, motion: &Motion, state: &mut AppState) {
-    ui.add_space(tokens.space.s);
+/// Which clean-ups the copy gets, and what they change.
+fn clean_section(ui: &mut egui::Ui, tokens: &Tokens, state: &mut AppState) {
     let mut clean = state.export.clean;
     let mut changed = false;
-    for (label, flag, hint) in [
-        (
-            "Post-correction dictionary",
-            &mut clean.dictionary,
-            "Apply the stored dictionary to a derived copy — the transcript is not rewritten",
-        ),
-        (
-            "Indonesian normalization",
-            &mut clean.normalize,
-            "Opt-in colloquial → standard rewrites (word boundaries, code-switch aware)",
-        ),
-        (
-            "Collapse whitespace",
-            &mut clean.collapse_whitespace,
-            "Trim each line and fold runs of spaces — typography only",
-        ),
-    ] {
-        if ui.checkbox(flag, label).on_hover_text(hint).changed() {
-            changed = true;
+    ui.indent("export-clean", |ui| {
+        for (label, flag) in [
+            ("Use your replacements", &mut clean.dictionary),
+            (
+                "Write informal Indonesian in standard form",
+                &mut clean.normalize,
+            ),
+            ("Remove extra spaces", &mut clean.collapse_whitespace),
+        ] {
+            changed |= ui.checkbox(flag, label).changed();
         }
-    }
+    });
     if changed {
         state.set_clean_options(clean);
     }
-
+    let Some(preview) = &state.export.preview else {
+        return;
+    };
     ui.add_space(tokens.space.xs);
-    ui.horizontal(|ui| {
-        let preview = controls::button(
-            ui,
-            tokens,
-            motion,
-            "export-preview",
-            "Preview",
-            Tier::Secondary,
-            state.editor.is_some() && state.export.clean.any(),
-        );
-        if preview.clicked() {
-            let changed = state.preview_clean_export();
-            if !changed {
-                state.export.result = Some(Ok(
-                    "nothing to clean — the preview is empty; export verbatim instead".to_string(),
-                ));
-            }
-        }
-        if !state.export.clean.any() {
+    if preview.changed == 0 {
+        caption(ui, tokens, "Nothing in this transcript needs cleaning.");
+        return;
+    }
+    let total = super::count_noun(preview.rows.len(), "segment");
+    caption(
+        ui,
+        tokens,
+        &format!(
+            "Changes {} of {total}. The transcript itself stays as it is.",
+            preview.changed
+        ),
+    );
+    for row in preview.rows.iter().filter(|row| row.changed()).take(4) {
+        ui.horizontal_wrapped(|ui| {
             ui.label(
-                egui::RichText::new("choose at least one transform")
-                    .size(11.0)
+                egui::RichText::new(&row.before)
+                    .font(ty::meta())
+                    .strikethrough()
                     .color(tokens.ink_soft),
             );
-        }
-    });
-
-    match &state.export.preview {
-        Some(preview) => {
-            ui.add_space(tokens.space.xs);
             ui.label(
-                egui::RichText::new(preview.summary())
-                    .size(11.0)
-                    .color(tokens.ink_soft),
+                egui::RichText::new(&row.after)
+                    .font(ty::meta())
+                    .color(tokens.ink),
             );
-            egui::ScrollArea::vertical()
-                .id_salt("export-clean-diff")
-                .max_height(150.0)
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    for row in preview.rows.iter().filter(|row| row.changed()) {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(
-                                egui::RichText::new(format!("{} ", row.idx + 1))
-                                    .size(10.5)
-                                    .monospace()
-                                    .color(tokens.ink_soft),
-                            );
-                            ui.label(
-                                egui::RichText::new(&row.before)
-                                    .size(11.0)
-                                    .strikethrough()
-                                    .color(tokens.ink_soft),
-                            );
-                            ui.label(egui::RichText::new("→").size(11.0).color(tokens.ink_soft));
-                            ui.label(egui::RichText::new(&row.after).size(11.0).color(tokens.ink));
-                        });
-                    }
-                });
-        }
-        None => {
-            ui.add_space(tokens.space.xs);
-            ui.label(
-                egui::RichText::new(
-                    "Clean exports are previewed first: choose the transforms, press Preview, \
-                     then Apply & export.",
-                )
-                .size(11.0)
-                .color(tokens.ink_soft),
-            );
-        }
+        });
     }
 }
 
@@ -574,8 +622,8 @@ fn bilingual_section(
     use crate::app::bilingual::{BilingualState, BILINGUAL_ACTION_LABEL};
 
     ui.label(
-        egui::RichText::new("Bilingual export (opt-in)")
-            .size(12.0)
+        egui::RichText::new("Translation")
+            .font(ty::label())
             .color(tokens.ink_soft),
     );
     ui.add_space(tokens.space.xs);
@@ -612,10 +660,7 @@ fn bilingual_section(
         Tier::Secondary,
         can,
     )
-    .on_hover_text(
-        "Translate every segment with the configured endpoint, in bounded batches. \
-         Results land in the transcript's translation column and are editable.",
-    );
+    .on_hover_text("Translates every segment. You can edit the result.");
     if translate.clicked() {
         effects.extend(state.start_translation(None));
     }
@@ -639,13 +684,13 @@ fn bilingual_section(
                 }
                 ui.label(
                     egui::RichText::new(format!(
-                        "batch {}/{} · {} translated · {} failed",
+                        "Part {} of {}: {} translated, {} failed",
                         progress.batch.max(1),
                         progress.total.max(1),
                         progress.translated,
                         progress.failed
                     ))
-                    .size(11.0)
+                    .font(ty::meta())
                     .color(tokens.ink_soft),
                 );
             });
@@ -653,14 +698,14 @@ fn bilingual_section(
         BilingualState::Finished { run, .. } => {
             ui.label(
                 egui::RichText::new(run.summary())
-                    .size(11.0)
+                    .font(ty::meta())
                     .color(tokens.ink_soft),
             );
             if !run.failed.is_empty() {
                 for failure in run.failed.iter().take(5) {
                     ui.label(
                         egui::RichText::new(failure.label())
-                            .size(10.5)
+                            .font(ty::meta())
                             .color(tokens.record_red_text),
                     );
                 }
@@ -670,7 +715,7 @@ fn bilingual_section(
                             "and {} more failed segments",
                             run.failed.len() - 5
                         ))
-                        .size(10.5)
+                        .font(ty::meta())
                         .color(tokens.record_red_text),
                     );
                 }
@@ -683,7 +728,7 @@ fn bilingual_section(
                     Tier::Secondary,
                     true,
                 )
-                .on_hover_text("Re-sends only the failed segment ids");
+                .on_hover_text("Translates only what failed");
                 if retry.clicked() {
                     effects.extend(state.retry_failed_translations());
                 }
@@ -692,7 +737,7 @@ fn bilingual_section(
         BilingualState::Failed { message, .. } => {
             ui.label(
                 egui::RichText::new(message)
-                    .size(11.0)
+                    .font(ty::meta())
                     .color(tokens.record_red_text),
             );
             let retry = controls::button(
@@ -715,7 +760,7 @@ fn bilingual_section(
     // otherwise how many cues carry a translation and how many are stale.
     ui.label(
         egui::RichText::new(state.bilingual_status_line())
-            .size(10.5)
+            .font(ty::meta())
             .color(tokens.ink_soft),
     );
 
@@ -725,24 +770,12 @@ fn bilingual_section(
         .as_ref()
         .is_some_and(|editor| editor.translation_meta.iter().any(Option::is_some));
     let mut bilingual = state.export.bilingual;
-    let toggle = ui
-        .add_enabled(
-            has_translation && state.export.format.supports_bilingual(),
-            egui::Checkbox::new(&mut bilingual, "Include the translation in SRT/VTT/ASS"),
-        )
-        .on_hover_text(
-            "Stacked output: the transcript's line first, the translation directly beneath \
-             (ASS uses the top/bottom style pair). Nothing is written until Export.",
-        );
+    let toggle = ui.add_enabled(
+        has_translation,
+        egui::Checkbox::new(&mut bilingual, "Show the translation under each line"),
+    );
     if toggle.changed() {
         state.export.bilingual = bilingual;
-    }
-    if !state.export.format.supports_bilingual() {
-        ui.label(
-            egui::RichText::new("choose SRT, VTT or ASS to include the translation")
-                .size(10.5)
-                .color(tokens.ink_soft),
-        );
     }
 }
 
@@ -878,7 +911,7 @@ mod tests {
                 &motion,
                 &mut state,
                 &mut effects,
-                Rect::from_min_size(pos2(20.0, 20.0), egui::vec2(100.0, 28.0)),
+                Rect::from_min_size(egui::pos2(20.0, 20.0), egui::vec2(100.0, 28.0)),
             );
         });
         assert!(effects.is_empty());
@@ -897,5 +930,97 @@ mod tests {
                 dest,
             }] if *id == transcript_id && dest == &PathBuf::from("rapat-quote.png")
         ));
+    }
+
+    /// P1-1: at the smallest supported window, and at the common one, both
+    /// footer buttons are inside the window and inside the sheet, whatever the
+    /// body holds.
+    #[test]
+    fn copy_and_export_are_always_on_screen() {
+        for size in [egui::vec2(900.0, 600.0), egui::vec2(1280.0, 800.0)] {
+            for format in ExportFormat::ALL {
+                let ctx = egui::Context::default();
+                crate::theme::install_fonts(&ctx);
+                let mut state = AppState::new();
+                state.on_transcript_loaded(sample());
+                state.route = super::super::Route::Editor;
+                state.set_export_format(format);
+                state.export.mode = ExportTextMode::Clean;
+                state.export.open = true;
+                let mut output = egui::FullOutput::default();
+                for step in 0..6 {
+                    output = ctx.run(
+                        egui::RawInput {
+                            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, size)),
+                            time: Some(f64::from(step) * 0.5),
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            crate::app::views::draw(ctx, &mut state);
+                        },
+                    );
+                }
+                let run = if HAS_NATIVE_DIALOG {
+                    "Export…"
+                } else {
+                    "Export"
+                };
+                // The header has the same two words; the sheet's are the lower.
+                for label in [run, "Copy"] {
+                    let lowest = output
+                        .shapes
+                        .iter()
+                        .filter_map(|clipped| match &clipped.shape {
+                            egui::Shape::Text(text) if text.galley.text() == label => {
+                                let rect = clipped.shape.visual_bounding_rect();
+                                clipped.clip_rect.contains_rect(rect).then_some(rect)
+                            }
+                            _ => None,
+                        })
+                        .max_by(|a, b| a.top().total_cmp(&b.top()))
+                        .unwrap_or_else(|| panic!("{label} is not visible at {size:?}"));
+                    assert!(lowest.top() > 200.0, "{label} in the footer: {lowest:?}");
+                    assert!(lowest.bottom() <= size.y, "{label} at {size:?}: {lowest:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_preview_is_the_start_of_the_file() {
+        let mut state = AppState::new();
+        state.on_transcript_loaded(sample());
+        for format in ExportFormat::ALL {
+            state.set_export_format(format);
+            let sample = state.export_sample().expect("sample");
+            assert!(sample.lines().count() <= PREVIEW_LINES);
+            // JSON carries the whole file's fields first; the rest starts alike.
+            let full = state.export_text().expect("text");
+            assert_eq!(sample.lines().next(), full.lines().next(), "{format:?}");
+        }
+        assert_eq!(Kind::Subtitles.formats().len(), 3);
+        let all: usize = Kind::ALL.iter().map(|(kind, _)| kind.formats().len()).sum();
+        assert_eq!(all, ExportFormat::ALL.len(), "every format has a place");
+    }
+
+    fn sample() -> suramak_core::transcript::Transcript {
+        let segments = (0..40)
+            .map(|idx| suramak_core::transcript::Segment {
+                idx,
+                start_ms: i64::from(idx) * 4_000,
+                end_ms: i64::from(idx) * 4_000 + 3_500,
+                text: format!("Segment  number {idx} with some words in it."),
+            })
+            .collect();
+        suramak_core::transcript::Transcript::new(
+            "Weekly planning".to_owned(),
+            suramak_core::transcript::Source::File {
+                name: "weekly.wav".to_owned(),
+            },
+            "small".to_owned(),
+            Some("en".to_owned()),
+            None,
+            segments,
+        )
     }
 }

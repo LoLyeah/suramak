@@ -1,24 +1,8 @@
-//! Settings route (M3; M6 multi-source list; M9a appearance row; M9e scroll).
-//!
-//! Engine, default model/language, **appearance (System | Light | Dark)**,
-//! keep_audio + the checkbox list of recording inputs (devices, system audio,
-//! "Only an app…" with its running-audio-process picker), the recordings
-//! folder, and the polish section (base URL / model / keychain key).
-//!
-//! All form rules live in `app::settings_form` (egui-free, unit-tested); this
-//! view edits that form and asks the runtime to persist it
-//! (`Effect::SaveSettings`). M9a: painted controls, the one navigation pattern
-//! (Home, top-right) and the tokens; the appearance is applied live when the
-//! form saves (no restart).
-//!
-//! M9e (P2-3): the form lives in a `ScrollArea` and lays out **in flow** —
-//! at the app's own 900×600 minimum the form is taller than the pane, and
-//! Save/Reset must stay reachable (scroll to them) instead of dead-ending.
-//! Flow layout also lets the long captions wrap instead of clipping mid-word.
-//! The visual composition is unchanged: the 150 pt label column, 26 pt rows,
-//! serif section headings, Save/Reset at the form's end.
+//! Settings, in five sections. A change applies at once and is written by
+//! itself; there is no Save button. Free text is written after a short pause.
 
-use egui::{pos2, FontFamily, FontId, Rect};
+use egui::{pos2, Rect};
+use suramak_ui::deck::type_scale::desktop as ty;
 
 use suramak_asr::capture::AudioProcessInfo;
 use suramak_core::models as core_models;
@@ -30,6 +14,7 @@ use crate::hud::InsertionPreference;
 use crate::motion::Motion;
 use crate::theme::Tokens;
 
+use super::fields::{self, Field};
 use super::model_manager::DownloadState;
 use super::settings_form::{self, PolishBackendChoice, SettingsForm, LANGUAGES};
 use super::views::{pane_caption, pane_title, PANE_PAD_X};
@@ -62,18 +47,33 @@ fn hud_supported() -> bool {
     suramak_taps::hotkey::hotkey_runtime_supported()
 }
 
-const ROW_H: f32 = 26.0;
+const ROW_H: f32 = 30.0;
 const LABEL_W: f32 = 150.0;
-/// Air kept between the scroll viewport's bottom edge and an **opaque** record
-/// pill's top edge (M14e): a painted pill hides whatever is under it, so the
-/// viewport must end above it.
-const PILL_CLEARANCE: f32 = 10.0;
-/// Tail reserve for the **glass** pill case (macOS 26+): content still scrolls
-/// under the real material (the intended floating look), so the form's actions
-/// need to clear it at the end of the scroll — the M9e value, unchanged.
-const GLASS_FORM_BOTTOM_RESERVE: f32 = 76.0;
-/// Tail reserve when the viewport already ends above a painted pill: only air.
-const PAINTED_FORM_BOTTOM_RESERVE: f32 = 14.0;
+
+/// The five parts of the page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Section {
+    #[default]
+    Transcription,
+    Recording,
+    Appearance,
+    Storage,
+    Updates,
+}
+
+impl Section {
+    const ALL: [(Section, &'static str); 5] = [
+        (Section::Transcription, "Transcription"),
+        (Section::Recording, "Recording"),
+        (Section::Appearance, "Appearance"),
+        (Section::Storage, "Storage & backup"),
+        (Section::Updates, "Updates"),
+    ];
+}
+
+/// What this app sends anywhere, in one sentence.
+pub const PRIVACY_LINE: &str = "Audio and transcripts stay on this computer. Suramak goes online \
+     only to download models, to check for updates, and to reach an AI service you set up yourself.";
 
 pub fn ui(
     ui: &mut egui::Ui,
@@ -87,15 +87,10 @@ pub fn ui(
     let right = rect.right() - PANE_PAD_X;
 
     ui.horizontal(|ui| {
-        ui.add_space(PANE_PAD_X - 8.0);
+        ui.add_space(PANE_PAD_X);
         ui.vertical(|ui| {
             pane_title(ui, "Settings", tokens);
-            pane_caption(
-                ui,
-                "Everything is stored locally (settings.toml); nothing here leaves this machine except model downloads and polish calls",
-                tokens,
-                false,
-            );
+            save_status(ui, tokens, motion, state);
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
             ui.add_space(PANE_PAD_X - 8.0);
@@ -104,288 +99,262 @@ pub fn ui(
             }
         });
     });
-
-    // M9e (P2-3): the form scrolls. Everything below the header — sections,
-    // rows and the Save/Reset actions — lives inside the scroll area, so at
-    // 900×600 the form is reachable end to end (the actions are its tail).
-    //
-    // M14e (two Windows findings at once):
-    // * top — the scroll starts **below the header as measured**, not at a
-    //   mac-tuned 96 pt. A platform whose fonts set the title/caption block
-    //   taller had the scroll's clip edge cut into the first heading
-    //   ("Appearance" clipped at the top of the scroll).
-    // * bottom — when the pill is the **painted** fallback (Windows, Linux, a
-    //   pre-26 Mac) the viewport ends above its actual rect: a painted pill is
-    //   opaque and hid "Check for new versions in the background" mid-scroll,
-    //   which the old 76 pt *content* reserve only fixed at the very end of the
-    //   scroll. Real glass (macOS 26+) is designed to float over content and
-    //   keeps the old geometry exactly — the owner's Mac scrolls correctly
-    //   today, so its layout is untouched.
-    // `min_rect` here is the pane's max rect (a CentralPanel ui starts at its
-    // full height), so the header's true end is the **flow cursor** after it.
-    let header_bottom = ui.cursor().top();
-    let viewport = ui.ctx().viewport_rect();
-    let pill = suramak_glass::float_rect(
-        (viewport.width(), viewport.height()),
-        ui.ctx().pixels_per_point(),
+    let tabs = Rect::from_min_max(
+        pos2(left, ui.cursor().top() + tokens.space.s),
+        pos2(right, ui.cursor().top() + tokens.space.s + 30.0),
     );
-    let pill_top = viewport.min.y + pill.y;
-    let painted_pill = !state.float_glass;
-    let scroll_top = header_bottom.max(rect.top() + 96.0) + 10.0;
-    let scroll_bottom = if painted_pill {
-        (pill_top - PILL_CLEARANCE).min(rect.bottom() - 6.0)
-    } else {
-        rect.bottom() - 6.0
-    }
-    .max(scroll_top + 120.0);
-    let tail_reserve = if painted_pill {
-        PAINTED_FORM_BOTTOM_RESERVE
-    } else {
-        GLASS_FORM_BOTTOM_RESERVE
-    };
-    let scroll_rect = Rect::from_min_max(pos2(left, scroll_top), pos2(right, scroll_bottom));
-    ui.scope_builder(egui::UiBuilder::new().max_rect(scroll_rect), |ui| {
+    ui.scope_builder(egui::UiBuilder::new().max_rect(tabs), |ui| {
+        controls::segmented(
+            ui,
+            tokens,
+            motion,
+            "settings-section",
+            &mut state.settings_section,
+            &Section::ALL,
+        );
+    });
+    let body = Rect::from_min_max(
+        pos2(left, tabs.bottom() + tokens.space.s),
+        pos2(right, rect.bottom()),
+    );
+    // The round Record button stands in the corner; text stays clear of it.
+    let text_width = body.width() - super::views::RECORD_ROUND;
+    let section = state.settings_section;
+    ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
         egui::ScrollArea::vertical()
-            // The salt keeps this form's scroll offset its own: both this and
-            // the models table are children of the same central panel, so
-            // without it egui hands them the same id and the offset leaks
-            // across views (Models would open mid-table after scrolling here).
-            .id_salt("settings-form")
+            // Every section keeps its own scroll position.
+            .id_salt(("settings-form", section as u8))
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                // A hair of air under the clip edge: a heading scrolled to the
-                // top must not touch it.
-                ui.add_space(2.0);
-                form(ui, tokens, motion, state, effects, tail_reserve);
+                ui.set_max_width(text_width);
+                form(ui, tokens, motion, state, effects, section);
+                ui.add_space(super::views::PILL_CLEARANCE);
             });
     });
 }
 
-/// The scrollable form body (flow layout).
+/// "Saved", "Saving…" or why it was not saved.
+fn save_status(ui: &mut egui::Ui, tokens: &Tokens, motion: &Motion, state: &AppState) {
+    let (text, error) = if state.settings_waiting() {
+        ("Saving…", false)
+    } else {
+        match &state.settings_form.status {
+            Some(Err(reason)) => (reason.as_str(), true),
+            Some(Ok(note)) => (note.as_str(), false),
+            None => ("Changes are saved as you make them.", false),
+        }
+    };
+    ui.horizontal(|ui| {
+        super::views::status_caption(ui, tokens, motion, "settings-status", Some((text, error)));
+    });
+}
+
 fn form(
     ui: &mut egui::Ui,
     tokens: &Tokens,
     motion: &Motion,
     state: &mut AppState,
     effects: &mut Vec<Effect>,
-    tail_reserve: f32,
+    section: Section,
 ) {
-    // The form sections borrow only `state.settings_form`; snapshots are
-    // copied out first so the borrows stay disjoint.
-    let devices = state.audio_devices.clone();
-    let device_error = state.audio_devices_error.clone();
-    let processes = state.audio_processes.clone();
-    let processes_error = state.audio_processes_error.clone();
-    let capture_available = state.capture_available;
-    let slm_rows = state.slm_rows.clone();
-    let slm_load_state = state.slm_load_state.clone();
-    let slm_runtime_available = state.slm_runtime_available;
-    let polish_gate_reason = state.polish_gate_reason.clone();
-    let update_status = state.update_status.clone();
-
     let mut dirty = false;
-    // The form is borrowed in two spans (M14e): the readiness list between them
-    // needs the whole state (probe + download), which cannot coexist with the
-    // form borrow.
-    dirty |= transcription_section_head(ui, tokens, &mut state.settings_form);
-    fast_engine_readiness(ui, tokens, motion, state, effects);
-    {
-        let form = &mut state.settings_form;
-        dirty |= transcription_section_tail(ui, tokens, motion, form);
-        dirty |= appearance_section(ui, tokens, motion, form);
-        dirty |= audio_source_section(
-            ui,
-            tokens,
-            motion,
-            form,
-            &devices,
-            device_error.as_deref(),
-            &processes,
-            processes_error.as_deref(),
-            capture_available,
-            effects,
-        );
-        dirty |= polish_section(
-            ui,
-            tokens,
-            motion,
-            form,
-            &slm_rows,
-            &slm_load_state,
-            slm_runtime_available,
-            polish_gate_reason.as_deref(),
-            effects,
-        );
-        dirty |= updates_section(ui, tokens, motion, form, &update_status, effects);
-        dirty |= watch_section(ui, tokens, motion, form);
-    }
-    dirty |= text_rules_section(ui, tokens, motion, state, effects);
-    // M16B: the Compact HUD section applies itself (a hotkey must not wait for
-    // the form's Save); it never contributes to `dirty`.
-    compact_hud_section(ui, tokens, motion, state, effects);
-    // M30.5: portable library backup export (runs immediately in background,
-    // never dirties `settings_form`).
-    library_backup_section(ui, tokens, motion, state, effects);
-
-    // ---- actions ------------------------------------------------------------
-    ui.add_space(10.0);
-    ui.horizontal(|ui| {
-        let save = controls::button(
-            ui,
-            tokens,
-            motion,
-            "settings-save",
-            "Save",
-            Tier::Primary,
-            true,
-        );
-        // M9c "applied" confirm: a subtle one-shot pulse around Save after a
-        // successful save (quick rise, calm fall, ends — then the timestamp
-        // is cleared). Reduce Motion skips it: the status line confirms.
-        let now = std::time::Instant::now();
-        if let Some(applied_at) = state.settings_form.applied_at {
-            let age = now.saturating_duration_since(applied_at);
-            if age.as_millis() as u64 >= settings_form::APPLIED_PULSE_MS {
-                state.settings_form.applied_at = None;
-            } else if !state.reduce_motion {
-                let pulse = settings_form::confirm_pulse(age);
-                let ring = save
-                    .rect
-                    .expand(controls::FOCUS_RING_EXPAND + (1.0 - pulse) * 3.0);
-                ui.painter().rect_stroke(
-                    ring,
-                    egui::CornerRadius::same(tokens.radius.control.saturating_add(2)),
-                    egui::Stroke::new(tokens.stroke.focus, tokens.accent.gamma_multiply(pulse)),
-                    egui::StrokeKind::Outside,
-                );
+    match section {
+        Section::Transcription => {
+            dirty |= model_section(ui, tokens, motion, &mut state.settings_form);
+            dirty |= engine_section(ui, tokens, motion, &mut state.settings_form);
+            if state.settings_form.fast_engine {
+                fast_engine_readiness(ui, tokens, motion, state, effects);
             }
+            dirty |= text_rules_section(ui, tokens, motion, state, effects);
+            let slm_rows = state.slm_rows.clone();
+            let slm_load_state = state.slm_load_state.clone();
+            let gate = state.polish_gate_reason.clone();
+            dirty |= polish_section(
+                ui,
+                tokens,
+                motion,
+                &mut state.settings_form,
+                &slm_rows,
+                &slm_load_state,
+                state.slm_runtime_available,
+                gate.as_deref(),
+                effects,
+            );
         }
-        if save.clicked() {
-            effects.extend(state.save_settings());
+        Section::Recording => {
+            dirty |= recording_section(ui, tokens, motion, &mut state.settings_form);
+            let devices = state.audio_devices.clone();
+            let device_error = state.audio_devices_error.clone();
+            let processes = state.audio_processes.clone();
+            let processes_error = state.audio_processes_error.clone();
+            dirty |= audio_source_section(
+                ui,
+                tokens,
+                motion,
+                &mut state.settings_form,
+                &devices,
+                device_error.as_deref(),
+                &processes,
+                processes_error.as_deref(),
+                state.capture_available,
+                effects,
+            );
+            compact_hud_section(ui, tokens, motion, state, effects);
         }
-        ui.add_space(6.0);
-        let reset = controls::button(
+        Section::Appearance => {
+            dirty |= appearance_section(ui, tokens, motion, &mut state.settings_form);
+            reading_section(ui, tokens, state);
+        }
+        Section::Storage => {
+            storage_section(ui, tokens, motion, &mut state.settings_form);
+            dirty |= watch_section(ui, tokens, motion, &mut state.settings_form);
+            library_backup_section(ui, tokens, motion, state, effects);
+            reset_section(ui, tokens, motion, state);
+        }
+        Section::Updates => {
+            let status = state.update_status.clone();
+            dirty |= updates_section(
+                ui,
+                tokens,
+                motion,
+                &mut state.settings_form,
+                &status,
+                effects,
+            );
+            self::section(ui, tokens, "Privacy");
+            row_caption(ui, tokens, PRIVACY_LINE, false);
+        }
+    }
+    if dirty {
+        let typing = super::keymap::text_edit_focused(ui.ctx());
+        state.settings_changed(std::time::Instant::now(), typing);
+    }
+}
+
+/// How the transcript reads. Kept apart from the settings file: it changes
+/// nothing about a transcript.
+fn reading_section(ui: &mut egui::Ui, tokens: &Tokens, state: &mut AppState) {
+    use suramak_ui::deck::type_scale::desktop::SCALE_RANGE;
+    let mut prefs = state.ui_prefs;
+    section(ui, tokens, "Transcript");
+    row(ui, tokens, "Text size", |ui| {
+        let mut percent = (prefs.transcript_scale * 100.0).round();
+        let slider = egui::Slider::new(
+            &mut percent,
+            (SCALE_RANGE.start() * 100.0)..=(SCALE_RANGE.end() * 100.0),
+        )
+        .step_by(5.0)
+        .fixed_decimals(0)
+        .suffix("%");
+        if ui.add(slider).changed() {
+            prefs.transcript_scale = percent / 100.0;
+        }
+    });
+    let sample_font = ty::transcript(prefs.transcript_scale);
+    ui.horizontal(|ui| {
+        ui.add_space(LABEL_W);
+        ui.label(
+            egui::RichText::new("The transcript will look like this.")
+                .font(sample_font)
+                .color(tokens.ink),
+        );
+    });
+    ui.add_space(tokens.space.s);
+    row(ui, tokens, "Subtitle checks", |ui| {
+        ui.checkbox(
+            &mut prefs.subtitle_checks,
+            "Mark lines that are too long or too fast for subtitles",
+        );
+    });
+    state.set_ui_prefs(prefs);
+}
+
+fn reset_section(ui: &mut egui::Ui, tokens: &Tokens, motion: &Motion, state: &mut AppState) {
+    section(ui, tokens, "Reset");
+    row(ui, tokens, "All settings", |ui| {
+        let open = controls::button(
             ui,
             tokens,
             motion,
             "settings-reset",
-            "Reset to defaults",
+            "Reset to defaults…",
             Tier::Tertiary,
             true,
         );
-        if reset.clicked() {
-            state.reset_settings_form();
-        }
-    });
-    ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        let message = state
-            .settings_form
-            .status
-            .as_ref()
-            .map(|status| match status {
-                Ok(note) => (note.as_str(), false),
-                Err(err) => (err.as_str(), true),
-            });
-        if message.is_some() {
-            super::views::status_caption(ui, tokens, motion, "settings-status", message);
-        } else if dirty {
-            pane_caption(ui, "unsaved changes — press Save", tokens, false);
-        }
-    });
-    // The tail reserve: 76 pt of air under the glass pill (macOS 26+, where
-    // content still scrolls under the material), or plain air when the viewport
-    // already ends above a painted pill (M14e — see `ui`).
-    ui.add_space(tail_reserve);
-}
-
-/// Engine / default model / default language / keep_audio / recordings folder.
-/// Returns whether the user changed something.
-fn transcription_section_head(ui: &mut egui::Ui, tokens: &Tokens, form: &mut SettingsForm) -> bool {
-    let mut dirty = false;
-    section(ui, tokens, "Transcription");
-
-    // Engine. Core ML and Metal exist on macOS only; Vulkan is offered on
-    // Windows and Linux builds compiled with `--features vulkan`. Persisted
-    // values from a synced settings file are always preserved.
-    row(ui, tokens, "Engine", |ui| {
-        let mut options: Vec<(EngineSetting, &str)> = if cfg!(target_os = "macos") {
-            vec![
-                (EngineSetting::Auto, "auto"),
-                (EngineSetting::CoreML, "coreml"),
-                (EngineSetting::Metal, "metal"),
-                (EngineSetting::Cpu, "cpu"),
-            ]
-        } else if suramak_asr::vulkan_compiled() {
-            vec![
-                (EngineSetting::Auto, "auto"),
-                (EngineSetting::Vulkan, "vulkan"),
-                (EngineSetting::Cpu, "cpu"),
-            ]
-        } else {
-            vec![(EngineSetting::Auto, "auto"), (EngineSetting::Cpu, "cpu")]
-        };
-        if !options.iter().any(|(setting, _)| *setting == form.engine) {
-            options.push((form.engine, form.engine.as_str()));
-        }
-        for (setting, name) in options {
-            if ui
-                .selectable_value(&mut form.engine, setting, name)
-                .changed()
-            {
-                dirty = true;
+        super::menu::under(&open, tokens, 240.0, |ui| {
+            if super::menu::danger(ui, tokens, "Reset all settings") {
+                state.reset_settings_form();
+                state.settings_changed(std::time::Instant::now(), false);
             }
-        }
-    });
-
-    // M10A: the fast engine (experimental) — one toggle, OFF by default.
-    // M10B: the same toggle now drives the engine order per platform.
-    // M14e: the toggle's copy loses the CLI instruction — the readiness list
-    // right below it installs, deletes and explains everything in place.
-    row(ui, tokens, "Fast engine", |ui| {
-        if ui
-            .checkbox(
-                &mut form.fast_engine,
-                "(experimental) — fast engines for covered languages",
-            )
-            .changed()
-        {
-            dirty = true;
-        }
+        });
     });
     row_caption(
         ui,
         tokens,
-        "Off by default. When on, covered languages use the fast engines in order — \
-         on macOS 26+: SpeechTranscriber → Parakeet → Whisper; elsewhere: \
-         Parakeet → Whisper (covered languages only; Indonesian always Whisper). \
-         The engine line names what actually ran.",
+        "Transcripts, recordings, the glossary and the dictionary are kept.",
         false,
     );
-
-    dirty
 }
 
-/// The rest of the Transcription section (model / language / keep_audio /
-/// folder). Split from the head (M14e) so the fast-engine readiness list — which
-/// needs the whole `AppState` (download state, the probe) — can sit between the
-/// toggle and the model row without two mutable borrows of `state`.
-fn transcription_section_tail(
+/// The processor the engine runs on, and the experimental fast engines.
+fn engine_section(
     ui: &mut egui::Ui,
     tokens: &Tokens,
     motion: &Motion,
     form: &mut SettingsForm,
 ) -> bool {
     let mut dirty = false;
+    section(ui, tokens, "Speed");
+    row(ui, tokens, "Run on", |ui| {
+        let mut options: Vec<(EngineSetting, &str)> = vec![(EngineSetting::Auto, "Automatic")];
+        if cfg!(target_os = "macos") {
+            options.push((EngineSetting::CoreML, "Neural Engine"));
+            options.push((EngineSetting::Metal, "Graphics"));
+        } else if suramak_asr::vulkan_compiled() {
+            options.push((EngineSetting::Vulkan, "Graphics"));
+        }
+        options.push((EngineSetting::Cpu, "Processor"));
+        // A setting carried over from another machine stays visible.
+        if !options.iter().any(|(setting, _)| *setting == form.engine) {
+            options.push((form.engine, form.engine.as_str()));
+        }
+        dirty |= controls::segmented(
+            ui,
+            tokens,
+            motion,
+            "settings-engine",
+            &mut form.engine,
+            &options,
+        );
+    });
+    row(ui, tokens, "Fast engine", |ui| {
+        dirty |= ui
+            .checkbox(
+                &mut form.fast_engine,
+                "Use a faster engine for the languages it covers (experimental)",
+            )
+            .changed();
+    });
+    row_caption(
+        ui,
+        tokens,
+        "Indonesian and other languages it does not cover always use the standard engine.",
+        false,
+    );
+    dirty
+}
 
-    // Default model. M9c copy sweep: the combobox shows the human display
-    // names; the raw id stays the value that persists.
-    row(ui, tokens, "Default model", |ui| {
+/// The default model and language.
+fn model_section(
+    ui: &mut egui::Ui,
+    tokens: &Tokens,
+    motion: &Motion,
+    form: &mut SettingsForm,
+) -> bool {
+    let mut dirty = false;
+    section(ui, tokens, "Model and language");
+    row(ui, tokens, "Speech model", |ui| {
         let current = form.model_id.clone();
-        let options = model_options(&current);
-        // M14e: our dropdown (scrim + opaque sheet), not egui's translucent
-        // popup — the owner's "the drop down not blurring the bg so it
-        // cluttered" finding.
         let chosen = super::dropdown::dropdown(
             ui,
             tokens,
@@ -393,178 +362,174 @@ fn transcription_section_tail(
             "suramak-default-model",
             &current,
             &super::model_manager::display_name(&current),
-            &options,
+            &model_options(&current),
             280.0,
         );
-        if let Some(chosen) = chosen {
-            if chosen != current {
-                form.model_id = chosen;
-                dirty = true;
-            }
-        }
-        if !core_models::MODELS.iter().any(|m| m.id == current) && current != "auto" {
-            pane_caption(
-                ui,
-                "not a manifest id — treated as a file path at transcribe time",
-                tokens,
-                false,
-            );
-        }
-    });
-
-    // Default language: the presets plus a free-text "Custom…" entry (M4.5).
-    // The value that persists is whatever `settings_form` validates; an invalid
-    // draft is refused there and only the inline hint shows it here.
-    let mut custom_clicked = false;
-    row(ui, tokens, "Default language", |ui| {
-        for value in LANGUAGES {
-            let selected = !form.language_custom && form.language == value;
-            let clicked = ui.selectable_label(selected, value).clicked();
-            if clicked && !selected {
-                form.language = value.to_string();
-                form.language_custom = false;
-                dirty = true;
-            }
-        }
-        if ui
-            .selectable_label(form.language_custom, settings_form::CUSTOM_LANGUAGE_LABEL)
-            .clicked()
-        {
-            custom_clicked = true;
-        }
-        if form.language_custom {
-            let response = ui.add_sized(
-                [110.0, 22.0],
-                egui::TextEdit::singleline(&mut form.language_draft)
-                    .hint_text("es, jv…")
-                    .text_color(tokens.ink),
-            );
-            if response.changed() {
-                dirty = true;
-            }
-        }
-    });
-    if custom_clicked {
-        // Seed the field from the last non-preset code, so switching to
-        // Custom… never starts blank when there is something to edit.
-        if form.language_draft.trim().is_empty() && !LANGUAGES.contains(&form.language.as_str()) {
-            form.language_draft = form.language.clone();
-        }
-        if !form.language_custom {
+        if let Some(chosen) = chosen.filter(|chosen| *chosen != current) {
+            form.model_id = chosen;
             dirty = true;
         }
-        form.language_custom = true;
+    });
+    if !core_models::MODELS.iter().any(|m| m.id == form.model_id) && form.model_id != "auto" {
+        row_caption(ui, tokens, "This is your own model file.", false);
     }
+    row(ui, tokens, "Language", |ui| {
+        // `None` is the custom code beside the control.
+        let mut choice = (!form.language_custom).then(|| form.language.clone());
+        let mut options: Vec<(Option<String>, &str)> = LANGUAGES
+            .iter()
+            .map(|code| {
+                let label = match *code {
+                    "auto" => "Detect",
+                    "en" => "English",
+                    "id" => "Indonesian",
+                    other => other,
+                };
+                (Some((*code).to_owned()), label)
+            })
+            .collect();
+        options.push((None, "Other…"));
+        if controls::segmented(
+            ui,
+            tokens,
+            motion,
+            "settings-language",
+            &mut choice,
+            &options,
+        ) {
+            match choice {
+                Some(code) => {
+                    form.language = code;
+                    form.language_custom = false;
+                }
+                None => {
+                    // A code carried over from the file shows up to be edited.
+                    if form.language_draft.trim().is_empty()
+                        && !LANGUAGES.contains(&form.language.as_str())
+                    {
+                        form.language_draft = form.language.clone();
+                    }
+                    form.language_custom = true;
+                }
+            }
+            dirty = true;
+        }
+        if form.language_custom {
+            dirty |= fields::field(
+                ui,
+                tokens,
+                "settings-language-code",
+                &mut form.language_draft,
+                Field::new("Language code", 90.0).hint("es, jv…"),
+            )
+            .changed();
+        }
+    });
     if form.language_custom {
         let (hint, error) = form.language_hint();
         row_caption(ui, tokens, &hint, error);
     }
+    dirty
+}
 
-    // keep_audio.
-    row(ui, tokens, "Keep recordings", |ui| {
-        if ui
-            .checkbox(&mut form.keep_audio, "keep audio after transcription")
-            .changed()
-        {
-            dirty = true;
-        }
+/// What happens after Stop, and what is kept.
+fn recording_section(
+    ui: &mut egui::Ui,
+    tokens: &Tokens,
+    motion: &Motion,
+    form: &mut SettingsForm,
+) -> bool {
+    use suramak_core::settings::AfterRecording;
+    let mut dirty = false;
+    section(ui, tokens, "After a recording");
+    row(ui, tokens, "When you stop", |ui| {
+        let options = AfterRecording::ALL.map(|mode| (mode, mode.label()));
+        dirty |= controls::segmented(
+            ui,
+            tokens,
+            motion,
+            "settings-after-recording",
+            &mut form.after_recording,
+            &options,
+        );
     });
-
-    // M28: after_recording mode.
-    row(ui, tokens, "After recording", |ui| {
-        ui.horizontal(|ui| {
-            for mode in suramak_core::settings::AfterRecording::ALL {
-                let selected = form.after_recording == mode;
-                if ui
-                    .selectable_label(selected, mode.label())
-                    .on_hover_text(match mode {
-                        suramak_core::settings::AfterRecording::TranscribeNow => {
-                            "Live preview while recording and final transcript right after Stop"
-                        }
-                        suramak_core::settings::AfterRecording::SaveForLater => {
-                            "Skip live transcription and save the audio in your library until you transcribe it"
-                        }
-                    })
-                    .clicked()
-                    && !selected
-                {
-                    form.after_recording = mode;
-                    dirty = true;
-                }
-            }
-        });
-    });
-    if form.after_recording == suramak_core::settings::AfterRecording::SaveForLater {
+    if form.after_recording == AfterRecording::SaveForLater {
         row_caption(
             ui,
             tokens,
-            "Save for later skips live transcription and keeps the audio in your library until you click Transcribe.",
+            "The sound waits in your library until you press Transcribe.",
             false,
         );
-        row(ui, tokens, "Saved audio", |ui| {
-            if ui
+        row(ui, tokens, "Saved sound", |ui| {
+            dirty |= ui
                 .checkbox(
                     &mut form.compress_saved_audio,
-                    "compress as Opus (~10× smaller than WAV)",
+                    "Compress (about 10 times smaller)",
                 )
-                .changed()
-            {
-                dirty = true;
-            }
+                .changed();
         });
     }
-
-    // Recordings folder display.
-    let recordings_path = suramak_core::paths::recordings_dir().ok();
-    row(ui, tokens, "Recordings folder", |ui| {
-        let recordings = recordings_path
-            .as_ref()
-            .map(|dir| dir.display().to_string())
-            .unwrap_or_else(|| "unavailable".to_string());
-        let text = if form.keep_audio {
-            recordings
-        } else {
-            "off — recordings go to the temp dir and are deleted after the transcript is saved"
-                .to_string()
-        };
-        ui.label(
-            egui::RichText::new(text)
-                .family(FontFamily::Monospace)
-                .size(11.5)
-                .color(tokens.ink_soft),
+    row(ui, tokens, "Keep the sound", |ui| {
+        dirty |= ui
+            .checkbox(
+                &mut form.keep_audio,
+                "Keep recordings after they are transcribed",
+            )
+            .changed();
+    });
+    if !form.keep_audio {
+        row_caption(
+            ui,
+            tokens,
+            "Off: the sound is deleted once its transcript is saved, and cannot be played later.",
+            false,
         );
-        // Reveal the recordings folder in Finder (macOS) or Explorer (Windows).
-        // The folder is created first so the platform file manager never falls
-        // back to a default directory for a missing path.
-        if REVEAL_IN_FOLDER && form.keep_audio {
-            if let Some(dir) = &recordings_path {
-                ui.add_space(8.0);
-                let label = super::copy::reveal_label_here();
-                let response = controls::button(
-                    ui,
-                    tokens,
-                    motion,
-                    "settings-reveal-recordings",
-                    label,
-                    Tier::Tertiary,
-                    true,
-                );
-                if response.clicked() {
-                    let revealed = std::fs::create_dir_all(dir)
-                        .and_then(|()| crate::reveal::reveal_in_folder(dir));
-                    if let Err(err) = revealed {
-                        tracing::warn!(
-                            error = %err,
-                            path = %dir.display(),
-                            "reveal in folder failed"
-                        );
-                    }
+    }
+    dirty
+}
+
+fn storage_section(ui: &mut egui::Ui, tokens: &Tokens, motion: &Motion, form: &mut SettingsForm) {
+    section(ui, tokens, "Recordings");
+    let Some(dir) = suramak_core::paths::recordings_dir().ok() else {
+        row_caption(ui, tokens, "The recordings folder is not available.", true);
+        return;
+    };
+    let can_reveal = REVEAL_IN_FOLDER && form.keep_audio;
+    let path = dir.display().to_string();
+    row(ui, tokens, "Folder", |ui| {
+        if !can_reveal {
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(&path)
+                        .font(ty::body())
+                        .color(tokens.ink),
+                )
+                .truncate(),
+            )
+            .on_hover_text(&path);
+        } else {
+            let pressed = controls::button(
+                ui,
+                tokens,
+                motion,
+                "settings-reveal-recordings",
+                super::copy::reveal_label_here(),
+                Tier::Secondary,
+                true,
+            )
+            .clicked();
+            if pressed {
+                let revealed = std::fs::create_dir_all(&dir)
+                    .and_then(|()| crate::reveal::reveal_in_folder(&dir));
+                if let Err(err) = revealed {
+                    form.status = Some(Err(format!("The folder could not be opened: {err}")));
                 }
             }
         }
     });
-    ui.add_space(8.0);
-    dirty
+    if can_reveal {
+        row_caption(ui, tokens, &path, false);
+    }
 }
 
 /// M30.5: portable `.suramak-backup` export (SQLite snapshot + settings,
@@ -576,18 +541,15 @@ fn library_backup_section(
     state: &mut AppState,
     effects: &mut Vec<Effect>,
 ) {
-    section(ui, tokens, "Library backup");
-    row(ui, tokens, "Audio files", |ui| {
-        ui.checkbox(
-            &mut state.backup_include_audio,
-            "include kept recordings and saved audio",
-        );
+    section(ui, tokens, "Backup");
+    row(ui, tokens, "Sound", |ui| {
+        ui.checkbox(&mut state.backup_include_audio, "Include recordings");
     });
-    row(ui, tokens, "Portable archive", |ui| {
+    row(ui, tokens, "Library", |ui| {
         let label = if state.backup_running {
-            "Exporting backup…"
+            "Saving backup…"
         } else {
-            "Export backup…"
+            "Save a backup…"
         };
         let clicked = controls::button(
             ui,
@@ -602,7 +564,7 @@ fn library_backup_section(
         if clicked {
             let default_name = format!(
                 "suramak-backup-{}.suramak-backup",
-                chrono::Utc::now().format("%Y-%m-%d")
+                chrono::Local::now().format("%Y-%m-%d")
             );
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             let chosen = rfd::FileDialog::new()
@@ -623,27 +585,15 @@ fn library_backup_section(
             }
         }
     });
-    if let Some((msg, is_error)) = &state.backup_status {
-        ui.horizontal(|ui| {
-            ui.add_space(LABEL_W);
-            ui.label(egui::RichText::new(msg).size(12.0).color(if *is_error {
-                tokens.record_red
-            } else {
-                tokens.ink_soft
-            }));
-        });
+    if let Some((message, error)) = &state.backup_status {
+        row_caption(ui, tokens, message, *error);
     }
-    ui.horizontal(|ui| {
-        ui.add_space(LABEL_W);
-        ui.label(
-            egui::RichText::new(
-                "Saves your transcripts and settings into one portable archive (models and API keys are never included).",
-            )
-            .size(11.5)
-            .color(tokens.ink_faint),
-        );
-    });
-    ui.add_space(8.0);
+    row_caption(
+        ui,
+        tokens,
+        "One file with your transcripts and settings. Models and API keys are not included.",
+        false,
+    );
 }
 
 /// M14e: the fast-engine **readiness list** — one line per fast engine, each
@@ -717,7 +667,7 @@ fn fast_engine_readiness(
             ui.add_space(6.0);
             ui.label(
                 egui::RichText::new(format!("· {total}"))
-                    .size(12.0)
+                    .font(ty::label())
                     .color(tokens.ink_soft),
             );
         }
@@ -732,9 +682,7 @@ fn fast_engine_readiness(
                 Tier::Secondary,
                 !any_download,
             )
-            .on_hover_text(format!(
-                "Download {total} from HuggingFace (sha256-verified, resumable)"
-            ));
+            .on_hover_text(format!("Download {total}"));
             if button.clicked() {
                 effects_here.extend(state.start_model_download(core_models::PARAKEET.id));
             }
@@ -834,7 +782,7 @@ fn status_chip(ui: &mut egui::Ui, tokens: &Tokens, dot: egui::Color32, ready: bo
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, label));
     ui.label(
         egui::RichText::new(label)
-            .size(12.0)
+            .font(ty::label())
             .color(if ready { tokens.ink } else { tokens.ink_soft })
             .family(egui::FontFamily::Proportional),
     );
@@ -870,7 +818,7 @@ fn install_card(
         egui::pos2(rect.left() + 12.0, rect.top() + 8.0),
         egui::Align2::LEFT_TOP,
         title,
-        egui::FontId::new(12.0, egui::FontFamily::Proportional),
+        ty::label(),
         tokens.ink,
     );
     if let Some(line) = download.file_line() {
@@ -878,7 +826,7 @@ fn install_card(
             egui::pos2(rect.right() - 12.0, rect.top() + 8.0),
             egui::Align2::RIGHT_TOP,
             line,
-            egui::FontId::new(10.5, egui::FontFamily::Monospace),
+            ty::mono(),
             tokens.ink_soft,
         );
     }
@@ -898,7 +846,7 @@ fn install_card(
         egui::pos2(bar.left(), bar.bottom() + 4.0),
         egui::Align2::LEFT_TOP,
         format!("{}%", (fraction * 100.0).round() as u8),
-        egui::FontId::new(10.5, egui::FontFamily::Monospace),
+        ty::mono(),
         tokens.ink_soft,
     );
 
@@ -910,7 +858,7 @@ fn install_card(
     );
     ui.scope_builder(egui::UiBuilder::new().max_rect(cancel_rect), |ui| {
         let label = if download.is_cancelling() {
-            "cancelling…"
+            "Cancelling…"
         } else {
             "Cancel"
         };
@@ -947,9 +895,9 @@ fn appearance_section(
     form: &mut SettingsForm,
 ) -> bool {
     let mut dirty = false;
-    section(ui, tokens, "Appearance");
+    section(ui, tokens, "Theme");
 
-    row(ui, tokens, "Theme", |ui| {
+    row(ui, tokens, "Colours", |ui| {
         let mut appearance = form.appearance;
         let options: Vec<(Appearance, &str)> = Appearance::ALL
             .iter()
@@ -969,8 +917,6 @@ fn appearance_section(
     });
 
     // M14e: the copy resolves per platform (it said "macOS" on Windows).
-    row_caption(ui, tokens, crate::app::copy::theme_caption_here(), false);
-    ui.add_space(4.0);
     dirty
 }
 
@@ -992,18 +938,9 @@ fn audio_source_section(
     effects: &mut Vec<Effect>,
 ) -> bool {
     let mut dirty = false;
-    section(ui, tokens, "Audio sources");
+    section(ui, tokens, "Record from");
 
-    row(ui, tokens, "Inputs", |ui| {
-        pane_caption(
-            ui,
-            "pick one or more — everything ticked is recorded together into one file",
-            tokens,
-            false,
-        );
-    });
-
-    // Default microphone.
+    row_caption(ui, tokens, "Everything ticked is recorded together.", false);
     dirty |= source_checkbox(
         ui,
         capture_available,
@@ -1024,11 +961,9 @@ fn audio_source_section(
     // System audio (M16.5: macOS process tap, Windows WASAPI loopback, Linux monitor).
     if system_audio_offered() {
         let system_audio_label = if cfg!(target_os = "macos") {
-            "System audio (all processes except Suramak)"
-        } else if cfg!(target_os = "windows") {
-            "System audio (default output loopback)"
+            "Sound from all other apps"
         } else {
-            "System audio (default monitor source)"
+            "Sound from this computer"
         };
         dirty |= source_checkbox(
             ui,
@@ -1069,41 +1004,24 @@ fn audio_source_section(
     }
 
     // Enumeration notes (the existing copy, capture-less builds included).
-    let note = if let Some(error) = device_error {
-        Some((format!("input devices: {error}"), true))
-    } else if devices.is_empty() {
-        Some((
-            "no input devices enumerated — the default entry still opens the system default input"
-                .to_string(),
-            false,
-        ))
-    } else if cfg!(target_os = "macos") {
-        Some((
-            format!(
-                "{} enumerated (virtual loopback devices like BlackHole appear here)",
-                super::count_noun(devices.len(), "input device")
-            ),
-            false,
-        ))
-    } else {
-        Some((
-            format!(
-                "{} enumerated (use System audio above for desktop loopback)",
-                super::count_noun(devices.len(), "input device")
-            ),
-            false,
-        ))
-    };
-    if let Some((text, error)) = note {
-        row_caption(ui, tokens, &text, error);
-    }
-    if !capture_available {
+    if let Some(error) = device_error {
         row_caption(
             ui,
             tokens,
-            "recording is not compiled into this build (feature `capture`) — the input list is read-only",
+            &format!("The microphones could not be listed: {error}"),
             true,
         );
+    } else if devices.is_empty() {
+        row_caption(
+            ui,
+            tokens,
+            "No microphone found. Connect one, or check that apps may use it in your system's \
+             privacy settings.",
+            false,
+        );
+    }
+    if !capture_available {
+        row_caption(ui, tokens, super::home::CAPTURE_NOTE, false);
     }
     ui.add_space(6.0);
     dirty
@@ -1149,12 +1067,7 @@ fn app_picker(
     let indent = LABEL_W + 24.0;
     ui.horizontal(|ui| {
         ui.add_space(indent);
-        pane_caption(
-            ui,
-            "the tap captures only the ticked apps (a stereo mixdown of exactly those processes)",
-            tokens,
-            false,
-        );
+        pane_caption(ui, "Only the ticked apps are recorded.", tokens, false);
         let refresh = controls::button(
             ui,
             tokens,
@@ -1174,7 +1087,7 @@ fn app_picker(
             ui,
             tokens,
             indent,
-            &format!("running audio processes: {error}"),
+            &format!("The apps could not be listed: {error}"),
             true,
         );
     } else if processes.is_empty() {
@@ -1182,7 +1095,7 @@ fn app_picker(
             ui,
             tokens,
             indent,
-            "no app is producing audio right now — start playback, then Refresh",
+            "No app is playing sound. Start playback, then press Refresh.",
             false,
         );
     }
@@ -1218,12 +1131,12 @@ fn indented_caption(ui: &mut egui::Ui, tokens: &Tokens, indent: f32, text: &str,
 /// Display label for one process row (`us.zoom.xos (pid 700) — playing`).
 fn process_label(process: &AudioProcessInfo) -> String {
     let name = if process.bundle_id.is_empty() {
-        format!("pid {}", process.pid)
+        format!("App {}", process.pid)
     } else {
-        format!("{} (pid {})", process.bundle_id, process.pid)
+        process.bundle_id.clone()
     };
     if process.is_running_output {
-        format!("{name} — playing")
+        format!("{name} (playing)")
     } else {
         name
     }
@@ -1245,9 +1158,9 @@ fn polish_section(
     effects: &mut Vec<Effect>,
 ) -> bool {
     let mut dirty = false;
-    section(ui, tokens, "Polish (LLM tidy-up)");
+    section(ui, tokens, "AI clean-up, notes and translation");
 
-    row(ui, tokens, "Backend", |ui| {
+    row(ui, tokens, "Use", |ui| {
         let mut choice = form.polish_backend;
         let options: Vec<(PolishBackendChoice, &str)> = PolishBackendChoice::ALL
             .iter()
@@ -1278,44 +1191,39 @@ fn polish_section(
             row_caption(
                 ui,
                 tokens,
-                "Off — Polish, Notes, and bilingual translation stay disabled; nothing leaves \
-                 this machine and no local LLM is loaded.",
+                "Off: clean-up, notes and translation are not available, and nothing is sent anywhere.",
                 false,
             );
         }
         PolishBackendChoice::RemoteEndpoint => {
-            row(ui, tokens, "Base URL", |ui| {
-                let response = ui.add_sized(
-                    [360.0, 22.0],
-                    egui::TextEdit::singleline(&mut form.polish_base_url)
-                        .hint_text(settings_form::DEFAULT_POLISH_BASE_URL)
-                        .text_color(tokens.ink),
-                );
-                if response.changed() {
-                    dirty = true;
-                }
+            row(ui, tokens, "Service address", |ui| {
+                dirty |= fields::field(
+                    ui,
+                    tokens,
+                    "polish-url",
+                    &mut form.polish_base_url,
+                    Field::new("Service address", 360.0)
+                        .hint(settings_form::DEFAULT_POLISH_BASE_URL),
+                )
+                .changed();
             });
 
             row(ui, tokens, "Model", |ui| {
-                let response = ui.add_sized(
-                    [360.0, 22.0],
-                    egui::TextEdit::singleline(&mut form.polish_model)
-                        .hint_text("e.g. gpt-4o-mini")
-                        .text_color(tokens.ink),
-                );
-                if response.changed() {
-                    dirty = true;
-                }
+                dirty |= fields::field(
+                    ui,
+                    tokens,
+                    "polish-model",
+                    &mut form.polish_model,
+                    Field::new("AI model", 360.0).hint("gpt-4o-mini"),
+                )
+                .changed();
             });
 
             // M11: the audio-aware toggle — one control, OFF by default, with the
             // privacy copy (the recording itself uploads when this is on).
             row(ui, tokens, "Send audio", |ui| {
                 if ui
-                    .checkbox(
-                        &mut form.polish_send_audio,
-                        "Send the recording too (audio-aware polish)",
-                    )
+                    .checkbox(&mut form.polish_send_audio, "Also send the recording")
                     .changed()
                 {
                     dirty = true;
@@ -1324,31 +1232,31 @@ fn polish_section(
             row_caption(
                 ui,
                 tokens,
-                "Off by default. When on, the recording itself is uploaded to the endpoint you \
-                 configured, alongside the transcript, so corrections resolve names, homophones and \
-                 jargon against what was actually said. Needs an audio-capable model (e.g. the \
-                 gpt-audio class, Gemini, Voxtral); an endpoint that rejects the audio falls back to \
-                 text-only with a note.",
+                "The recording is uploaded with the transcript, so names and similar words are corrected by \
+                 ear. Needs a model that accepts sound.",
                 false,
             );
 
             row(ui, tokens, "API key", |ui| {
                 if settings_form::api_key_supported() {
-                    let response = ui.add_sized(
-                        [360.0, 22.0],
-                        egui::TextEdit::singleline(&mut form.api_key)
-                            .password(true)
-                            .hint_text("stored in the OS keychain — never in settings.toml")
-                            .text_color(tokens.ink),
+                    let key = fields::field(
+                        ui,
+                        tokens,
+                        "polish-key",
+                        &mut form.api_key,
+                        Field::new("API key", 360.0)
+                            .password()
+                            .hint("Kept in your system's password store"),
                     );
-                    if response.changed() {
+                    // A half-typed key is never stored.
+                    if key.lost_focus() && !form.api_key.trim().is_empty() {
+                        form.api_key_ready = true;
                         dirty = true;
                     }
                 } else {
                     pane_caption(
                         ui,
-                        "hidden on this platform — the key lives in the OS keychain on \
-                         macOS/Windows; here set SURAMAK_OPENAI_API_KEY in the environment",
+                        "On Linux the key is read from the SURAMAK_OPENAI_API_KEY environment variable.",
                         tokens,
                         false,
                     );
@@ -1408,51 +1316,38 @@ fn polish_section(
 
             if let Some(slm_row) = slm_rows.iter().find(|r| r.id == current_id) {
                 let fit_text = if slm_row.fits_ram {
-                    "fits host RAM"
+                    "This computer has enough memory"
                 } else {
-                    "needs more RAM than detected on this host"
+                    "This computer may not have enough memory"
                 };
                 row_caption(
                     ui,
                     tokens,
                     &format!(
-                        "{} · {} · min RAM {} ({fit_text}) · manage downloads in Models",
-                        slm_row.license,
+                        "{}. {fit_text} (it needs {}). Download it in Models.",
                         super::model_manager::slm_state_label(slm_row.state),
                         super::model_manager::human_size(slm_row.min_ram_bytes),
                     ),
                     !slm_row.fits_ram,
                 );
             } else {
+                row_caption(ui, tokens, "Download it in Models.", false);
+            }
+
+            if !slm_runtime_available {
                 row_caption(
                     ui,
                     tokens,
-                    "Pinned Apache-2.0 GGUF models are downloaded and verified in the Models view.",
+                    "One more download is needed to run it. You will find it in Models.",
                     false,
                 );
             }
 
-            row(ui, tokens, "Runtime", |ui| {
-                pane_caption(
-                    ui,
-                    if slm_runtime_available {
-                        "Local runtime binary found (isolated subprocess — offline, zero remote fallback)"
-                    } else {
-                        "Local runtime not installed — download it in Models or set SURAMAK_SLM_BIN \
-                         (never falls back to a remote endpoint)"
-                    },
-                    tokens,
-                    !slm_runtime_available,
-                );
-            });
-
             let (load_label, load_err, can_unload) = match slm_load_state {
-                LocalSlmLoadState::Unloaded => {
-                    ("Unloaded (0 MB resident)".to_string(), false, false)
-                }
+                LocalSlmLoadState::Unloaded => ("Not in memory".to_string(), false, false),
                 LocalSlmLoadState::Loading(id) => (format!("Loading {id}…"), false, false),
-                LocalSlmLoadState::Loaded(id) => (format!("Loaded: {id}"), false, true),
-                LocalSlmLoadState::Failed(err) => (format!("Load failed: {err}"), true, false),
+                LocalSlmLoadState::Loaded(id) => (format!("In memory: {id}"), false, true),
+                LocalSlmLoadState::Failed(err) => (format!("Could not start: {err}"), true, false),
             };
             row(ui, tokens, "Memory", |ui| {
                 pane_caption(ui, &load_label, tokens, load_err);
@@ -1462,7 +1357,7 @@ fn polish_section(
                     tokens,
                     motion,
                     "settings-slm-unload",
-                    "Unload",
+                    "Free memory",
                     Tier::Secondary,
                     can_unload,
                 );
@@ -1474,9 +1369,7 @@ fn polish_section(
             row_caption(
                 ui,
                 tokens,
-                "Local translation for bilingual exports is unavailable until a pinned local \
-                 model passes the M17.3 bilingual quality gate. Suramak never falls back to a \
-                 remote endpoint when Local model (offline) is selected.",
+                "Works without a connection. Translation is not available with a local model yet.",
                 false,
             );
             if let Some(reason) = polish_gate_reason {
@@ -1507,13 +1400,13 @@ fn watch_section(
     form: &mut SettingsForm,
 ) -> bool {
     let mut dirty = false;
-    section(ui, tokens, "Watched inbox");
+    section(ui, tokens, "Watched folder");
 
-    row(ui, tokens, "Watch a folder", |ui| {
+    row(ui, tokens, "Watch", |ui| {
         if ui
             .checkbox(
                 &mut form.watch_enabled,
-                "import audio files that land in this folder",
+                "Transcribe new files that appear in a folder",
             )
             .changed()
         {
@@ -1529,11 +1422,11 @@ fn watch_section(
                 motion,
                 "settings-watch-folder",
                 "Choose folder…",
-                Tier::Tertiary,
+                Tier::Secondary,
                 true,
             );
             if choose.clicked() {
-                if let Some(dir) = pick_watch_folder() {
+                if let Some(dir) = pick_folder("Choose a folder to watch") {
                     form.watch_folder = dir.display().to_string();
                     form.watch_enabled = true;
                     dirty = true;
@@ -1542,23 +1435,19 @@ fn watch_section(
             ui.add_space(8.0);
         }
         let width = ui.available_width().clamp(160.0, 420.0);
-        let response = ui.add_sized(
-            [width.min(420.0), 22.0],
-            egui::TextEdit::singleline(&mut form.watch_folder)
-                .hint_text("folder to watch")
-                .text_color(tokens.ink),
-        );
-        if response.changed() {
-            dirty = true;
-        }
+        dirty |= fields::field(
+            ui,
+            tokens,
+            "settings-watch",
+            &mut form.watch_folder,
+            Field::new("Watched folder", width).hint("Folder to watch"),
+        )
+        .changed();
     });
     row_caption(
         ui,
         tokens,
-        "Polled every 5 s; at most 200 entries per scan, three folders deep. A file is \
-         imported once its size has held for 2 s and no .part / .crdownload / .tmp \
-         sibling is present; the same bytes are never imported twice (sha256). \
-         Imports use the ordinary queue and your default model and language.",
+        "A file starts once it is completely copied. The same file is never transcribed twice.",
         false,
     );
     ui.add_space(12.0);
@@ -1569,20 +1458,19 @@ fn watch_section(
 /// as the Home view's file dialog).
 const HAS_NATIVE_FOLDER_DIALOG: bool = cfg!(any(target_os = "macos", target_os = "windows"));
 
+/// The system's folder dialog; `None` when cancelled, or where there is none.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-fn pick_watch_folder() -> Option<std::path::PathBuf> {
-    rfd::FileDialog::new()
-        .set_title("Choose a folder to watch")
-        .pick_folder()
+pub fn pick_folder(title: &str) -> Option<std::path::PathBuf> {
+    rfd::FileDialog::new().set_title(title).pick_folder()
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-fn pick_watch_folder() -> Option<std::path::PathBuf> {
+pub fn pick_folder(_title: &str) -> Option<std::path::PathBuf> {
     None
 }
 
 /// M12: the in-app updates section — "Automatic updates" (ON by default),
-/// manual "Check for Updates…" button when compiled in, and Windows download /
+/// manual "Check now" button when compiled in, and Windows download /
 /// install / skip controls.
 fn updates_section(
     ui: &mut egui::Ui,
@@ -1597,12 +1485,9 @@ fn updates_section(
     let mut dirty = false;
     section(ui, tokens, "Updates");
 
-    row(ui, tokens, "Automatic updates", |ui| {
+    row(ui, tokens, "New versions", |ui| {
         if ui
-            .checkbox(
-                &mut form.updates_auto_check,
-                "Check for new versions in the background",
-            )
+            .checkbox(&mut form.updates_auto_check, "Check about once a day")
             .changed()
         {
             dirty = true;
@@ -1618,7 +1503,7 @@ fn updates_section(
                 tokens,
                 motion,
                 "settings-check-updates",
-                "Check for Updates…",
+                "Check now",
                 Tier::Secondary,
                 !checking,
             )
@@ -1641,14 +1526,14 @@ fn updates_section(
         UpdateUiStatus::Available {
             version,
             notes_md,
-            install_kind,
             bytes,
+            ..
         } => {
             let size_mb = (*bytes as f64) / (1024.0 * 1024.0);
             row_caption(
                 ui,
                 tokens,
-                &format!("Update available: v{version} ({install_kind}, {size_mb:.1} MB)"),
+                &format!("Version {version} is available ({size_mb:.0} MB)"),
                 false,
             );
             let snippet: String = notes_md.lines().take(4).collect::<Vec<_>>().join(" · ");
@@ -1656,7 +1541,7 @@ fn updates_section(
                 row_caption(ui, tokens, &snippet, false);
             }
             ui.horizontal(|ui| {
-                ui.add_space(140.0);
+                ui.add_space(LABEL_W);
                 if controls::button(
                     ui,
                     tokens,
@@ -1691,7 +1576,7 @@ fn updates_section(
             row_caption(
                 ui,
                 tokens,
-                &format!("Downloading v{version}… {pct}% (SHA-256 verified before apply)"),
+                &format!("Downloading v{version}… {pct}%"),
                 false,
             );
         }
@@ -1701,18 +1586,18 @@ fn updates_section(
             ..
         } => {
             let action_label = if install_kind == "installer" {
-                "Install & Relaunch"
+                "Install and restart"
             } else {
-                "Show Verified Zip"
+                "Show the download"
             };
             row_caption(
                 ui,
                 tokens,
-                &format!("v{version} downloaded and SHA-256 verified."),
+                &format!("Version {version} is ready to install."),
                 false,
             );
             ui.horizontal(|ui| {
-                ui.add_space(140.0);
+                ui.add_space(LABEL_W);
                 if controls::button(
                     ui,
                     tokens,
@@ -1732,7 +1617,7 @@ fn updates_section(
             row_caption(
                 ui,
                 tokens,
-                &format!("v{version} verified zip opened in Explorer: {path}"),
+                &format!("Version {version} is in {path}"),
                 false,
             );
         }
@@ -1759,53 +1644,48 @@ fn compact_hud_section(
     state: &mut AppState,
     effects: &mut Vec<Effect>,
 ) {
-    section(ui, tokens, "Compact HUD");
+    section(ui, tokens, "Dictation from anywhere");
 
     let hud_ok = hud_supported();
-    row(ui, tokens, "Dictation HUD", |ui| {
+    row(ui, tokens, "Dictation", |ui| {
         let mut enabled = state.hud_settings.enabled;
         let response = ui.add_enabled(
             hud_ok,
-            egui::Checkbox::new(&mut enabled, "Floating card + global hotkey"),
+            egui::Checkbox::new(
+                &mut enabled,
+                "Show a small card over any app with a shortcut",
+            ),
         );
         if response.changed() {
             effects.extend(state.set_hud_enabled(enabled));
         }
     });
-    row_caption(
-        ui,
-        tokens,
-        if cfg!(target_os = "macos") {
-            "Opt-in. The chord is a Carbon global hotkey: it needs no permission and is \
-             intercepted before the focused app sees it. The card appears over the app you \
-             are in and never takes focus until you click it."
-        } else if cfg!(target_os = "windows") {
-            "Opt-in. The chord is a Win32 RegisterHotKey global hotkey: it needs no special \
-             permission and fires before the focused app sees the keys. The card appears over \
-             the app you are in with no activation (SWP_NOACTIVATE). Insert uses SendInput \
-             Ctrl+V; UIPI blocks injection into elevated windows — Copy works everywhere."
-        } else if hud_ok {
-            "Opt-in. On X11 this grabs the chord directly (CapsLock/NumLock safe); on Wayland \
-             it uses the desktop GlobalShortcuts portal (no privileged uinput). On Linux the \
-             card stays Copy-first with no synthetic key injection."
-        } else {
-            "Unavailable in this Linux session (headless or Wayland desktop without the \
-             GlobalShortcuts portal). Your setting is preserved."
-        },
-        false,
-    );
+    if !hud_ok {
+        row_caption(
+            ui,
+            tokens,
+            "Not available in this Linux session. Your choice is kept.",
+            false,
+        );
+        return;
+    }
+    if !state.hud_settings.enabled {
+        return;
+    }
 
-    // ---- chord -------------------------------------------------------------
     let platform = suramak_taps::hotkey::HotkeyPlatform::current();
     let default_chord = crate::hud::HudSettings::default_chord();
     let default_label = default_chord.label_for(platform);
-    row(ui, tokens, "Hotkey", |ui| {
+    row(ui, tokens, "Shortcut", |ui| {
         ui.add_enabled_ui(hud_ok, |ui| {
-            let edit = ui.add(
-                egui::TextEdit::singleline(&mut state.hud_chord_input)
-                    .desired_width(150.0)
-                    .hint_text(default_label.as_str())
-                    .font(egui::TextStyle::Monospace),
+            let edit = fields::field(
+                ui,
+                tokens,
+                "settings-hud-chord",
+                &mut state.hud_chord_input,
+                Field::new("Dictation shortcut", 150.0)
+                    .hint(default_label.as_str())
+                    .mono(),
             );
             let apply = controls::button(
                 ui,
@@ -1834,66 +1714,28 @@ fn compact_hud_section(
             {
                 effects.extend(state.reset_hud_chord());
             }
-            if needs_canonical_hint(&state.hud_chord_input) {
-                ui.label(
-                    egui::RichText::new("press Apply to normalise")
-                        .size(11.0)
-                        .color(tokens.ink_faint),
-                );
-            }
         });
     });
-    let avoided_system = crate::hud::settings::avoided_system_chords();
-    let chord_caption = if avoided_system.is_empty() {
-        format!(
-            "Now: {}. Default: {}.",
-            state.hud_settings.chord().label_for(platform),
-            default_label,
-        )
-    } else {
-        format!(
-            "Now: {}. Default: {} — avoids {}.",
-            state.hud_settings.chord().label_for(platform),
-            default_label,
-            avoided_system
-                .iter()
-                .map(|(chord, owner)| format!("{chord} ({owner})"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        )
-    };
-    row_caption(ui, tokens, &chord_caption, false);
     if let Some(err) = &state.hud_chord_error {
         row_caption(ui, tokens, err, true);
     }
-    row_caption(
-        ui,
-        tokens,
-        if cfg!(target_os = "macos") {
-            "Suramak's own menu shortcuts (⌘Q, ⌘W, ⌘H, ⌘M) are refused as chords too — a global \
-             hotkey would intercept them everywhere, not just in this app."
-        } else {
-            "Suramak's own shortcuts (Ctrl+Q, Ctrl+R, Ctrl+E, Ctrl+Shift+S, Ctrl+Shift+M, Ctrl+Z, \
-             Ctrl+Shift+Z) are refused as chords too — a global hotkey would intercept them \
-             everywhere."
-        },
-        false,
-    );
     if let Some(owner) =
         suramak_taps::hotkey::advisory_collision_for(&state.hud_settings.chord(), platform)
     {
         row_caption(
             ui,
             tokens,
-            &format!(
-                "Heads-up: this chord shadows {owner} while Suramak runs. The system-reserved \
-                 chords above are refused outright."
-            ),
+            &format!("While Suramak runs, this shortcut takes the place of {owner}."),
             false,
         );
     }
     if let Some(err) = &state.hud_hotkey_error {
-        row_caption(ui, tokens, &format!("Registration failed: {err}"), true);
+        row_caption(
+            ui,
+            tokens,
+            &format!("The shortcut could not be set: {err}"),
+            true,
+        );
     }
     if let Some(note) = state.hud_settings.sanitize_note() {
         row_caption(ui, tokens, &note, true);
@@ -1918,51 +1760,20 @@ fn compact_hud_section(
         }
     });
     row_caption(ui, tokens, state.hud_settings.insertion.caption(), false);
-    row_caption(
-        ui,
-        tokens,
-        "Disclosure: Copy writes the transcript to your clipboard. Insert writes the same text \
-         and presses the paste shortcut in the app you were in — on macOS it needs Accessibility \
-         (⌘V), on Windows it uses SendInput (Ctrl+V) and never reads your clipboard.",
-        false,
-    );
-    row_caption(
-        ui,
-        tokens,
-        &format!(
-            "Common app shortcuts a global chord would shadow: {}.",
-            crate::hud::settings::avoided_app_chords()
-                .iter()
-                .map(|(chord, owner)| format!("{chord} ({owner})"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-        false,
-    );
-
-    if state.hud_accessibility && hud_ok {
+    if cfg!(target_os = "macos") && !state.hud_accessibility {
         row_caption(
             ui,
             tokens,
-            if cfg!(target_os = "macos") {
-                "Accessibility is granted — Insert is available."
-            } else {
-                "Insert is available (Win32 SendInput; note: elevated windows block injection)."
-            },
+            "To insert text for you, Suramak needs Accessibility access: System Settings, Privacy \
+             & Security, Accessibility. Until then it copies the text.",
             false,
         );
-    } else if hud_ok && state.hud_settings.enabled {
+    } else if cfg!(target_os = "windows") {
         row_caption(
             ui,
             tokens,
-            if cfg!(target_os = "macos") {
-                "Accessibility is not granted — Insert stays disabled and Copy is primary. The card \
-                 links straight to System Settings › Privacy & Security › Accessibility."
-            } else if cfg!(target_os = "windows") {
-                "Insert is available without additional permissions on Windows."
-            } else {
-                "Linux X11 uses Copy-first delivery — Insert is unavailable and nothing is typed."
-            },
+            "Windows does not let apps insert text into programs that run as administrator. Copy \
+             always works.",
             false,
         );
     }
@@ -1975,18 +1786,11 @@ fn compact_hud_section(
     ui.add_space(12.0);
 }
 
-/// Whether the chord field's text differs from its canonical spelling (the
-/// "press Apply to normalise" hint). Invalid text is covered by the field's
-/// error after Apply, not hinted per keystroke.
-fn needs_canonical_hint(text: &str) -> bool {
-    crate::hud::settings::needs_canonicalization(text)
-}
-
 /// Model dropdown options as `(value, display label)` pairs: `auto` + every
 /// manifest id (human-labelled) + a custom value if the settings carry one.
 fn model_options(current: &str) -> Vec<(String, String)> {
     let mut options: Vec<(String, String)> =
-        vec![("auto".to_string(), "Auto (best installed)".to_string())];
+        vec![("auto".to_string(), "Best installed".to_string())];
     options.extend(
         core_models::MODELS
             .iter()
@@ -1998,54 +1802,46 @@ fn model_options(current: &str) -> Vec<(String, String)> {
     options
 }
 
-/// Section heading (sans semibold, flow).
 fn section(ui: &mut egui::Ui, tokens: &Tokens, title: &str) {
-    ui.add_space(6.0);
+    ui.add_space(tokens.space.l);
     ui.label(
         egui::RichText::new(title)
-            .font(FontId::new(15.0, crate::theme::sans_semibold()))
+            .font(ty::title())
             .color(tokens.ink),
     );
-    ui.add_space(8.0);
+    ui.add_space(tokens.space.s);
 }
 
-/// One form row: the fixed label column, then the field column. Flow layout —
-/// the row grows with its content (M9e: captions wrap instead of clipping).
+/// A label on the left, its control on the right.
 fn row(ui: &mut egui::Ui, tokens: &Tokens, label: &str, body: impl FnOnce(&mut egui::Ui)) {
     ui.horizontal(|ui| {
-        ui.add_sized(
-            [LABEL_W, ROW_H],
-            egui::Label::new(
-                egui::RichText::new(label)
-                    .size(12.0)
-                    .color(tokens.ink_soft)
-                    .family(FontFamily::Proportional),
-            ),
+        ui.set_min_height(ROW_H);
+        ui.spacing_mut().item_spacing.x = tokens.space.s;
+        let (slot, _) = ui.allocate_exact_size(
+            egui::vec2(LABEL_W - tokens.space.s, ROW_H),
+            egui::Sense::hover(),
+        );
+        ui.painter().text(
+            slot.left_center(),
+            egui::Align2::LEFT_CENTER,
+            label,
+            ty::body(),
+            tokens.ink_soft,
         );
         body(ui);
     });
 }
 
-/// A caption in the field column (under its row), wrapping in flow.
+/// An explanation under a row, wrapped at a readable width.
 fn row_caption(ui: &mut egui::Ui, tokens: &Tokens, text: &str, error: bool) {
     ui.horizontal(|ui| {
         ui.add_space(LABEL_W);
-        // M9e (P2-3): wrap inside the field column, measured against the
-        // visible clip — not the layout max-rect, which inside the scroll area
-        // can be looser than the pane — so a caption can never run past the
-        // pane edge at the 900×600 minimum.
-        // The clip rect can be looser than the pane: a control in another row
-        // can widen the scroll content past the viewport, and the clip is then
-        // the window edge, not the pane. Clamp to the pane's padded edge so the
-        // caption wraps inside it (M20A found this when Inter's narrower
-        // metrics let a row fill the whole clip for the first time).
-        let pane_right = ui.clip_rect().right() - PANE_PAD_X;
-        let width = (pane_right - ui.cursor().left()).max(120.0);
         ui.scope(|ui| {
-            ui.set_max_width(width);
+            ui.set_max_width(ui.available_width().clamp(120.0, 520.0));
             pane_caption(ui, text, tokens, error);
         });
     });
+    ui.add_space(tokens.space.xs);
 }
 
 /// The dictionary field's visible rows.
@@ -2067,26 +1863,19 @@ fn text_rules_section(
     state: &mut AppState,
     effects: &mut Vec<Effect>,
 ) -> bool {
-    section(ui, tokens, "Text rules");
-    row_caption(
-        ui,
-        tokens,
-        "Stored in the library, not settings.toml — a library backup carries them. \
-         The inference text is never rewritten: these rules build derived text.",
-        false,
-    );
-
+    section(ui, tokens, "Names and corrections");
     let mut dirty = false;
-    let budget = state.prompt_budget.clone();
 
     // ---- glossary -----------------------------------------------------------
-    row(ui, tokens, "Glossary", |ui| {
-        let response = ui.add_sized(
-            [field_width(ui), 18.0 * GLOSSARY_ROWS as f32],
-            egui::TextEdit::multiline(&mut state.settings_form.glossary_text)
-                .hint_text("one term per line — names, places, agencies")
-                .desired_rows(GLOSSARY_ROWS)
-                .text_color(tokens.ink),
+    row(ui, tokens, "Words to expect", |ui| {
+        let width = field_width(ui);
+        let response = fields::area(
+            ui,
+            tokens,
+            "settings-glossary",
+            &mut state.settings_form.glossary_text,
+            GLOSSARY_ROWS,
+            Field::new("Words to expect", width).hint("One per line: names, places, companies"),
         );
         if response.changed() {
             dirty = true;
@@ -2094,94 +1883,64 @@ fn text_rules_section(
         }
     });
     let glossary = suramak_core::textrules::Glossary::parse(&state.settings_form.glossary_text);
-    let mut caption = format!(
-        "{} {} · one per line, up to {} · {} characters each",
-        glossary.len(),
-        if glossary.len() == 1 { "term" } else { "terms" },
-        suramak_core::textrules::DEFAULT_GLOSSARY_CAP,
-        suramak_core::textrules::MAX_TERM_CHARS
-    );
+    let mut caption = super::count_noun(glossary.len(), "word");
     if !glossary.rejected().is_empty() {
-        caption.push_str(&format!(
-            " · {} line(s) refused (too long)",
-            glossary.rejected().len()
-        ));
+        caption.push_str(&format!(". {} too long to use", glossary.rejected().len()));
     }
     if glossary.over_cap() > 0 {
-        caption.push_str(&format!(" · {} over the term cap", glossary.over_cap()));
+        caption.push_str(&format!(
+            ". {} more than Suramak can use",
+            glossary.over_cap()
+        ));
     }
     row_caption(ui, tokens, &caption, !glossary.rejected().is_empty());
 
     // ---- prompt budget + the truncation report ------------------------------
-    row(ui, tokens, "Prompt budget", |ui| {
-        ui.vertical(|ui| {
-            ui.label(
-                egui::RichText::new(budget.caption())
-                    .size(11.5)
-                    .color(tokens.ink_soft),
-            );
-            ui.horizontal(|ui| {
-                let measure = controls::button(
+    if let Some(plan) = &state.prompt_plan {
+        if !plan.dropped.is_empty() {
+            let shown = plan.dropped.iter().take(6).cloned().collect::<Vec<_>>();
+            let more = plan.dropped.len() - shown.len();
+            let mut line = format!("Too many for this model. Not used: {}", shown.join(", "));
+            if more > 0 {
+                line.push_str(&format!(" and {more} more"));
+            }
+            row_caption(ui, tokens, &line, true);
+            row(ui, tokens, "", |ui| {
+                let label = if state.measuring_prompt {
+                    "Measuring…"
+                } else {
+                    "Measure exactly"
+                };
+                if controls::button(
                     ui,
                     tokens,
                     motion,
                     "settings-measure-prompt",
-                    if state.measuring_prompt {
-                        "Measuring…"
-                    } else {
-                        "Measure model"
-                    },
-                    Tier::Secondary,
+                    label,
+                    Tier::Tertiary,
                     !state.measuring_prompt,
-                );
-                if measure.clicked() {
+                )
+                .on_hover_text("Loads the model to count how many words fit")
+                .clicked()
+                {
                     effects.push(Effect::MeasurePromptBudget {
                         model_id: state.settings_form.model_id.clone(),
                     });
                 }
-                if state.measuring_prompt {
-                    ui.label(
-                        egui::RichText::new("loading the model to count its tokens…")
-                            .size(11.0)
-                            .color(tokens.ink_soft),
-                    );
-                }
             });
-        });
-    });
-
-    if let Some(plan) = &state.prompt_plan {
-        match plan.feedback() {
-            Some(feedback) => row_caption(ui, tokens, &feedback, true),
-            None => row_caption(
-                ui,
-                tokens,
-                &format!(
-                    "the prompt uses ~{} of {} tokens — every term fits",
-                    plan.used_tokens, plan.cap_tokens
-                ),
-                false,
-            ),
-        }
-        if !plan.dropped.is_empty() {
-            let dropped = plan.dropped.iter().take(6).cloned().collect::<Vec<_>>();
-            let more = plan.dropped.len().saturating_sub(dropped.len());
-            let mut line = format!("dropped: {}", dropped.join(", "));
-            if more > 0 {
-                line.push_str(&format!(" … and {more} more"));
-            }
-            row_caption(ui, tokens, &line, false);
         }
     }
 
     // ---- dictionary ---------------------------------------------------------
-    row(ui, tokens, "Dictionary", |ui| {
-        let response = ui.add_sized(
-            [field_width(ui), 18.0 * DICTIONARY_ROWS as f32],
-            egui::TextEdit::multiline(&mut state.settings_form.dictionary_text)
-                .hint_text("BPJS = Badan Penyelenggara Jaminan Sosial")
-                .desired_rows(DICTIONARY_ROWS)
-                .text_color(tokens.ink),
+    row(ui, tokens, "Replacements", |ui| {
+        let width = field_width(ui);
+        let response = fields::area(
+            ui,
+            tokens,
+            "settings-dictionary",
+            &mut state.settings_form.dictionary_text,
+            DICTIONARY_ROWS,
+            Field::new("Replacements", width).hint("BPJS = Badan Penyelenggara Jaminan Sosial"),
         );
         if response.changed() {
             dirty = true;
@@ -2190,17 +1949,12 @@ fn text_rules_section(
     let dictionary =
         suramak_core::textrules::Dictionary::parse(&state.settings_form.dictionary_text);
     let mut caption = format!(
-        "{} {} · whole words, case-sensitive, applied after inference to a derived copy",
-        dictionary.len(),
-        if dictionary.len() == 1 {
-            "rule"
-        } else {
-            "rules"
-        }
+        "{}. Used for clean copies and exports; the transcript itself is not changed.",
+        super::count_noun(dictionary.len(), "replacement")
     );
     if !dictionary.rejected().is_empty() {
         caption.push_str(&format!(
-            " · {} line(s) refused (empty, equal, too long, or would chain)",
+            " {} cannot be used: write each as wrong = right.",
             dictionary.rejected().len()
         ));
     }
@@ -2212,12 +1966,9 @@ fn text_rules_section(
         if ui
             .checkbox(
                 &mut state.settings_form.normalize,
-                "Indonesian normalization (opt-in, reversible)",
+                "Write informal Indonesian in standard form",
             )
-            .on_hover_text(
-                "gak → tidak, kalo → kalau, … — whole words only, never next to a determiner \
-                 or at a clause end. Applied to a derived copy; the transcript text is not rewritten.",
-            )
+            .on_hover_text("gak → tidak, kalo → kalau. Used for clean copies and exports only.")
             .changed()
         {
             dirty = true;
@@ -2229,7 +1980,7 @@ fn text_rules_section(
         if ui
             .checkbox(
                 &mut state.settings_form.clean_dictionary,
-                "Clean exports use the dictionary by default",
+                "Use the replacements in clean exports",
             )
             .changed()
         {
@@ -2239,7 +1990,7 @@ fn text_rules_section(
         if ui
             .checkbox(
                 &mut state.settings_form.clean_whitespace,
-                "…and collapse whitespace",
+                "Remove extra spaces",
             )
             .changed()
         {
@@ -2248,525 +1999,217 @@ fn text_rules_section(
     });
 
     // ---- merge separator ----------------------------------------------------
-    row(ui, tokens, "Merge separator", |ui| {
-        let response = ui.add_sized(
-            [120.0, ROW_H],
-            egui::TextEdit::singleline(&mut state.settings_form.merge_separator)
-                .hint_text("space")
-                .font(FontId::new(12.0, egui::FontFamily::Monospace))
-                .text_color(tokens.ink),
+    row(ui, tokens, "Between joins", |ui| {
+        let response = fields::field(
+            ui,
+            tokens,
+            "settings-merge-separator",
+            &mut state.settings_form.merge_separator,
+            Field::new("Text between joined segments", 120.0)
+                .hint("space")
+                .mono(),
         );
         if response.changed() {
             dirty = true;
         }
         ui.label(
             egui::RichText::new(super::copy::merge_separator_hint_here())
-                .size(11.0)
+                .font(ty::meta())
                 .color(tokens.ink_soft),
         );
     });
 
-    if dirty {
-        state.settings_form.dirty = true;
-    }
     dirty
 }
 
 /// The field column's width inside a settings row.
 fn field_width(ui: &egui::Ui) -> f32 {
-    (ui.clip_rect().right() - ui.cursor().left() - 8.0).max(160.0)
+    (ui.clip_rect().right() - ui.cursor().left() - 8.0).clamp(160.0, 520.0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::app::Route;
-    use crate::theme::AppTheme;
 
-    /// M9e (P2-3) geometry: the form's content is taller than the 900×600
-    /// minimum's pane, and every section + the Save/Reset actions are drawn —
-    /// the scroll area is what makes them reachable (no silent clipping).
-    #[test]
-    fn the_settings_form_scrolls_and_keeps_its_actions() {
+    /// Draws the page in a real window until its fades have settled.
+    fn painted(state: &mut AppState, size: (f32, f32)) -> Vec<(String, Rect, usize)> {
         let ctx = egui::Context::default();
         crate::theme::install_fonts(&ctx);
-        let tokens = crate::theme::tokens(AppTheme::Light);
-        let motion = Motion::new(false);
-        let mut state = AppState::new();
-        let screen = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(900.0, 600.0));
-        let run = |state: &mut AppState, time: f64| {
-            let input = egui::RawInput {
-                screen_rect: Some(screen),
-                time: Some(time),
-                ..Default::default()
-            };
-            ctx.run(input, |ctx| {
-                egui::CentralPanel::default()
-                    .frame(egui::Frame::NONE)
-                    .show(ctx, |ui| {
-                        let mut effects = Vec::new();
-                        super::ui(ui, &tokens, &motion, state, &mut effects);
-                    });
-            })
-        };
-        let _ = run(&mut state, 0.0);
-        let output = run(&mut state, 0.1);
-        // The Save label paints (it is the form's tail — present in the
-        // scrollable content even when the viewport shows only its top).
-        let labels: Vec<String> = output
-            .shapes
-            .iter()
-            .filter_map(|clipped| match &clipped.shape {
-                egui::Shape::Text(text) => Some(text.galley.text().to_string()),
-                _ => None,
-            })
-            .collect();
-        for expected in ["Transcription", "Appearance", "Audio sources", "Save"] {
-            assert!(
-                labels.iter().any(|label| label == expected),
-                "missing {expected:?}; got {labels:?}"
+        state.route = Route::Settings;
+        let mut output = egui::FullOutput::default();
+        for step in 0..4 {
+            output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(
+                        pos2(0.0, 0.0),
+                        egui::vec2(size.0, size.1),
+                    )),
+                    time: Some(f64::from(step) * 0.5),
+                    ..Default::default()
+                },
+                |ctx| {
+                    crate::app::views::draw(ctx, state);
+                },
             );
         }
-        // The scroll area exists: its viewport is smaller than the content
-        // (the content extends past the pane's bottom edge).
-        let content_bottom = output
-            .shapes
-            .iter()
-            .map(|clipped| clipped.shape.visual_bounding_rect().bottom())
-            .fold(0.0_f32, f32::max);
-        assert!(
-            content_bottom > 600.0,
-            "the form's content must extend past the 600 pt pane (scrollable): {content_bottom}"
-        );
-    }
-
-    /// The y of a painted text's galley origin, if that label paints this frame.
-    fn text_y(output: &egui::FullOutput, label: &str) -> Option<f32> {
-        output
-            .shapes
-            .iter()
-            .find_map(|clipped| match &clipped.shape {
-                egui::Shape::Text(text) if text.galley.text() == label => Some(text.pos.y),
-                _ => None,
-            })
-    }
-
-    /// M12: the Updates section really renders — the section heading, the
-    /// "Automatic updates" row and its checkbox paint on a tall pane (the
-    /// 900×600 minimum scrolls; labels below the viewport are not painted,
-    /// so this test gives the form room). The toggle itself is covered by the
-    /// `settings_form` round-trip tests; this is the view-level check.
-    #[test]
-    fn the_updates_section_and_its_row_paint() {
-        let ctx = egui::Context::default();
-        crate::theme::install_fonts(&ctx);
-        let tokens = crate::theme::tokens(AppTheme::Light);
-        let motion = Motion::new(false);
-        let mut state = AppState::new();
-        // Tall enough that the whole form (which scrolls at 900×600) is visible.
-        let screen = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(900.0, 2400.0));
-        let run = |state: &mut AppState, time: f64| {
-            let input = egui::RawInput {
-                screen_rect: Some(screen),
-                time: Some(time),
-                ..Default::default()
-            };
-            ctx.run(input, |ctx| {
-                egui::CentralPanel::default()
-                    .frame(egui::Frame::NONE)
-                    .show(ctx, |ui| {
-                        let mut effects = Vec::new();
-                        super::ui(ui, &tokens, &motion, state, &mut effects);
-                    });
-            })
-        };
-        let _ = run(&mut state, 0.0);
-        let output = run(&mut state, 0.1);
-        let labels: Vec<String> = output
-            .shapes
-            .iter()
-            .filter_map(|clipped| match &clipped.shape {
-                egui::Shape::Text(text) => Some(text.galley.text().to_string()),
-                _ => None,
-            })
-            .collect();
-        for expected in [
-            "Updates",
-            "Automatic updates",
-            "Check for new versions in the background",
-        ] {
-            assert!(
-                labels.iter().any(|label| label == expected),
-                "missing {expected:?}; got {labels:?}"
-            );
-        }
-        // The caption tells the truth for this build (compiled or not) — the
-        // exact string the view uses.
-        let caption = updates_caption();
-        assert!(
-            labels.iter().any(|label| label == caption),
-            "the updates caption must paint; got {labels:?}"
-        );
-    }
-
-    // ---- M14e: the fast-engine readiness list -------------------------------
-
-    fn frame_settings(
-        ctx: &egui::Context,
-        state: &mut AppState,
-        size: (f32, f32),
-        time: f64,
-    ) -> egui::FullOutput {
-        let tokens = crate::theme::tokens(AppTheme::Light);
-        let motion = Motion::new(false);
-        let screen = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(size.0, size.1));
-        let input = egui::RawInput {
-            screen_rect: Some(screen),
-            time: Some(time),
-            ..Default::default()
-        };
-        ctx.run(input, |ctx| {
-            egui::CentralPanel::default()
-                .frame(egui::Frame::NONE)
-                .show(ctx, |ui| {
-                    let mut effects = Vec::new();
-                    super::ui(ui, &tokens, &motion, state, &mut effects);
-                });
-        })
-    }
-
-    fn painted_labels(output: &egui::FullOutput) -> Vec<String> {
         output
             .shapes
             .iter()
             .filter_map(|clipped| match &clipped.shape {
-                egui::Shape::Text(text) => Some(text.galley.text().to_string()),
+                egui::Shape::Text(text) => Some((
+                    text.galley.text().to_owned(),
+                    clipped.shape.visual_bounding_rect(),
+                    text.galley.rows.len(),
+                )),
                 _ => None,
             })
             .collect()
     }
 
-    /// M14e: the readiness list renders both rows with a live status and the
-    /// inline action — the toggle's one checkbox plus a CLI hint is gone.
-    #[test]
-    fn the_readiness_list_shows_every_fast_engine_with_its_status_and_action() {
-        let ctx = egui::Context::default();
-        crate::theme::install_fonts(&ctx);
-        let mut state = AppState::new();
-        // A macOS-26 machine with speech permission granted and no Parakeet yet.
-        state.fast_engine = fast_engine::FastEngineReadiness {
-            stt: fast_engine::SttStatus::Available,
-            parakeet: fast_engine::ParakeetStatus::Missing,
-            probed: true,
-        };
-        // Tall enough that the whole form is laid out (the form scrolls at 900×600).
-        let _ = frame_settings(&ctx, &mut state, (900.0, 2600.0), 0.0);
-        let output = frame_settings(&ctx, &mut state, (900.0, 2600.0), 0.2);
-        let labels = painted_labels(&output);
-        for expected in [
-            "Fast engine",
-            "(experimental) — fast engines for covered languages",
-            "Apple speech",
-            "Available",
-            "Parakeet (0.6B v3)",
-            "Not downloaded",
-            "Download",
-        ] {
-            assert!(
-                labels.iter().any(|label| label == expected),
-                "missing {expected:?}; got {labels:?}"
-            );
-        }
-        // The two captions are painted verbatim (they are the copy pins).
-        for caption in [
-            fast_engine::STT_CAPTION,
-            fast_engine::PARAKEET_COVERAGE_CAPTION,
-        ] {
-            assert!(
-                labels.iter().any(|label| label == caption),
-                "the caption must paint: {caption:?}"
-            );
-        }
-        // No "Needs permission" control when the permission is granted.
-        assert!(!labels.iter().any(|label| label.contains("Allow speech")));
-
-        // …and the permission state offers the exact-pane control instead.
-        state.fast_engine.stt = fast_engine::SttStatus::NeedsPermission;
-        let _ = frame_settings(&ctx, &mut state, (900.0, 2600.0), 0.3);
-        let output = frame_settings(&ctx, &mut state, (900.0, 2600.0), 0.4);
-        let labels = painted_labels(&output);
-        assert!(labels.iter().any(|label| label == "Needs permission"));
-        assert!(
-            labels
-                .iter()
-                .any(|label| label == "Allow speech recognition…"),
-            "a needs-permission row must never be a dead end; got {labels:?}"
-        );
+    fn sections() -> [Section; 5] {
+        Section::ALL.map(|(section, _)| section)
     }
 
-    /// M14e: an installed Parakeet offers Delete + its size and no Download.
-    #[test]
-    fn an_installed_parakeet_costs_a_delete_control_not_a_download() {
-        let ctx = egui::Context::default();
-        crate::theme::install_fonts(&ctx);
-        let mut state = AppState::new();
-        state.fast_engine = fast_engine::FastEngineReadiness {
-            stt: fast_engine::SttStatus::NotInThisBuild,
-            parakeet: fast_engine::ParakeetStatus::Installed,
-            probed: true,
-        };
-        let _ = frame_settings(&ctx, &mut state, (900.0, 2600.0), 0.0);
-        let output = frame_settings(&ctx, &mut state, (900.0, 2600.0), 0.2);
-        let labels = painted_labels(&output);
-        assert!(labels.iter().any(|label| label == "Installed"));
-        assert!(labels.iter().any(|label| label == "Delete"));
-        assert!(
-            !labels.iter().any(|label| label == "Download"),
-            "an installed model never offers a second download: {labels:?}"
-        );
-        assert!(
-            labels.iter().any(|label| label.contains("670")),
-            "the installed row states its size: {labels:?}"
-        );
-        // The SpeechTranscriber row is honest about a feature-off build.
-        assert!(labels.iter().any(|label| label == "Not in this build"));
-    }
-
-    /// The copy seam (M14e): the Settings screen never tells a GUI user to run a
-    /// CLI command. This is the check the workorder names — it scans every
-    /// painted label of the real Settings frame.
-    #[test]
-    fn no_settings_copy_asks_the_user_to_run_a_cli_command() {
-        let ctx = egui::Context::default();
-        crate::theme::install_fonts(&ctx);
-        let mut state = AppState::new();
-        state.fast_engine = fast_engine::FastEngineReadiness {
+    fn missing_parakeet() -> fast_engine::FastEngineReadiness {
+        fast_engine::FastEngineReadiness {
             stt: fast_engine::SttStatus::NeedsPermission,
             parakeet: fast_engine::ParakeetStatus::Missing,
             probed: true,
-        };
-        let _ = frame_settings(&ctx, &mut state, (900.0, 2800.0), 0.0);
-        let output = frame_settings(&ctx, &mut state, (900.0, 2800.0), 0.3);
-        for label in painted_labels(&output) {
-            // A backtick alone is fine ("feature `capture`" is a build
-            // feature, not a command); the checks are the command shapes.
-            for leak in [
-                "suramak-cli",
-                "--encoder",
-                "models download",
-                "cargo build",
-                "cargo run",
-            ] {
-                assert!(
-                    !label.contains(leak),
-                    "Settings copy leaks {leak:?} to a GUI user: {label:?}"
-                );
-            }
         }
     }
 
-    /// M14e (the Windows pill finding): the scroll viewport ends **above** the
-    /// floating record pill's actual rect, so no row can sit under it, and the
-    /// first heading is never clipped by a mac-tuned top offset.
     #[test]
-    fn the_form_viewport_clears_the_pill_and_starts_under_the_measured_header() {
-        let ctx = egui::Context::default();
-        crate::theme::install_fonts(&ctx);
-        let mut state = AppState::new();
-        state.fast_engine = fast_engine::FastEngineReadiness {
-            stt: fast_engine::SttStatus::NotInThisBuild,
-            parakeet: fast_engine::ParakeetStatus::Missing,
-            probed: true,
-        };
-        let screen = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(900.0, 600.0));
-        let run = |state: &mut AppState, time: f64| {
-            let input = egui::RawInput {
-                screen_rect: Some(screen),
-                time: Some(time),
-                ..Default::default()
-            };
-            ctx.run(input, |ctx| {
-                egui::CentralPanel::default()
-                    .frame(egui::Frame::NONE)
-                    .show(ctx, |ui| {
-                        let mut effects = Vec::new();
-                        super::ui(
-                            ui,
-                            &crate::theme::tokens(AppTheme::Light),
-                            &Motion::new(false),
-                            state,
-                            &mut effects,
-                        );
-                    });
-            })
-        };
-        let _ = run(&mut state, 0.0);
-        let output = run(&mut state, 0.2);
-        // The pill's rect at this window (the same function the painter and the
-        // macOS glass use).
-        let pill = suramak_glass::float_rect((900.0, 600.0), 1.0);
-        // Every painted label of the form body must end above the pill's top.
-        let mut body_shapes = 0;
-        for clipped in &output.shapes {
-            let bounds = clipped.shape.visual_bounding_rect();
-            if !bounds.is_finite() || bounds.is_negative() || bounds.height() <= 0.0 {
-                continue;
-            }
-            // Only what is actually *visible* counts: a control that straddles
-            // the scroll viewport's edge is clipped away by the viewport, so the
-            // test intersects each shape with its clip rect (the same thing the
-            // renderer does).
-            let visible = bounds.intersect(clipped.clip_rect);
-            if !visible.is_positive() || visible.top() < 150.0 {
-                continue;
-            }
-            body_shapes += 1;
+    fn every_section_opens_and_none_asks_for_a_save() {
+        for (section, landmark) in [
+            (Section::Transcription, "Speech model"),
+            (Section::Recording, "When you stop"),
+            (Section::Appearance, "Text size"),
+            (Section::Storage, "Watched folder"),
+            (Section::Updates, "New versions"),
+        ] {
+            let mut state = AppState::new();
+            state.settings_section = section;
+            let labels = painted(&mut state, (900.0, 2_400.0));
             assert!(
-                visible.bottom() <= pill.y,
-                "a form shape is visible under the record pill ({visible:?} vs pill top {}): {bounds:?}",
-                pill.y,
+                labels.iter().any(|(label, ..)| label == landmark),
+                "{section:?} misses {landmark:?}: {labels:?}"
+            );
+            assert!(
+                !labels
+                    .iter()
+                    .any(|(label, ..)| label == "Save" || label.contains("press Save")),
+                "{section:?} asks for a save"
             );
         }
-        assert!(body_shapes > 0, "the form body painted nothing");
-        // …and the heading is inside the viewport (not clipped away).
-        let labels = painted_labels(&output);
-        assert!(labels.iter().any(|label| label == "Transcription"));
     }
 
-    /// M9e (P2-3) caption wrap: at the 900×600 minimum the pane is 693 pt wide
-    /// and the appearance caption's field column ~490 pt, while the caption
-    /// measures ~649 pt — it must wrap onto ≥ 2 rows instead of running to the
-    /// pane edge and clipping ("the text was cut off after 'App'" was exactly
-    /// this). A label's default wrap mode inside a horizontal layout is
-    /// `Extend` (no wrapping at all), so this guards `pane_caption`'s explicit
-    /// `.wrap()`. Rendered through `views::draw` so the sidebar (and thus the
-    /// real pane width) is in place.
+    /// Text never runs past the window at the size the app opens smallest.
     #[test]
-    fn the_captions_wrap_at_the_minimum_pane_instead_of_clipping() {
-        let ctx = egui::Context::default();
-        crate::theme::install_fonts(&ctx);
-        let mut state = AppState::new();
-        state.route = Route::Settings;
-        let screen = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(900.0, 600.0));
-        let run = |state: &mut AppState, time: f64| {
-            let input = egui::RawInput {
-                screen_rect: Some(screen),
-                time: Some(time),
-                ..Default::default()
-            };
-            ctx.run(input, |ctx| {
-                crate::app::views::draw(ctx, state);
-            })
-        };
-        let _ = run(&mut state, 0.0);
-        let mut time = 0.1;
-        let mut output = run(&mut state, time);
-        // Settle the route fade so the pane's shapes are really emitted.
-        for _ in 0..12 {
-            time += 0.05;
-            output = run(&mut state, time);
+    fn long_text_wraps_inside_a_900_wide_window() {
+        for section in sections() {
+            let mut state = AppState::new();
+            state.settings_section = section;
+            state.settings_form.fast_engine = true;
+            state.fast_engine = missing_parakeet();
+            for (label, rect, _) in painted(&mut state, (900.0, 2_400.0)) {
+                // An empty galley has no bounds.
+                if label.trim().is_empty() {
+                    continue;
+                }
+                assert!(rect.right() <= 900.0, "{section:?}: {label:?} at {rect:?}");
+            }
         }
-        let mut found = false;
-        for clipped in &output.shapes {
-            if let egui::Shape::Text(text) = &clipped.shape {
-                if text.galley.text().contains("forces this app's appearance") {
-                    found = true;
-                    println!(
-                        "CAPTION rows={} size={:?} rect={:?}",
-                        text.galley.rows.len(),
-                        text.galley.size(),
-                        text.visual_bounding_rect()
-                    );
-                    for (i, row) in text.galley.rows.iter().enumerate() {
-                        println!(
-                            "  row {i}: pos {:?} size {:?} glyphs {}",
-                            row.pos,
-                            row.row.size,
-                            row.row.glyphs.len()
-                        );
-                    }
-                    assert!(
-                        text.galley.rows.len() >= 2,
-                        "the caption must wrap at the minimum pane, got {} row(s)",
-                        text.galley.rows.len()
-                    );
-                    assert!(
-                        text.visual_bounding_rect().right() <= 875.0,
-                        "the caption must not run past the pane edge: {:?}",
-                        text.visual_bounding_rect()
-                    );
+        let mut state = AppState::new();
+        state.settings_section = Section::Updates;
+        let labels = painted(&mut state, (900.0, 600.0));
+        let privacy = labels
+            .iter()
+            .find(|(label, ..)| label == PRIVACY_LINE)
+            .expect("the privacy line");
+        assert!(privacy.2 >= 2, "it wraps: {privacy:?}");
+        assert!(
+            PRIVACY_LINE.contains("updates"),
+            "it names every connection"
+        );
+    }
+
+    #[test]
+    fn no_setting_sends_a_person_to_a_terminal_or_a_build() {
+        for section in sections() {
+            let mut state = AppState::new();
+            state.settings_section = section;
+            state.capture_available = false;
+            state.settings_form.fast_engine = true;
+            state.fast_engine = missing_parakeet();
+            for (label, ..) in painted(&mut state, (900.0, 2_800.0)) {
+                for leak in ["suramak-cli", "--encoder", "cargo ", "`", "SURAMAK_SLM_BIN"] {
+                    assert!(!label.contains(leak), "{section:?}: {label:?}");
                 }
             }
         }
-        assert!(found, "the appearance caption must paint");
     }
 
-    /// M9e (P2-3) scroll isolation: the form and the models table are siblings
-    /// under the same central panel; without an explicit `id_salt` egui hands
-    /// both scroll areas the same id and the form's offset leaks into the
-    /// table (on the 900×600 e2e shot Models opened scrolled past its Re-check
-    /// and header). Scroll the form, switch routes, and assert the table opens
-    /// at its own top.
     #[test]
-    fn the_settings_scroll_offset_does_not_leak_into_the_models_table() {
-        let ctx = egui::Context::default();
-        crate::theme::install_fonts(&ctx);
+    fn the_fast_engines_say_what_they_need() {
         let mut state = AppState::new();
-        state.route = Route::Settings;
-        let screen = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(900.0, 600.0));
-        let run = |state: &mut AppState, time: f64, events: Vec<egui::Event>| {
-            let input = egui::RawInput {
-                screen_rect: Some(screen),
-                time: Some(time),
-                events,
-                ..Default::default()
-            };
-            ctx.run(input, |ctx| {
-                crate::app::views::draw(ctx, state);
-            })
-        };
-        let _ = run(&mut state, 0.0, vec![]);
-        let _ = run(&mut state, 0.1, vec![]);
-        // Wheel-scroll the form down: the pointer sits in its viewport.
-        let _ = run(
-            &mut state,
-            0.2,
-            vec![
-                egui::Event::PointerMoved(pos2(550.0, 300.0)),
-                // M16B: the form gained the Compact HUD section, so the tail
-                // needs a longer scroll than the M9e measurement assumed.
-                egui::Event::MouseWheel {
-                    unit: egui::MouseWheelUnit::Point,
-                    delta: egui::vec2(0.0, -1_600.0),
-                    modifiers: egui::Modifiers::default(),
-                },
-            ],
-        );
-        let mut time = 0.25;
-        let mut output = None;
-        for _ in 0..16 {
-            time += 0.05;
-            output = Some(run(&mut state, time, vec![]));
-        }
-        // The form really did scroll: its tail (Save) is on screen.
-        let save_y =
-            text_y(output.as_ref().unwrap(), "Save").expect("Save paints after the scroll");
+        state.settings_form.fast_engine = true;
+        state.fast_engine = missing_parakeet();
+        let labels = painted(&mut state, (900.0, 2_400.0));
+        let has = |text: &str| labels.iter().any(|(label, ..)| label == text);
+        assert!(has("Allow speech recognition…"), "{labels:?}");
+        assert!(has("Download"));
+
+        state.fast_engine.parakeet = fast_engine::ParakeetStatus::Installed;
+        let labels = painted(&mut state, (900.0, 2_400.0));
+        assert!(labels.iter().any(|(label, ..)| label == "Delete"));
+        assert!(!labels.iter().any(|(label, ..)| label == "Download"));
+
+        // Off: the details would only be noise.
+        state.settings_form.fast_engine = false;
+        let labels = painted(&mut state, (900.0, 2_400.0));
+        assert!(!labels.iter().any(|(label, ..)| label == "Delete"));
+    }
+
+    /// A choice is written at once, typed text after a pause, and a half-typed
+    /// API key never.
+    #[test]
+    fn changes_save_themselves() {
+        use std::time::{Duration, Instant};
+        let mut state = AppState::new();
+        let now = Instant::now();
+        state.settings_form.keep_audio = !state.settings_form.keep_audio;
+        state.settings_changed(now, false);
+        assert!(matches!(
+            state.tick(now).as_slice(),
+            [Effect::SaveSettings { .. }]
+        ));
+        assert!(state.tick(now).is_empty(), "once");
+
+        state.settings_form.api_key = "sk-ha".to_owned();
+        state.settings_changed(now, true);
+        assert!(state.tick(now).is_empty(), "still typing");
+        assert!(state.settings_waiting());
+        let effects = state.tick(now + Duration::from_secs(1));
         assert!(
-            (142.0..594.0).contains(&save_y),
-            "the form must scroll its actions into view: Save at y {save_y}"
+            matches!(effects.as_slice(), [Effect::SaveSettings { form }] if form.api_key.is_empty()),
+            "{effects:?}"
         );
-        // Switch to Models: the table opens at its own top, not mid-scroll.
-        state.route = Route::Models;
-        let mut output = None;
-        for _ in 0..16 {
-            time += 0.05;
-            output = Some(run(&mut state, time, vec![]));
-        }
-        let header_y = text_y(output.as_ref().unwrap(), "MODEL").expect("the models header paints");
-        assert!(
-            header_y < 220.0,
-            "the models table must open at its top (Re-check + header), \
-             not carry the form's scroll offset: header at y {header_y}"
-        );
+        state.settings_form.api_key_ready = true;
+        let effects = state.save_settings();
+        assert!(matches!(&effects[0], Effect::SaveSettings { form } if form.api_key == "sk-ha"));
+        state.on_settings_saved(Ok("Saved".to_owned()));
+        assert!(state.settings_form.api_key.is_empty(), "stored, not shown");
+    }
+
+    #[test]
+    fn quitting_right_after_a_change_still_saves_it() {
+        let mut state = AppState::new();
+        state.settings_changed(std::time::Instant::now(), true);
+        assert!(matches!(
+            state.flush_settings().as_slice(),
+            [Effect::SaveSettings { .. }]
+        ));
+        assert!(state.flush_settings().is_empty());
     }
 }

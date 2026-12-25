@@ -17,9 +17,8 @@
 //! The geometry ([`sheet_rect`]) is pure and unit-tested; the widget only paints
 //! and reports the pick.
 
-use egui::{
-    pos2, vec2, Align2, Color32, CornerRadius, FontFamily, FontId, Rect, Stroke, StrokeKind,
-};
+use egui::{pos2, vec2, Align2, Color32, CornerRadius, Rect, Stroke, StrokeKind};
+use suramak_ui::deck::type_scale::desktop as ty;
 
 use crate::motion::{self, Motion};
 use crate::theme::Tokens;
@@ -60,7 +59,7 @@ pub fn sheet_rect(anchor: Rect, viewport: Rect, item_count: usize, width: f32) -
 /// The sheet's width for `labels`: the widest label plus padding, floored at
 /// the trigger's width (the caller may widen it further).
 pub fn sheet_width(ui: &egui::Ui, labels: &[String]) -> f32 {
-    let font = FontId::new(12.0, FontFamily::Proportional);
+    let font = ty::label();
     labels
         .iter()
         .map(|label| {
@@ -100,10 +99,15 @@ pub fn dropdown(
         tokens,
         motion,
         id.with("trigger"),
-        &format!("{selected_label}   ▾"),
+        &format!("{selected_label}    "),
         Tier::Secondary,
         true,
         vec2(width, 26.0),
+    );
+    let tip = trigger.rect.right_center() - vec2(13.0, -2.0);
+    ui.painter().line(
+        vec![tip - vec2(4.0, 4.0), tip, tip + vec2(4.0, -4.0)],
+        Stroke::new(1.5_f32, tokens.ink_soft),
     );
     if trigger.clicked() {
         open = !open;
@@ -202,7 +206,7 @@ pub fn dropdown(
                     pos2(row.left() + 8.0, row.center().y),
                     Align2::LEFT_CENTER,
                     label,
-                    FontId::new(12.0, FontFamily::Proportional),
+                    ty::label(),
                     tokens.ink,
                 );
                 if selected_row {

@@ -18,14 +18,14 @@ use winit::dpi::{LogicalSize, PhysicalSize};
 use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 use winit::window::{Window, WindowAttributes};
 
-use crate::app::{self, AppState, RecordState};
+use crate::app::{self, AppState};
 use crate::framestats::FrameStats;
 use crate::theme::{self, AppTheme};
 use crate::UserEvent;
 
 const WINDOW_TITLE: &str = "Suramak";
 const INITIAL_SIZE: LogicalSize<f64> = LogicalSize::new(1280.0, 800.0);
-const MIN_SIZE: LogicalSize<f64> = LogicalSize::new(900.0, 600.0);
+const MIN_SIZE: LogicalSize<f64> = LogicalSize::new(720.0, 520.0);
 
 /// M9e (P1-1): the quit-veto bridge.
 ///
@@ -101,7 +101,7 @@ pub struct Shell {
     /// width, height, scale-factor bits). The per-frame sync re-applies the
     /// rect whenever this changes — a scale-factor change can arrive without a
     /// `Resized` event.
-    float_applied: Option<(u32, u32, u32)>,
+    float_applied: Option<suramak_glass::FloatRect>,
     egui_ctx: egui::Context,
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
@@ -250,13 +250,19 @@ impl Shell {
                 // `debug`: every egui-side repaint request with its delay — the
                 // frame-stats seam's companion when tracing why a frame came.
                 tracing::debug!(delay = ?info.delay, "egui repaint requested");
-                let _ = proxy.send_event(UserEvent::Repaint);
+                let _ = proxy.send_event(if info.delay.is_zero() {
+                    UserEvent::Repaint
+                } else {
+                    UserEvent::RepaintAfter(info.delay)
+                });
             }),
             None => {
                 let window = window.clone();
                 egui_ctx.set_request_repaint_callback(move |info| {
                     tracing::debug!(delay = ?info.delay, "egui repaint requested");
-                    window.request_redraw();
+                    if info.delay.is_zero() {
+                        window.request_redraw();
+                    }
                 });
             }
         }
@@ -328,7 +334,7 @@ impl Shell {
         self.surface.configure(&self.device, &self.config);
         // Applied immediately; the next frame's sync re-applies it with settled
         // AppKit bounds in case the views had not caught up with the resize yet.
-        self.apply_float_rect();
+        self.sync_float_rect();
     }
 
     /// M14b (D2): bring the window to the front for a second launch — restore it
@@ -409,49 +415,40 @@ impl Shell {
     fn sync_float_rect(&mut self) {
         let size = self.window.inner_size();
         let ppp = self.window.scale_factor() as f32;
-        let key = (size.width, size.height, ppp.to_bits());
-        if self.float_applied == Some(key) {
-            return;
-        }
-        self.apply_float_rect();
-        self.float_applied = Some(key);
-    }
-
-    /// Hands the shared float geometry to the glass handle (no-op without a
-    /// material). `suramak_glass::float_rect` is the one definition both the
-    /// egui painter and the macOS glass use, so the material sits behind
-    /// exactly the painted pixels.
-    fn apply_float_rect(&mut self) {
-        let Some(glass) = self.glass.as_mut() else {
-            return;
-        };
-        let size = self.window.inner_size();
-        let ppp = self.window.scale_factor() as f32;
         let ppp = if ppp > 0.0 { ppp } else { 1.0 };
-        glass.set_float_rect(Some(suramak_glass::float_rect(
+        let rect = app::views::record_rect(
+            &self.app,
             (size.width as f32 / ppp, size.height as f32 / ppp),
             ppp,
-        )));
+        );
+        if self.float_applied == Some(rect) {
+            return;
+        }
+        self.float_applied = Some(rect);
+        if let Some(glass) = self.glass.as_mut() {
+            glass.set_float_rect(Some(rect));
+        }
     }
 
     /// Renders one frame; recoverable surface errors reconfigure and skip.
-    /// Returns the effects the frame requested (empty when the frame was skipped).
+    /// Returns the effects the frame requested, presented or not.
     pub fn redraw_or_log(&mut self) -> Vec<app::Effect> {
         // Keep the floating control's material glued to the painted rect
         // (M8.5): cheap no-op unless the window geometry changed.
         self.sync_float_rect();
-        match self.render() {
-            Ok(effects) => effects,
+        // The pass runs before the surface is acquired, so the frame's effects
+        // are real even when nothing could be presented: a click on the frame
+        // that hit a lost surface still counts.
+        let mut effects = Vec::new();
+        match self.render(&mut effects) {
+            Ok(()) => {}
             Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
                 self.surface.configure(&self.device, &self.config);
                 self.window.request_redraw();
-                Vec::new()
             }
-            Err(err) => {
-                tracing::warn!("frame skipped: {err}");
-                Vec::new()
-            }
+            Err(err) => tracing::warn!("frame skipped: {err}"),
         }
+        effects
     }
 
     /// Contents of `build/smoke_ok.txt` on a successful smoke run.
@@ -468,12 +465,11 @@ impl Shell {
         )
     }
 
-    fn render(&mut self) -> Result<Vec<app::Effect>, wgpu::SurfaceError> {
+    fn render(&mut self, effects: &mut Vec<app::Effect>) -> Result<(), wgpu::SurfaceError> {
         // M9e (P1-1): the AppKit veto reads this flag inside
         // `applicationShouldTerminate:` — keep it current as of this frame's
         // state (effects were applied before the frame started).
-        self.quit_veto
-            .set_live(matches!(self.app.record, RecordState::Recording(_)));
+        self.quit_veto.set_live(self.app.needs_quit_check());
         let mut raw_input = self.egui_state.take_egui_input(&self.window);
         // M9b keyboard map: dispatched on the raw input BEFORE egui sees it — a
         // matched shortcut's key event is consumed here, so a focused widget,
@@ -491,7 +487,7 @@ impl Shell {
         let full_output = egui_ctx.run(raw_input, |ctx| {
             frame_effects = app::views::draw(ctx, app);
         });
-        let mut effects = key_effects;
+        effects.extend(key_effects);
         effects.extend(frame_effects);
 
         // Viewport commands first (they borrow `full_output`), then the moved
@@ -591,7 +587,7 @@ impl Shell {
         // M9b: attribute this presented frame to the visible state it was drawn
         // in (the `SURAMAK_FRAME_STATS` summary prints at exit).
         self.frame_stats.on_frame(&self.app, Instant::now());
-        Ok(effects)
+        Ok(())
     }
 }
 

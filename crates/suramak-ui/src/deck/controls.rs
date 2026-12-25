@@ -162,6 +162,8 @@ pub enum Glyph {
     Stop,
     /// A back chevron (navigation).
     ChevronLeft,
+    /// Three dots: more actions.
+    More,
 }
 
 /// The painted ink bounds of `glyph` centred in `rect`, **without painting** —
@@ -204,6 +206,7 @@ pub fn glyph_bounds(glyph: Glyph, rect: Rect) -> Rect {
             pos2(center.x + 5.0, center.y + 5.0),
         ),
         Glyph::Stop => Rect::from_center_size(center, vec2(13.0, 13.0)),
+        Glyph::More => Rect::from_center_size(center, vec2(13.6, 3.6)),
         Glyph::ChevronLeft => stroke_pad(
             pos2(center.x - 3.0, center.y - 5.0),
             pos2(center.x + 2.5, center.y + 5.0),
@@ -335,6 +338,11 @@ pub fn paint_glyph(painter: &egui::Painter, rect: Rect, glyph: Glyph, color: Col
                 color,
             );
         }
+        Glyph::More => {
+            for offset in [-5.0_f32, 0.0, 5.0] {
+                painter.circle_filled(pos2(center.x + offset, center.y), 1.8, color);
+            }
+        }
         Glyph::ChevronLeft => {
             painter.line_segment(
                 [
@@ -385,7 +393,14 @@ fn painted_body(
     tier: Tier,
     enabled: bool,
 ) -> Painted {
-    let response = ui.interact(rect, id, Sense::click());
+    // A disabled control still explains itself on hover, but takes no press
+    // and no keyboard focus.
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let response = ui.interact(rect, id, sense);
     let state = state_for(
         enabled,
         enabled && response.is_pointer_button_down_on(),
@@ -446,7 +461,7 @@ fn painted_body(
     if response.has_focus() && enabled {
         ui.painter().rect_stroke(
             rect.expand(FOCUS_RING_EXPAND),
-            CornerRadius::same(tokens.radius.control.saturating_add(2)),
+            body_radius(tokens, tier, rect.expand(FOCUS_RING_EXPAND)),
             Stroke::new(tokens.stroke.focus, tokens.accent),
             StrokeKind::Outside,
         );

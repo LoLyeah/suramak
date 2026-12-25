@@ -149,6 +149,79 @@ pub fn mono() -> TypeToken {
     }
 }
 
+/// The desktop's seven named styles. A desktop view takes its font from here
+/// and nowhere else (the guard test in `desktop::app` enforces it), so the
+/// floor — [`FLOOR`](desktop::FLOOR) — cannot erode one label at a time.
+pub mod desktop {
+    use super::theme;
+    use egui::{FontFamily, FontId};
+
+    /// Nothing on the desktop is set smaller than this.
+    pub const FLOOR: f32 = 11.5;
+    /// The transcript's reading size at 100 %.
+    pub const TRANSCRIPT: f32 = 15.5;
+    /// The reader's text-size setting, as a factor.
+    pub const SCALE_RANGE: std::ops::RangeInclusive<f32> = 0.9..=1.5;
+
+    /// Page titles and the recording clock.
+    pub fn display() -> FontId {
+        FontId::new(28.0, theme::sans_semibold())
+    }
+
+    /// Section, card and dialog titles.
+    pub fn title() -> FontId {
+        FontId::new(18.0, theme::sans_semibold())
+    }
+
+    /// Transcript text, scaled by the reader's setting.
+    pub fn transcript(scale: f32) -> FontId {
+        FontId::new(
+            TRANSCRIPT * scale.clamp(*SCALE_RANGE.start(), *SCALE_RANGE.end()),
+            FontFamily::Proportional,
+        )
+    }
+
+    /// Running interface text.
+    pub fn body() -> FontId {
+        FontId::new(13.0, FontFamily::Proportional)
+    }
+
+    /// Body, emphasised: row titles and the names of things.
+    pub fn body_strong() -> FontId {
+        FontId::new(13.0, theme::sans_medium())
+    }
+
+    /// Buttons, field labels, status lines.
+    pub fn label() -> FontId {
+        FontId::new(12.0, theme::sans_medium())
+    }
+
+    /// Dates, sizes, hints: the smallest style.
+    pub fn meta() -> FontId {
+        FontId::new(FLOOR, FontFamily::Proportional)
+    }
+
+    /// Timecodes, ids and paths.
+    pub fn mono() -> FontId {
+        FontId::new(12.0, FontFamily::Monospace)
+    }
+
+    /// The Record pill's word.
+    pub fn pill() -> FontId {
+        FontId::new(15.0, FontFamily::Proportional)
+    }
+
+    /// The clock inside the Record pill.
+    pub fn pill_clock() -> FontId {
+        FontId::new(19.0, FontFamily::Monospace)
+    }
+
+    /// The recording clock: Display size with tabular digits.
+    pub fn clock() -> FontId {
+        FontId::new(28.0, FontFamily::Monospace)
+    }
+}
+
 /// Inter Medium's tabular figure advance: the `tnum` alternates
 /// (`zero.tf` … `nine.tf`) all advance 0.6479 em at the pinned 500/14
 /// instance. This is the font's own tabular width, not a guess — the helper

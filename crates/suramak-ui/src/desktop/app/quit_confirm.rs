@@ -17,12 +17,14 @@
 //! [`super::AppState::answer_quit`] and hand the outcome to the frame loop as
 //! [`super::Effect::Quit`].
 
-use egui::{pos2, vec2, Align2, Color32, CornerRadius, FontFamily, FontId, Rect};
+use egui::{pos2, vec2, Align2, Color32, CornerRadius, Rect};
+use suramak_ui::deck::type_scale::desktop as ty;
 
 use crate::motion::{self, Motion};
 use crate::theme::Tokens;
 
 use super::controls;
+use super::saves::UnsavedWork;
 use super::views::paint_card;
 use super::{AppState, Effect, QuitAnswer, QuitPromptKind};
 
@@ -130,26 +132,42 @@ pub fn ui(
                     ],
                     "Esc keeps working",
                 ),
+                QuitPromptKind::Unsaved(UnsavedWork::Edits) => (
+                    "Your last edits aren't saved".to_string(),
+                    vec![
+                        format!(
+                            "Saving failed: {}",
+                            state
+                                .edit_save_error()
+                                .unwrap_or("the library did not answer")
+                        ),
+                        "Quitting now loses them. Suramak keeps trying while it is open."
+                            .to_string(),
+                    ],
+                    "Esc keeps Suramak open",
+                ),
+                QuitPromptKind::Unsaved(UnsavedWork::Recording) => (
+                    "The recording isn't saved".to_string(),
+                    vec![
+                        "Its audio could not be written and is only in memory.".to_string(),
+                        "Keep Suramak open to try again or save it in another folder.".to_string(),
+                    ],
+                    "Esc keeps Suramak open",
+                ),
             };
-            painter.text(
-                title_pos,
-                Align2::LEFT_TOP,
-                title,
-                FontId::new(20.0, crate::theme::sans_semibold()),
-                tokens.ink,
-            );
+            painter.text(title_pos, Align2::LEFT_TOP, title, ty::title(), tokens.ink);
             painter.text(
                 pos2(rect.left() + pad, rect.top() + 56.0),
                 Align2::LEFT_TOP,
                 &body[0],
-                FontId::new(12.0, FontFamily::Proportional),
+                ty::label(),
                 tokens.ink_soft,
             );
             painter.text(
                 pos2(rect.left() + pad, rect.top() + 74.0),
                 Align2::LEFT_TOP,
                 &body[1],
-                FontId::new(12.0, FontFamily::Proportional),
+                ty::label(),
                 tokens.ink_soft,
             );
 
@@ -205,6 +223,30 @@ pub fn ui(
                                 answered = Some(QuitAnswer::Keep);
                             }
                         }
+                        QuitPromptKind::Unsaved(_) => {
+                            let keep = controls::capsule_button(
+                                ui,
+                                tokens,
+                                motion,
+                                "quit-keep",
+                                "Keep Suramak Open",
+                                true,
+                            );
+                            if keep.clicked() {
+                                answered = Some(QuitAnswer::Keep);
+                            }
+                            let discard = controls::capsule_button(
+                                ui,
+                                tokens,
+                                motion,
+                                "quit-discard",
+                                "Quit Without Saving",
+                                true,
+                            );
+                            if discard.clicked() {
+                                answered = Some(QuitAnswer::Discard);
+                            }
+                        }
                         QuitPromptKind::Queue { .. } => {
                             let keep = controls::capsule_button(
                                 ui,
@@ -239,7 +281,7 @@ pub fn ui(
                 pos2(rect.left() + pad, rect.top() + 150.0),
                 Align2::LEFT_TOP,
                 footnote,
-                FontId::new(11.0, FontFamily::Proportional),
+                ty::meta(),
                 tokens.ink_soft,
             );
 

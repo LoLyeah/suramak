@@ -12,8 +12,9 @@
 //! morph (label crossfade + a colour shift) plus hover/press states.
 
 use std::time::Instant;
+use suramak_ui::deck::type_scale::desktop as ty;
 
-use egui::{pos2, vec2, Color32, CornerRadius, FontFamily, FontId, Rect, Stroke, StrokeKind};
+use egui::{pos2, vec2, Color32, CornerRadius, FontFamily, Rect, Stroke, StrokeKind};
 
 use crate::motion::{self, Motion};
 use crate::theme::{self, Tokens};
@@ -23,8 +24,10 @@ use super::{home, library, AppState, Effect, Route};
 /// Titlebar band height (comp window-chrome ≈6% of 768 px) — M1 value (macOS custom titlebar).
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub const TITLEBAR_HEIGHT: f32 = 46.0;
-/// Sidebar width as a fraction of the window (comp region: 0.225–0.23) — M1 value.
-pub const SIDEBAR_FRACTION: f32 = 0.23;
+/// Below this window width the sidebar becomes a rail.
+pub const RAIL_BELOW: f32 = 860.0;
+/// The rail's width.
+pub const RAIL_WIDTH: f32 = 56.0;
 /// Left inset reserved for the native traffic lights — M1 value (macOS only).
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub const TRAFFIC_LIGHT_INSET: f32 = 78.0;
@@ -34,19 +37,77 @@ pub const TOOLBAR_RESERVED: f32 = 16.0;
 /// Inner padding of the main pane (comp: content starts at 25% of window width).
 pub const PANE_PAD_X: f32 = 26.0;
 
+/// The round Record button in the editor.
+pub const RECORD_ROUND: f32 = 44.0;
+
 /// Paints the whole shell for one frame and returns the effects it requested.
+/// How much of a window this wide the navigation takes on the left.
+pub fn nav_width(window_width: f32, prefs: &crate::ui_prefs::UiPrefs) -> f32 {
+    if window_width < RAIL_BELOW {
+        RAIL_WIDTH
+    } else {
+        prefs.sidebar_width
+    }
+}
+
+/// Pages whose content reaches the bottom centre get the small round button.
+fn record_is_round(route: Route) -> bool {
+    matches!(route, Route::Editor | Route::Settings)
+}
+
+/// Where the Record control sits, in window points: a pill centred on the
+/// content pane, or a small round button in the corner (above the player in the
+/// editor). The painter and the native material both ask this, so they cannot
+/// disagree.
+pub fn record_rect(
+    state: &AppState,
+    window: (f32, f32),
+    pixels_per_point: f32,
+) -> suramak_glass::FloatRect {
+    let nav = nav_width(window.0, &state.ui_prefs);
+    let ppp = if pixels_per_point > 0.0 {
+        pixels_per_point
+    } else {
+        1.0
+    };
+    let snap = |value: f32| (value * ppp).round() / ppp;
+    if record_is_round(state.route) {
+        let recording = matches!(state.record, super::RecordState::Recording(_));
+        // While recording it also shows the clock.
+        let width = if recording { 124.0 } else { RECORD_ROUND };
+        let player = if state.route == Route::Editor {
+            super::player::HEIGHT
+        } else {
+            0.0
+        };
+        let bottom = window.1 - player - 14.0;
+        return suramak_glass::FloatRect::new(
+            snap((window.0 - 18.0 - width).max(0.0)),
+            snap((bottom - RECORD_ROUND).max(0.0)),
+            snap(width),
+            snap(RECORD_ROUND),
+        );
+    }
+    let pill = suramak_glass::float_rect((window.0 - nav, window.1), ppp);
+    suramak_glass::FloatRect::new(snap(pill.x + nav), pill.y, pill.width, pill.height)
+}
+
+/// Free space a scrolling page keeps at its end so the pill covers nothing.
+pub const PILL_CLEARANCE: f32 = 96.0;
+
+/// Draws the whole window and returns what the runtime has to do.
 pub fn draw(ctx: &egui::Context, state: &mut AppState) -> Vec<Effect> {
     let mut effects = Vec::new();
     let tokens = theme::tokens(state.theme);
     let motion = Motion::new(state.reduce_motion);
+    square_checkboxes(ctx, &tokens);
     let screen = ctx.content_rect();
-    let sidebar_width = (screen.width() * SIDEBAR_FRACTION).clamp(190.0, 360.0);
+    let rail = screen.width() < RAIL_BELOW;
+    if !rail {
+        state.drawer_open = false;
+    }
 
-    // Route-change motion (M9a): a fresh epoch id per route change animates the
-    // slow fade+rise once; the animation ends (egui repaints only while a value
-    // is between 0 and 1). M9d item 6: the app's **first presented frame**
-    // renders statically — the startup epoch is registered without an arrival
-    // (the brief's "the initial frame renders statically; only changes animate").
+    // Route changes fade and rise once; the first presented frame is static.
     let (epoch, first_frame) = route_epoch(ctx, state.route);
     let route_fade = if first_frame {
         1.0
@@ -58,31 +119,35 @@ pub fn draw(ctx: &egui::Context, state: &mut AppState) -> Vec<Effect> {
         )
     };
 
-    // macOS uses a transparent full-size-content titlebar so the custom egui
-    // chrome draws around the traffic lights; Windows and Linux use the OS
-    // native titlebar (no duplicate `"Suramak"` strip or 78 pt left dead-zone).
     #[cfg(target_os = "macos")]
     egui::TopBottomPanel::top("suramak-titlebar")
         .exact_height(TITLEBAR_HEIGHT)
         .frame(egui::Frame::NONE.fill(tokens.window))
         .show(ctx, |ui| titlebar(ui, &tokens));
 
-    egui::SidePanel::left("suramak-sidebar")
-        .exact_width(sidebar_width)
+    let sidebar = egui::SidePanel::left("suramak-sidebar")
+        .exact_width(nav_width(screen.width(), &state.ui_prefs))
         .resizable(false)
         .show_separator_line(false)
         .frame(egui::Frame::NONE.fill(tokens.panel_faint))
         .show(ctx, |ui| {
             let rect = ui.max_rect();
-            library::ui(ui, &tokens, &motion, state, &mut effects);
-            // Architectural 1 px vertical rule separating sidebar from workspace.
+            if rail {
+                library::rail(ui, &tokens, &motion, state, &mut effects);
+            } else {
+                library::ui(ui, &tokens, &motion, state, &mut effects);
+            }
             ui.painter().vline(
                 rect.right() - 0.5,
                 rect.y_range(),
                 Stroke::new(tokens.stroke.hairline, tokens.hairline),
             );
-        });
+        })
+        .response
+        .rect;
 
+    // macOS draws its own titlebar strip; elsewhere the pane keeps a little air
+    // under the native one.
     let central_margin = if cfg!(target_os = "macos") {
         egui::Margin::ZERO
     } else {
@@ -91,20 +156,17 @@ pub fn draw(ctx: &egui::Context, state: &mut AppState) -> Vec<Effect> {
             ..egui::Margin::ZERO
         }
     };
-    egui::CentralPanel::default()
+    let pane = egui::CentralPanel::default()
         .frame(
             egui::Frame::NONE
                 .fill(tokens.window)
                 .inner_margin(central_margin),
         )
         .show(ctx, |ui| {
-            // Fade + rise: the pane content is drawn into a child ui offset by
-            // the residual rise, with the route's opacity applied; the text
-            // measure itself never shifts (the offset is a pure translation).
+            let full = ui.max_rect();
             let offset = motion::rise(route_fade, 2.0);
-            let mut pane = ui.new_child(
-                egui::UiBuilder::new().max_rect(ui.max_rect().translate(vec2(0.0, offset))),
-            );
+            let mut pane =
+                ui.new_child(egui::UiBuilder::new().max_rect(full.translate(vec2(0.0, offset))));
             pane.set_opacity(route_fade);
             match state.route {
                 Route::Home => home::ui(&mut pane, &tokens, &motion, state, &mut effects),
@@ -124,19 +186,141 @@ pub fn draw(ctx: &egui::Context, state: &mut AppState) -> Vec<Effect> {
                     super::settings::ui(&mut pane, &tokens, &motion, state, &mut effects)
                 }
             }
-        });
+            full
+        })
+        .inner;
 
-    // The floating record control rides above every panel (M8.5).
-    float_control(ctx, &tokens, &motion, state, &mut effects);
+    if !rail {
+        sidebar_handle(ctx, &tokens, state, sidebar);
+    } else if state.drawer_open {
+        library_drawer(ctx, &tokens, &motion, state, &mut effects, sidebar);
+    }
+    if state.home.drop_hover && state.route != Route::Home {
+        drop_hint(ctx, &tokens, pane);
+    }
 
-    // M9e (P1-1): the quit-mid-recording confirm rides above everything (it is
-    // modal: the pill is disabled and the scrim absorbs clicks behind it).
+    let record_top = float_control(ctx, &tokens, &motion, state, &mut effects);
+    super::toast::ui(
+        ctx,
+        &tokens,
+        &motion,
+        state,
+        &mut effects,
+        pane,
+        record_top - tokens.space.xs,
+    );
+    super::shortcuts::ui(ctx, &tokens, &motion, state);
+
+    // The quit confirm sits above everything it interrupts.
     super::quit_confirm::ui(ctx, &tokens, &motion, state, &mut effects);
 
-    // M28: first-start recording-mode chooser modal.
     super::first_run::ui(ctx, &tokens, &motion, state, &mut effects);
 
     effects
+}
+
+/// The edge between the sidebar and the page; drag it to resize.
+fn sidebar_handle(ctx: &egui::Context, tokens: &Tokens, state: &mut AppState, sidebar: Rect) {
+    let grip = Rect::from_min_max(
+        pos2(sidebar.right() - 3.0, sidebar.top()),
+        pos2(sidebar.right() + 3.0, sidebar.bottom()),
+    );
+    egui::Area::new(egui::Id::new("suramak-sidebar-grip"))
+        .order(egui::Order::Middle)
+        .fixed_pos(grip.min)
+        .movable(false)
+        .constrain(false)
+        .fade_in(false)
+        .show(ctx, |ui| {
+            let (rect, response) = ui.allocate_exact_size(grip.size(), egui::Sense::drag());
+            response.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::Other, true, "Resize the sidebar")
+            });
+            if response.dragged() {
+                if let Some(pointer) = response.interact_pointer_pos() {
+                    state.ui_prefs.sidebar_width =
+                        (pointer.x - ctx.content_rect().left()).round().clamp(
+                            *crate::ui_prefs::SIDEBAR_RANGE.start(),
+                            *crate::ui_prefs::SIDEBAR_RANGE.end(),
+                        );
+                }
+            }
+            if response.drag_stopped() {
+                state.save_ui_prefs();
+            }
+            if response.hovered() || response.dragged() {
+                ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                ui.painter().vline(
+                    rect.center().x,
+                    rect.y_range(),
+                    Stroke::new(tokens.stroke.focus, tokens.accent),
+                );
+            }
+        });
+}
+
+/// The library over the page, for windows too narrow for a sidebar.
+fn library_drawer(
+    ctx: &egui::Context,
+    tokens: &Tokens,
+    motion: &Motion,
+    state: &mut AppState,
+    effects: &mut Vec<Effect>,
+    rail: Rect,
+) {
+    let rect = Rect::from_min_size(
+        rail.right_top(),
+        vec2(
+            *crate::ui_prefs::SIDEBAR_RANGE.start() + 24.0,
+            rail.height(),
+        ),
+    );
+    let route = state.route;
+    let area = egui::Area::new(egui::Id::new("suramak-library-drawer"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(rect.min)
+        .movable(false)
+        .constrain(false)
+        .fade_in(false)
+        .show(ctx, |ui| {
+            ui.painter()
+                .add(tokens.card_shadow.as_shape(rect, CornerRadius::ZERO));
+            ui.painter()
+                .rect_filled(rect, CornerRadius::ZERO, tokens.sheet);
+            ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                ui.set_min_size(rect.size());
+                library::ui(ui, tokens, motion, state, effects);
+            });
+        });
+    let outside = ctx.input(|input| {
+        input.pointer.any_pressed()
+            && input
+                .pointer
+                .interact_pos()
+                .is_some_and(|pos| !area.response.rect.contains(pos) && !rail.contains(pos))
+    });
+    if outside || state.route != route || ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+        state.drawer_open = false;
+    }
+}
+
+/// Any page accepts a drop; this says so while files hover over it.
+fn drop_hint(ctx: &egui::Context, tokens: &Tokens, pane: Rect) {
+    let painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Foreground,
+        egui::Id::new("suramak-drop-hint"),
+    ));
+    painter.rect_filled(pane, CornerRadius::ZERO, tokens.scrim);
+    painter.rect_stroke(
+        pane.shrink(6.0),
+        CornerRadius::same(tokens.radius.card),
+        Stroke::new(tokens.stroke.focus, tokens.accent),
+        StrokeKind::Inside,
+    );
+    let galley = painter.layout_no_wrap("Drop to transcribe".to_owned(), ty::title(), tokens.ink);
+    let card = Rect::from_center_size(pane.center(), galley.size() + vec2(48.0, 28.0));
+    painter.rect_filled(card, CornerRadius::same(tokens.radius.card), tokens.sheet);
+    painter.galley(card.center() - galley.size() / 2.0, galley, tokens.ink);
 }
 
 /// A fresh animation epoch each time the route changes (M9a route motion), plus
@@ -189,7 +373,7 @@ fn titlebar(ui: &mut egui::Ui, tokens: &Tokens) {
         rect.center(),
         egui::Align2::CENTER_CENTER,
         "Suramak",
-        FontId::new(13.0, FontFamily::Proportional),
+        ty::body(),
         tokens.ink_soft,
     );
 
@@ -218,18 +402,21 @@ fn float_control(
     motion: &Motion,
     state: &mut AppState,
     effects: &mut Vec<Effect>,
-) {
+) -> f32 {
     let viewport = ctx.viewport_rect();
-    let float = suramak_glass::float_rect(
+    let float = record_rect(
+        state,
         (viewport.width(), viewport.height()),
         ctx.pixels_per_point(),
     );
+    // The round control carries only its symbol.
+    let round = record_is_round(state.route);
     let rect = Rect::from_min_size(
         viewport.min + vec2(float.x, float.y),
         vec2(float.width, float.height),
     );
     if rect.width() < 1.0 || rect.height() < 1.0 {
-        return; // degenerate window: nothing sensible to draw
+        return viewport.bottom(); // degenerate window: nothing sensible to draw
     }
 
     let recording = matches!(state.record, super::RecordState::Recording(_));
@@ -238,7 +425,7 @@ fn float_control(
     // M9e (P1-1): while the quit confirm is up the pill is modal-disabled —
     // dimmed, no hover/press response, and its click is absorbed (a stray
     // click must never stop the recording the confirm is asking about).
-    let modal = state.quit_prompt.is_some();
+    let modal = state.quit_prompt.is_some() || state.first_run.is_some();
     let interactive = enabled && !modal;
 
     egui::Area::new(egui::Id::new("suramak-record-float"))
@@ -377,13 +564,14 @@ fn float_control(
                 } else {
                     tokens.ink_soft
                 };
+                let label = if round { "" } else { "Record" };
                 let galley = painter.layout_no_wrap(
-                    "Record".to_owned(),
-                    FontId::new(15.0 * scale, FontFamily::Proportional),
+                    label.to_owned(),
+                    egui::FontId::new(ty::pill().size * scale, ty::pill().family),
                     alpha(label_color, idle_alpha),
                 );
-                let dot_radius = 6.5 * scale;
-                let gap = 10.0 * scale;
+                let dot_radius = if round { 8.0 } else { 6.5 } * scale;
+                let gap = if round { 0.0 } else { 10.0 * scale };
                 let total = dot_radius * 2.0 + gap + galley.size().x;
                 let left = body.center().x - total / 2.0;
                 let dot_color = if interactive {
@@ -424,11 +612,14 @@ fn float_control(
                 let clock = super::format_elapsed(elapsed);
                 let galley = painter.layout_no_wrap(
                     clock,
-                    FontId::new(19.0 * scale, FontFamily::Monospace),
+                    egui::FontId::new(
+                        if round { ty::body() } else { ty::pill_clock() }.size * scale,
+                        FontFamily::Monospace,
+                    ),
                     alpha(tokens.ink, record_alpha),
                 );
                 let glyph_size = 16.0 * scale;
-                let gap = 12.0 * scale;
+                let gap = if round { 8.0 } else { 12.0 } * scale;
                 let total = glyph_size + gap + galley.size().x;
                 let left = body.center().x - total / 2.0;
                 let glyph_color = if stopping || !interactive {
@@ -459,7 +650,11 @@ fn float_control(
                 let date = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
                 effects.extend(state.toggle_record(Instant::now(), &date));
             }
+            if round && !recording {
+                response.on_hover_text("Record");
+            }
         });
+    rect.top()
 }
 
 /// Studio sans pane title (26 px semibold).
@@ -467,7 +662,7 @@ pub fn pane_title(ui: &mut egui::Ui, text: &str, tokens: &Tokens) {
     ui.add_space(12.0);
     ui.label(
         egui::RichText::new(text)
-            .font(FontId::new(26.0, theme::sans_semibold()))
+            .font(ty::display())
             .color(tokens.ink),
     );
 }
@@ -485,15 +680,7 @@ pub fn pane_caption(ui: &mut egui::Ui, text: &str, tokens: &Tokens, error: bool)
     } else {
         tokens.ink_soft
     };
-    ui.add(
-        egui::Label::new(
-            egui::RichText::new(text)
-                .size(12.0)
-                .color(color)
-                .family(FontFamily::Proportional),
-        )
-        .wrap(),
-    );
+    ui.add(egui::Label::new(egui::RichText::new(text).font(ty::body()).color(color)).wrap());
 }
 
 /// A status / inline message with the brief's fade discipline (M9c): fades in
@@ -531,7 +718,7 @@ pub fn status_caption(
         };
         ui.label(
             egui::RichText::new(text)
-                .size(12.0)
+                .font(ty::label())
                 .color(color.gamma_multiply(fade))
                 .family(FontFamily::Proportional),
         );
@@ -561,7 +748,7 @@ pub fn arriving_caption(
     };
     ui.label(
         egui::RichText::new(text)
-            .size(12.0)
+            .font(ty::label())
             .color(color.gamma_multiply(fade))
             .family(FontFamily::Proportional),
     );
@@ -588,19 +775,191 @@ pub fn truncated_galley(
     job.wrap = egui::text::TextWrapping {
         max_width,
         max_rows: 1,
-        break_anywhere: false,
+        break_anywhere: true,
         overflow_character: Some('…'),
     };
     ui.ctx().fonts_mut(|fonts| fonts.layout_job(job))
 }
 
-/// Section heading (studio sans semibold, 15 px).
-pub fn section_title(ui: &mut egui::Ui, text: &str, tokens: &Tokens) {
-    ui.label(
-        egui::RichText::new(text)
-            .font(FontId::new(15.0, theme::sans_semibold()))
-            .color(tokens.ink),
-    );
+/// The shared control radius turns a 14 pt check box into a circle, which reads
+/// as a radio button. Runs once per installed theme.
+fn square_checkboxes(ctx: &egui::Context, tokens: &Tokens) {
+    const RADIUS: CornerRadius = CornerRadius::same(4);
+    if ctx.style().visuals.widgets.inactive.corner_radius == RADIUS {
+        return;
+    }
+    ctx.style_mut(|style| {
+        let widgets = &mut style.visuals.widgets;
+        for state in [
+            &mut widgets.inactive,
+            &mut widgets.hovered,
+            &mut widgets.active,
+        ] {
+            state.corner_radius = RADIUS;
+        }
+        widgets.inactive.bg_stroke.color = tokens.control_border;
+    });
+}
+
+/// The frame of a floating sheet: opaque, one hairline, one shadow.
+pub fn sheet_frame(tokens: &Tokens) -> egui::Frame {
+    egui::Frame::NONE
+        .fill(tokens.sheet)
+        .stroke(Stroke::new(tokens.stroke.hairline, tokens.hairline_strong))
+        .corner_radius(CornerRadius::same(tokens.radius.card))
+        .shadow(tokens.card_shadow)
+        .inner_margin(egui::Margin::same(tokens.space.l as i8))
+}
+
+/// The two parts of an anchored sheet: what scrolls, and what never does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SheetPart {
+    Body,
+    Footer,
+}
+
+/// How one anchored sheet is drawn this frame.
+pub struct Sheet {
+    pub id: egui::Id,
+    /// The button it hangs from.
+    pub anchor: Rect,
+    pub width: f32,
+    pub footer: f32,
+    pub fade: f32,
+    pub open: bool,
+}
+
+impl Sheet {
+    /// Where the sheet goes when its body is `body` points tall: under the
+    /// anchor, always inside the window, and never so short that the footer is
+    /// all that is left.
+    pub fn rect(&self, window: Rect, body: f32) -> Rect {
+        const MARGIN: f32 = 12.0;
+        const SHORTEST: f32 = 280.0;
+        let window = window.shrink(MARGIN);
+        let width = self.width.min(window.width());
+        let left = (self.anchor.right() - width).clamp(window.left(), window.right() - width);
+        let wanted = (body + self.footer).max(SHORTEST).min(window.height());
+        let top = (self.anchor.bottom() + 8.0)
+            .min(window.bottom() - wanted.min(SHORTEST))
+            .max(window.top());
+        let height = wanted.min(window.bottom() - top);
+        Rect::from_min_size(pos2(left, top), vec2(width, height))
+    }
+
+    /// Draws the sheet and returns its rect. The body scrolls; the footer keeps
+    /// its place at the bottom, so its buttons are always on screen.
+    pub fn show(
+        &self,
+        ctx: &egui::Context,
+        tokens: &Tokens,
+        mut add: impl FnMut(&mut egui::Ui, SheetPart),
+    ) -> Rect {
+        let height_id = self.id.with("body-height");
+        let body_height = ctx
+            .data(|data| data.get_temp::<f32>(height_id))
+            .unwrap_or(420.0);
+        let rect = self
+            .rect(ctx.content_rect(), body_height)
+            .translate(vec2(0.0, motion::rise(self.fade, 2.0)));
+        egui::Area::new(self.id)
+            .order(egui::Order::Foreground)
+            .fixed_pos(rect.min)
+            .movable(false)
+            .constrain(false)
+            .interactable(self.open)
+            .fade_in(false)
+            .show(ctx, |ui| {
+                let (rect, _) = ui.allocate_exact_size(rect.size(), egui::Sense::click());
+                ui.set_opacity(self.fade);
+                let radius = CornerRadius::same(tokens.radius.card);
+                let painter = ui.painter().clone();
+                painter.add(tokens.card_shadow.as_shape(rect, radius));
+                painter.rect(
+                    rect,
+                    radius,
+                    tokens.sheet,
+                    Stroke::new(tokens.stroke.hairline, tokens.hairline_strong),
+                    StrokeKind::Inside,
+                );
+                let pad = tokens.space.l;
+                let split = rect.bottom() - self.footer;
+                let body = Rect::from_min_max(
+                    pos2(rect.left() + pad, rect.top() + 1.0),
+                    pos2(rect.right() - 4.0, split),
+                );
+                ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
+                    let output = egui::ScrollArea::vertical()
+                        .id_salt(self.id.with("scroll"))
+                        .auto_shrink([false, false])
+                        .max_height(body.height())
+                        .show(ui, |ui| {
+                            ui.set_width(rect.width() - pad * 2.0);
+                            ui.add_space(pad);
+                            add(ui, SheetPart::Body);
+                            ui.add_space(pad);
+                        });
+                    let height = output.content_size.y.ceil();
+                    if (height - body_height).abs() >= 1.0 {
+                        ctx.data_mut(|data| data.insert_temp(height_id, height));
+                        ctx.request_repaint();
+                    }
+                });
+                painter.hline(
+                    rect.x_range(),
+                    split,
+                    Stroke::new(tokens.stroke.hairline, tokens.hairline),
+                );
+                let footer = Rect::from_min_max(
+                    pos2(rect.left() + pad, split + 1.0),
+                    pos2(rect.right() - pad, rect.bottom()),
+                );
+                ui.scope_builder(egui::UiBuilder::new().max_rect(footer), |ui| {
+                    add(ui, SheetPart::Footer);
+                });
+            });
+        rect
+    }
+}
+
+/// Records whether a sheet is open and returns whether it already was on the
+/// previous frame. The click that opens a sheet must not also close it. Call it
+/// every frame, also while the sheet is closed.
+pub fn was_open(ctx: &egui::Context, id: egui::Id, open: bool) -> bool {
+    let id = id.with("was-open");
+    ctx.data_mut(|data| {
+        let was = data.get_temp(id).unwrap_or(false);
+        data.insert_temp(id, open);
+        was && open
+    })
+}
+
+/// Whether this frame's click landed outside all of `rects`.
+pub fn clicked_outside(ctx: &egui::Context, rects: &[Rect]) -> bool {
+    ctx.input(|input| {
+        input.pointer.any_click()
+            && input
+                .pointer
+                .interact_pos()
+                .is_some_and(|pos| !rects.iter().any(|rect| rect.contains(pos)))
+    })
+}
+
+/// A 6 pt progress bar across the available width.
+pub fn progress_bar(ui: &mut egui::Ui, tokens: &Tokens, fraction: f32) {
+    let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 6.0), egui::Sense::hover());
+    paint_bar(ui.painter(), tokens, bar, fraction);
+}
+
+/// Paints a progress bar into `bar`.
+pub fn paint_bar(painter: &egui::Painter, tokens: &Tokens, bar: Rect, fraction: f32) {
+    let radius = CornerRadius::same((bar.height() / 2.0) as u8);
+    painter.rect_filled(bar, radius, tokens.control_fill);
+    let fraction = fraction.clamp(0.0, 1.0);
+    if fraction > 0.0 {
+        let filled = vec2((bar.width() * fraction).max(bar.height()), bar.height());
+        painter.rect_filled(Rect::from_min_size(bar.min, filled), radius, tokens.accent);
+    }
 }
 
 /// Paints the card recipe into `rect` (for the views that lay out by absolute
@@ -768,6 +1127,23 @@ mod tests {
     /// rect's centre — at rest the drawn body is the M8.5 rect, and the spring
     /// and morph dip are the only scale sources. The geometry contract (one
     /// float rect, bottom-centre) is untouched.
+    #[test]
+    fn the_record_control_is_centred_on_the_page_and_clear_of_the_player() {
+        let mut state = AppState::new();
+        let window = (1280.0, 800.0);
+        let nav = nav_width(window.0, &state.ui_prefs);
+        let pill = record_rect(&state, window, 1.0);
+        let centre = pill.x + pill.width / 2.0;
+        assert!((centre - (nav + window.0) / 2.0).abs() <= 1.0, "{pill:?}");
+        state.route = Route::Editor;
+        let round = record_rect(&state, window, 1.0);
+        assert_eq!((round.width, round.height), (RECORD_ROUND, RECORD_ROUND));
+        assert!(round.y + round.height <= window.1 - super::super::player::HEIGHT);
+        // A narrow window has a rail instead of the sidebar.
+        assert_eq!(nav_width(859.0, &state.ui_prefs), RAIL_WIDTH);
+        assert!((240.0..=320.0).contains(&nav_width(900.0, &state.ui_prefs)));
+    }
+
     #[test]
     fn the_pill_body_is_the_float_rect_at_rest() {
         let viewport = (1280.0_f32, 800.0_f32);

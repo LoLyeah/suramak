@@ -22,12 +22,10 @@ pub fn length_refusal(audio_ms: i64) -> Option<String> {
     if audio_ms <= suramak_asr::diarization::MAX_AUDIO_MS {
         return None;
     }
-    let refusal = suramak_asr::diarization::DiarizationError::TooLong {
-        audio_ms,
-        cap_ms: suramak_asr::diarization::MAX_AUDIO_MS,
-    };
     Some(format!(
-        "{refusal} — split into shorter parts to label speakers"
+        "This recording is longer than {} minutes, the most in which speakers can be labelled. \
+         Split it into shorter parts first.",
+        suramak_asr::diarization::MAX_AUDIO_MS / 60_000
     ))
 }
 
@@ -38,6 +36,8 @@ pub struct RenameDraft {
     pub buffer: String,
     /// Set when the last commit was refused (empty/duplicate name).
     pub error: Option<String>,
+    /// The field has taken the keyboard (it asks once, when it opens).
+    pub focused: bool,
 }
 
 /// M18.1: inline picker opened from a speaker badge to link it to a directory person.
@@ -54,6 +54,7 @@ impl RenameDraft {
             speaker_id: speaker.speaker_id,
             buffer: speaker.label.clone(),
             error: None,
+            focused: false,
         }
     }
 }
@@ -198,16 +199,16 @@ impl DiarizationState {
             return Some((note.clone(), *error));
         }
         if let Some(reason) = self.availability.reason() {
-            return Some((format!("Speakers unavailable — {reason}"), false));
+            return Some((format!("Speakers cannot be labelled: {reason}"), false));
         }
         match &self.job {
             JobState::Idle => None,
-            JobState::Queued => Some(("Speakers · queued…".to_string(), false)),
+            JobState::Queued => Some(("Speakers: waiting…".to_string(), false)),
             JobState::Running { pct, cancelling } => Some((
                 if *cancelling {
-                    format!("Speakers · stopping after this file ({pct}%)…")
+                    format!("Speakers: stopping after this file ({pct}%)…")
                 } else {
-                    format!("Speakers · listening for voices ({pct}%)…")
+                    format!("Speakers: listening for voices ({pct}%)…")
                 },
                 false,
             )),
@@ -217,11 +218,11 @@ impl DiarizationState {
                 .map(|view| {
                     if view.speakers.is_empty() {
                         // M16H §6.5: silence is a real answer, not a failure.
-                        ("Speakers · no speech found".to_string(), false)
+                        ("Speakers: no speech found".to_string(), false)
                     } else {
                         (
                             format!(
-                                "Speakers · {} · {}",
+                                "Speakers: {} · {}",
                                 view.speakers.len(),
                                 view.run.provenance_line(view.speakers.len())
                             ),
@@ -229,11 +230,13 @@ impl DiarizationState {
                         )
                     }
                 })
-                .or(Some(("Speakers · no speech found".to_string(), false))),
-            JobState::Failed { reason } => Some((format!("Speakers failed — {reason}"), true)),
+                .or(Some(("Speakers: no speech found".to_string(), false))),
+            JobState::Failed { reason } => {
+                Some((format!("Speakers could not be labelled: {reason}"), true))
+            }
             JobState::Cancelled { discarded } => Some((
                 if *discarded {
-                    "Speakers stopped — the result was discarded".to_string()
+                    "Labelling stopped. Nothing was changed.".to_string()
                 } else {
                     "Speakers cancelled".to_string()
                 },
@@ -612,7 +615,7 @@ mod tests {
         assert!(state.has_run());
         assert!(!state.is_stale());
         let (line, error) = state.status_line().unwrap();
-        assert_eq!(line, "Speakers · no speech found");
+        assert_eq!(line, "Speakers: no speech found");
         assert!(!error);
         assert!(state.row(0).is_none());
     }
@@ -633,7 +636,7 @@ mod tests {
         assert!(!state.is_stale());
         state.job = JobState::Done;
         let (line, error) = state.status_line().unwrap();
-        assert!(line.contains("Speakers · 2"), "{line}");
+        assert!(line.contains("Speakers: 2"), "{line}");
         assert!(line.contains("pyannote-segmentation-3.0"), "{line}");
         assert!(!error);
     }
@@ -700,7 +703,11 @@ mod tests {
             transcript_id: Uuid::nil(),
             discarded: true,
         });
-        assert!(state.status_line().unwrap().0.contains("discarded"));
+        assert!(state
+            .status_line()
+            .unwrap()
+            .0
+            .contains("Nothing was changed"));
 
         assert_eq!(next_count(0), 2);
         assert_eq!(next_count(5), 6);
@@ -714,19 +721,15 @@ mod tests {
         let cap = suramak_asr::diarization::MAX_AUDIO_MS;
         assert!(length_refusal(cap).is_none());
         let refusal = length_refusal(cap + 1).expect("1 ms over the limit");
-        assert!(refusal.contains("30 min"), "{refusal}");
-        assert!(refusal.contains("capped at 30 min"), "{refusal}");
-        assert!(
-            refusal.ends_with("split into shorter parts to label speakers"),
-            "{refusal}"
-        );
+        assert!(refusal.contains("longer than 30 minutes"), "{refusal}");
+        assert!(refusal.contains("Split it"), "{refusal}");
         // The status line shows it as a note, not a hard error.
         let state = DiarizationState {
             note: Some((refusal, false)),
             ..Default::default()
         };
         let (line, error) = state.status_line().expect("status");
-        assert!(line.contains("split into shorter parts"), "{line}");
+        assert!(line.contains("Split it into shorter parts"), "{line}");
         assert!(!error);
     }
 }

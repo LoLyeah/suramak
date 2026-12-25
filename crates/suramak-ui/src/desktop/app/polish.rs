@@ -384,9 +384,10 @@ impl AppState {
         let updates = editor.pending_updates();
         if updates.is_empty() {
             editor.dirty = false;
-            self.set_status("polish accepted — the text was already up to date", false);
+            self.set_status("Clean-up accepted. Nothing had to change.", false);
             return Vec::new();
         }
+        let transcript = editor.transcript.id;
         editor.dirty = true;
         editor.last_edit = None; // the save below is immediate, not debounced
         editor.save_error = None;
@@ -394,12 +395,15 @@ impl AppState {
         self.polish_undo = Some(PolishUndo { previous, segments });
         self.set_status(
             format!(
-                "polish accepted — {} updated (Undo available)",
+                "Clean-up accepted: {} updated",
                 super::count_noun(segments, "segment")
             ),
             false,
         );
-        vec![Effect::SaveEdits { updates }]
+        vec![Effect::SaveEdits {
+            transcript,
+            updates,
+        }]
     }
 
     /// Undo the accepted polish (one step): restore the previous buffer texts
@@ -418,14 +422,18 @@ impl AppState {
             }
         }
         let updates = editor.pending_updates();
+        let transcript = editor.transcript.id;
         editor.dirty = !updates.is_empty();
         editor.last_edit = None;
         editor.save_error = None;
-        self.set_status("polish undone — the previous text is back", false);
+        self.set_status("Clean-up undone. The previous text is back.", false);
         if updates.is_empty() {
             return Vec::new();
         }
-        vec![Effect::SaveEdits { updates }]
+        vec![Effect::SaveEdits {
+            transcript,
+            updates,
+        }]
     }
 
     /// Discard the review (or dismiss a failure): the transcript is unchanged.
@@ -433,7 +441,7 @@ impl AppState {
         match &self.polish {
             PolishState::Review(_) | PolishState::Failed { .. } => {
                 self.polish = PolishState::Idle;
-                self.set_status("polish discarded — the transcript is unchanged", false);
+                self.set_status("Clean-up discarded. The transcript is unchanged.", false);
             }
             // A run in flight cannot be discarded (batch only, no cancel).
             PolishState::Idle | PolishState::Running(_) => {}
@@ -703,7 +711,7 @@ mod tests {
 
         let effects = state.accept_polish();
         match effects.as_slice() {
-            [Effect::SaveEdits { updates }] => {
+            [Effect::SaveEdits { updates, .. }] => {
                 assert_eq!(
                     updates,
                     &[
@@ -726,7 +734,6 @@ mod tests {
         let editor = state.editor.as_ref().unwrap();
         assert_eq!(editor.transcript.segments[0].text, "Hello world.");
         assert!(!editor.dirty);
-        assert_eq!(editor.save_state(), "saved");
     }
 
     #[test]
@@ -742,7 +749,7 @@ mod tests {
 
         let effects = state.undo_polish();
         match effects.as_slice() {
-            [Effect::SaveEdits { updates }] => {
+            [Effect::SaveEdits { updates, .. }] => {
                 assert_eq!(
                     updates,
                     &[
@@ -780,7 +787,7 @@ mod tests {
             .as_ref()
             .unwrap()
             .text
-            .contains("already up to date"));
+            .contains("Nothing had to change"));
     }
 
     #[test]

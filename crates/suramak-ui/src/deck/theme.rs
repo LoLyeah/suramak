@@ -145,6 +145,13 @@ pub struct Tokens {
     pub accent_active: Color32,
     /// The faint accent wash: active-segment tint, selection backgrounds.
     pub accent_tint: Color32,
+    /// Accent-coloured **text** — the hue that stays readable (≥ 4.5:1) on the
+    /// accent tint as well as on every plain surface. `accent` itself is for
+    /// fills and marks.
+    pub accent_ink: Color32,
+    /// The outline of a control the user types into or toggles. WCAG 1.4.11
+    /// asks 3:1 for it; the hairlines are decoration and do not qualify.
+    pub control_border: Color32,
     /// The record red — the dot, the pill's stop glyph, the recording accent.
     /// A non-text indicator (WCAG's 3:1 UI-component threshold applies).
     pub record_red: Color32,
@@ -277,18 +284,20 @@ pub fn macos_ladder(theme: AppTheme) -> Tokens {
         AppTheme::Light => Tokens {
             ink: Color32::from_rgb(0x18, 0x18, 0x1a),
             ink_soft: Color32::from_rgb(0x54, 0x53, 0x59),
-            ink_faint: Color32::from_rgb(0x85, 0x84, 0x8b),
+            ink_faint: Color32::from_rgb(0x62, 0x61, 0x68),
             hairline: Color32::from_black_alpha(26),
             hairline_strong: Color32::from_black_alpha(58),
             accent: Color32::from_rgb(0x1e, 0x60, 0xd8),
             accent_hover: Color32::from_rgb(0x2e, 0x70, 0xe6),
             accent_active: Color32::from_rgb(0x17, 0x4d, 0xb3),
             accent_tint: Color32::from_rgba_unmultiplied(0x1e, 0x60, 0xd8, 34),
+            accent_ink: Color32::from_rgb(0x17, 0x4c, 0xb0),
+            control_border: Color32::from_rgb(0x7f, 0x7d, 0x7a),
             record_red: Color32::from_rgb(0xdc, 0x33, 0x28),
-            record_red_text: Color32::from_rgb(0xbd, 0x25, 0x1b),
+            record_red_text: Color32::from_rgb(0xa8, 0x23, 0x1c),
             on_accent: Color32::WHITE,
-            ok: Color32::from_rgb(0x26, 0x7d, 0x3e),
-            warn: Color32::from_rgb(0xa8, 0x62, 0x00),
+            ok: Color32::from_rgb(0x1a, 0x63, 0x35),
+            warn: Color32::from_rgb(0x7d, 0x51, 0x00),
             window: Color32::TRANSPARENT,
             panel: Color32::from_white_alpha(110),
             panel_faint: Color32::from_white_alpha(64),
@@ -339,15 +348,17 @@ pub fn macos_ladder(theme: AppTheme) -> Tokens {
         AppTheme::Dark => Tokens {
             ink: Color32::from_rgb(0xf2, 0xf1, 0xee),
             ink_soft: Color32::from_rgb(0xac, 0xab, 0xb2),
-            ink_faint: Color32::from_rgb(0x76, 0x75, 0x7d),
+            ink_faint: Color32::from_rgb(0x9b, 0x9a, 0xa3),
             hairline: Color32::from_white_alpha(26),
             hairline_strong: Color32::from_white_alpha(58),
             accent: Color32::from_rgb(0x5b, 0x9b, 0xff),
             accent_hover: Color32::from_rgb(0x78, 0xae, 0xff),
             accent_active: Color32::from_rgb(0x43, 0x85, 0xf0),
             accent_tint: Color32::from_rgba_unmultiplied(0x5b, 0x9b, 0xff, 42),
+            accent_ink: Color32::from_rgb(0x8a, 0xb8, 0xff),
+            control_border: Color32::from_rgb(0x79, 0x78, 0x82),
             record_red: Color32::from_rgb(0xff, 0x45, 0x3a),
-            record_red_text: Color32::from_rgb(0xff, 0x6b, 0x61),
+            record_red_text: Color32::from_rgb(0xff, 0x7d, 0x74),
             on_accent: Color32::from_rgb(0x11, 0x11, 0x14),
             ok: Color32::from_rgb(0x4c, 0xd9, 0x7b),
             warn: Color32::from_rgb(0xe8, 0xaa, 0x42),
@@ -409,18 +420,20 @@ pub fn desktop_ladder(theme: AppTheme) -> Tokens {
         AppTheme::Light => Tokens {
             ink: Color32::from_rgb(0x18, 0x18, 0x1a),
             ink_soft: Color32::from_rgb(0x54, 0x53, 0x59),
-            ink_faint: Color32::from_rgb(0x85, 0x84, 0x8b),
+            ink_faint: Color32::from_rgb(0x62, 0x61, 0x68),
             hairline: Color32::from_black_alpha(26),
             hairline_strong: Color32::from_black_alpha(58),
             accent: Color32::from_rgb(0x1e, 0x60, 0xd8),
             accent_hover: Color32::from_rgb(0x2e, 0x70, 0xe6),
             accent_active: Color32::from_rgb(0x17, 0x4d, 0xb3),
             accent_tint: Color32::from_rgba_unmultiplied(0x1e, 0x60, 0xd8, 34),
+            accent_ink: Color32::from_rgb(0x17, 0x4c, 0xb0),
+            control_border: Color32::from_rgb(0x7f, 0x7d, 0x7a),
             record_red: Color32::from_rgb(0xdc, 0x33, 0x28),
-            record_red_text: Color32::from_rgb(0xbd, 0x25, 0x1b),
+            record_red_text: Color32::from_rgb(0xa8, 0x23, 0x1c),
             on_accent: Color32::WHITE,
-            ok: Color32::from_rgb(0x26, 0x7d, 0x3e),
-            warn: Color32::from_rgb(0xa8, 0x62, 0x00),
+            ok: Color32::from_rgb(0x1a, 0x63, 0x35),
+            warn: Color32::from_rgb(0x7d, 0x51, 0x00),
             window: Color32::from_rgb(0xf3, 0xf1, 0xec),
             panel: Color32::from_rgb(0xf9, 0xf8, 0xf5),
             panel_faint: Color32::from_rgb(0xea, 0xe7, 0xe0),
@@ -465,15 +478,17 @@ pub fn desktop_ladder(theme: AppTheme) -> Tokens {
         AppTheme::Dark => Tokens {
             ink: Color32::from_rgb(0xf2, 0xf1, 0xee),
             ink_soft: Color32::from_rgb(0xac, 0xab, 0xb2),
-            ink_faint: Color32::from_rgb(0x76, 0x75, 0x7d),
+            ink_faint: Color32::from_rgb(0x9b, 0x9a, 0xa3),
             hairline: Color32::from_white_alpha(26),
             hairline_strong: Color32::from_white_alpha(58),
             accent: Color32::from_rgb(0x5b, 0x9b, 0xff),
             accent_hover: Color32::from_rgb(0x78, 0xae, 0xff),
             accent_active: Color32::from_rgb(0x43, 0x85, 0xf0),
             accent_tint: Color32::from_rgba_unmultiplied(0x5b, 0x9b, 0xff, 42),
+            accent_ink: Color32::from_rgb(0x8a, 0xb8, 0xff),
+            control_border: Color32::from_rgb(0x79, 0x78, 0x82),
             record_red: Color32::from_rgb(0xff, 0x45, 0x3a),
-            record_red_text: Color32::from_rgb(0xff, 0x6b, 0x61),
+            record_red_text: Color32::from_rgb(0xff, 0x7d, 0x74),
             on_accent: Color32::from_rgb(0x11, 0x11, 0x14),
             ok: Color32::from_rgb(0x4c, 0xd9, 0x7b),
             warn: Color32::from_rgb(0xe8, 0xaa, 0x42),
@@ -1137,6 +1152,74 @@ mod tests {
     }
 
     // ---- M20A: the WCAG contrast artifact ----------------------------
+
+    /// Every token pair that carries meaning, checked against WCAG 2.x AA on
+    /// the opaque ladder: 4.5:1 for text on each surface and on the wash it
+    /// sits on, 3:1 for control outlines, focus rings and marks.
+    #[test]
+    fn every_meaningful_token_pair_clears_wcag_aa() {
+        let mut failures = Vec::new();
+        for theme in [AppTheme::Light, AppTheme::Dark] {
+            let t = desktop_ladder(theme);
+            let mut check = |what: String, fg: Color32, bg: Color32, floor: f32| {
+                let ratio = contrast_ratio(fg, bg);
+                if ratio < floor {
+                    failures.push(format!("{theme:?} {what}: {ratio:.2} < {floor}"));
+                }
+            };
+            for (surface, bg) in [
+                ("window", t.window),
+                ("panel", t.panel),
+                ("panel_faint", t.panel_faint),
+                ("card", t.card),
+                ("sheet", t.sheet),
+                ("control_fill", t.control_fill),
+            ] {
+                for (name, fg) in [
+                    ("ink", t.ink),
+                    ("ink_soft", t.ink_soft),
+                    ("ink_faint", t.ink_faint),
+                    ("record_red_text", t.record_red_text),
+                    ("ok", t.ok),
+                    ("warn", t.warn),
+                    ("accent_ink", t.accent_ink),
+                ] {
+                    check(format!("{name} on {surface}"), fg, bg, 4.5);
+                }
+                for (name, mark) in [
+                    ("control_border", t.control_border),
+                    ("accent", t.accent),
+                    ("record_red", t.record_red),
+                ] {
+                    check(format!("{name} on {surface}"), mark, bg, 3.0);
+                }
+                let tint = composite_over(t.accent_tint, bg);
+                check(
+                    format!("accent_ink on tinted {surface}"),
+                    t.accent_ink,
+                    tint,
+                    4.5,
+                );
+                check(format!("ink on tinted {surface}"), t.ink, tint, 4.5);
+                for (name, tone) in [("error", t.record_red_text), ("warn", t.warn)] {
+                    let wash = composite_over(tone.gamma_multiply(0.10), bg);
+                    check(
+                        format!("{name} on its wash over {surface}"),
+                        tone,
+                        wash,
+                        4.5,
+                    );
+                }
+            }
+            check(
+                "on_accent on accent".to_string(),
+                t.on_accent,
+                t.accent,
+                4.5,
+            );
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
 
     /// The key text pairs must clear WCAG AA for small text (≥ 4.5:1) on
     /// **both** ladders (macOS translucent + desktop opaque) and both

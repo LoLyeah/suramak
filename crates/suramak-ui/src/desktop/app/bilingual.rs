@@ -200,7 +200,10 @@ impl AppState {
             let updates = editor.pending_updates();
             if !updates.is_empty() {
                 self.pending_translation = Some((target, only));
-                return vec![Effect::SaveEdits { updates }];
+                return vec![Effect::SaveEdits {
+                    transcript: editor.transcript.id,
+                    updates,
+                }];
             }
         }
         self.start_translation_now(target, only)
@@ -237,7 +240,7 @@ impl AppState {
         };
         self.set_status(
             format!(
-                "translating {} to {} — the endpoint answers batch by batch",
+                "Translating {} to {}…",
                 super::count_noun(segments, "segment"),
                 target.label()
             ),
@@ -323,16 +326,16 @@ impl AppState {
             }
         }
         if cancelled {
-            self.set_status(format!("translation cancelled — {summary}"), false);
+            self.set_status(format!("Translation cancelled: {summary}"), false);
         } else if failed > 0 {
             self.set_status(
                 format!(
-                    "{summary} — failed segments are listed in the export sheet, Retry resends only those"
+                    "Some segments could not be translated: {summary}. Open Export to retry them."
                 ),
                 true,
             );
         } else {
-            self.set_status(format!("translation done — {summary}"), false);
+            self.set_status(format!("Translation done: {summary}"), false);
         }
         effects
     }
@@ -352,7 +355,7 @@ impl AppState {
             return Vec::new();
         }
         self.set_status(
-            "cancelling translation — the current batch finishes, completed batches are kept",
+            "Stopping the translation. What is already translated is kept.",
             false,
         );
         vec![Effect::CancelTranslation]
@@ -440,7 +443,7 @@ impl AppState {
         );
         if stale > 0 {
             line.push_str(&format!(
-                " · {stale} stale — the source changed, re-translate to refresh"
+                ". {stale} out of date, because the original text changed"
             ));
         }
         line
@@ -718,7 +721,7 @@ mod tests {
             .as_ref()
             .unwrap()
             .text
-            .contains("translation done"));
+            .contains("Translation done"));
     }
 
     #[test]
@@ -751,7 +754,7 @@ mod tests {
             .as_ref()
             .unwrap()
             .text
-            .contains("Retry resends only those"));
+            .contains("Open Export to retry them"));
 
         let effects = state.retry_failed_translations();
         match effects.as_slice() {

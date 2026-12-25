@@ -60,10 +60,12 @@ pub(crate) mod pending_transcription;
 /// the host build type-checks the whole call path; the spawn is `cfg(windows)`
 /// and the stub elsewhere reports `Unsupported` (never reached — the only caller
 /// checks `cfg!(windows)`).
+pub(crate) mod recording_save;
 pub(crate) mod reveal;
 pub(crate) mod runtime;
 pub(crate) mod shell;
 pub(crate) mod shutdown;
+pub(crate) mod ui_prefs;
 pub(crate) mod updates;
 /// M24A: the desktop watch thread (5 s poll, ordinary import path).
 pub(crate) mod watch;
@@ -111,6 +113,9 @@ pub enum UserEvent {
     AccessKit(AccessKitEnabler),
     /// M12: a repaint requested from another thread (worker/bridge).
     Repaint,
+    /// egui wants a frame later (a tooltip delay, a caret blink). Drawing at
+    /// once instead would spin the loop for as long as the request stands.
+    RepaintAfter(Duration),
     /// M16B: the Carbon global hotkey fired. The Carbon callback runs on the
     /// main thread but must not touch egui directly (the M12 lock rule), so it
     /// posts this event and the loop handles it like any other wake.
@@ -544,6 +549,10 @@ struct App {
     /// interval (recording / playing / download / autosave due), cleared when it
     /// does not; a wake that finds the deadline passed repaints and re-arms.
     repaint_due: Option<Instant>,
+    /// Files of the current drop, collected until the loop goes idle.
+    dropped_files: Vec<PathBuf>,
+    /// The next frame egui asked for with a delay.
+    egui_due: Option<Instant>,
     /// M9e (P1-1): the quit confirm's answer, waiting for the frame loop to
     /// execute it (only the loop can exit the process).
     pending_quit: Option<QuitOutcome>,
@@ -619,6 +628,8 @@ impl App {
             shutdown_done: false,
             accesskit_proxy,
             repaint_due: None,
+            dropped_files: Vec::new(),
+            egui_due: None,
             pending_quit: None,
             smoke_quit_answer,
             updates: None,
@@ -1178,6 +1189,19 @@ impl App {
             return;
         }
         self.shutdown_done = true;
+        // Exits that skip the quit prompt (the OS ending the session) still
+        // write the open edits and finish the deletes the user asked for.
+        let last_writes = self
+            .shell
+            .as_mut()
+            .map(|shell| {
+                let mut effects = shell.app.flush_all_edits();
+                effects.extend(shell.app.commit_deferred_deletes());
+                effects.extend(shell.app.flush_settings());
+                effects
+            })
+            .unwrap_or_default();
+        self.apply(last_writes);
         // M16B: release the global chord and the HUD window before the runtime
         // teardown. `HotkeyRegistration::drop` unregisters from Carbon; dropping
         // the window orders it out (the process is about to _exit anyway, but
@@ -1441,9 +1465,14 @@ impl App {
             // A published line is a discrete change (repaint on arrival).
             if let (Some(shell), Some(runtime)) = (self.shell.as_mut(), self.runtime.as_mut()) {
                 changed |= runtime.live_tick(&mut shell.app);
-                if runtime.take_pending_activate() {
-                    shell.activate_window();
-                }
+            }
+        }
+        // These finish with or without a recording: the command line, "Open
+        // with", backups, exports and saves must reach an idle app.
+        if let (Some(shell), Some(runtime)) = (self.shell.as_mut(), self.runtime.as_mut()) {
+            changed |= runtime.poll_background(&mut shell.app);
+            if runtime.take_pending_activate() {
+                shell.activate_window();
             }
         }
 
@@ -1600,6 +1629,27 @@ impl App {
     /// session the request becomes the in-app confirm; otherwise the quit
     /// proceeds exactly as before this slice.
     fn handle_quit_request(&mut self, event_loop: &ActiveEventLoop, source: QuitSource) {
+        // Write everything first, on this thread: the prompt below only ever
+        // reports work that really could not be saved.
+        let deletes_and_edits = self
+            .shell
+            .as_mut()
+            .map(|shell| {
+                let mut effects = shell.app.flush_all_edits();
+                effects.extend(shell.app.commit_deferred_deletes());
+                effects.extend(shell.app.flush_settings());
+                effects
+            })
+            .unwrap_or_default();
+        self.apply(deletes_and_edits);
+        if let (Some(shell), Some(runtime)) = (self.shell.as_mut(), self.runtime.as_mut()) {
+            if runtime.recording_save_running() {
+                match runtime.finish_recording_save_for_quit(&mut shell.app) {
+                    Ok(()) => shell.app.record = RecordState::Idle,
+                    Err(err) => tracing::warn!("quit: the recording is not saved: {err}"),
+                }
+            }
+        }
         let action = self
             .shell
             .as_mut()
@@ -1651,38 +1701,41 @@ impl App {
                 event_loop.exit();
             }
             QuitOutcome::SaveThenExit { title } => {
-                self.save_recording_for_quit(&title);
-                event_loop.exit();
+                if self.save_recording_for_quit(&title) {
+                    // The recording is safe; edits get the same check.
+                    self.handle_quit_request(event_loop, QuitSource::AppTerminate);
+                } else if let Some(shell) = &self.shell {
+                    // The audio is only in memory: stay open and show why.
+                    shell.window.request_redraw();
+                }
             }
         }
     }
 
     /// M9e (P1-1): the Stop & Save save step — the recording's wav and the
     /// pending-transcription entry, timed (the smoke's bounded-exit number).
-    /// A failure is logged and the quit continues: the user asked to quit and
-    /// the app must not hold the process hostage to a disk error.
-    fn save_recording_for_quit(&mut self, title: &str) {
+    /// Returns whether the recording is safe; if not, the app stays open and the
+    /// record page offers another try.
+    fn save_recording_for_quit(&mut self, title: &str) -> bool {
         let (Some(shell), Some(runtime)) = (self.shell.as_mut(), self.runtime.as_mut()) else {
-            return;
+            return true;
         };
         let started = Instant::now();
-        match runtime.save_recording_for_quit(&mut shell.app) {
-            Ok(Some(wav)) => tracing::info!(
-                elapsed_ms = started.elapsed().as_millis() as u64,
-                wav = %wav.display(),
-                title,
-                "quit: stop & save finished"
-            ),
-            Ok(None) => tracing::info!(
-                elapsed_ms = started.elapsed().as_millis() as u64,
-                title,
-                "quit: stop & save finished (no capture session — entry only)"
-            ),
-            Err(err) => tracing::warn!(
-                elapsed_ms = started.elapsed().as_millis() as u64,
-                error = %err,
-                "quit: stop & save failed — exiting anyway"
-            ),
+        let result = runtime.save_recording_for_quit(&mut shell.app);
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        match result {
+            Ok(()) => {
+                tracing::info!(elapsed_ms, title, "quit: stop & save finished");
+                shell.app.record = RecordState::Idle;
+                true
+            }
+            Err(err) => {
+                tracing::warn!(elapsed_ms, error = %err, "quit: stop & save failed — staying open");
+                if !shell.app.unsaved_recording {
+                    shell.app.record_failed(err);
+                }
+                false
+            }
         }
     }
 
@@ -1874,12 +1927,16 @@ impl ApplicationHandler<UserEvent> for App {
                 if let Some(err) = runtime.startup_error.clone() {
                     shell
                         .app
-                        .set_status(format!("library unavailable: {err}"), true);
+                        .set_status(format!("The library could not be opened: {err}"), true);
                 }
                 // The settings screen opens on the persisted values (M3).
                 shell.app.settings_form = runtime.settings_form();
                 shell.app.after_recording = runtime.after_recording();
+                if let Some(path) = ui_prefs::UiPrefs::path() {
+                    shell.app.ui_prefs = ui_prefs::UiPrefs::load(&path);
+                }
                 if self.smoke.is_none() && !runtime.first_run_seen() {
+                    shell.app.on_models_loaded(runtime.model_rows());
                     shell.app.open_first_run(runtime.after_recording());
                 }
                 // M16B: seed the HUD's settings/permission snapshot before the
@@ -1950,7 +2007,7 @@ impl ApplicationHandler<UserEvent> for App {
                             "pending transcription: the entry had no audio — reported to the user"
                         );
                         shell.app.set_status(
-                            "a recording saved at quit has no audio on disk — nothing to transcribe",
+                            "The sound of a recording from last time is missing, so it cannot be transcribed",
                             false,
                         );
                     }
@@ -1989,7 +2046,6 @@ impl ApplicationHandler<UserEvent> for App {
                     // headlessly. Smoke modes only.
                     if std::env::var_os("SURAMAK_SMOKE_MODELS").is_some() {
                         shell.app.model_manager.rows = runtime.model_rows();
-                        shell.app.model_manager.refresh_epoch = 1;
                         shell.app.model_manager.begin_download("turbo-q5-0");
                         shell.app.on_download_progress(180_000_000, 574_041_195);
                         shell.app.route = app::Route::Models;
@@ -2109,13 +2165,9 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::RedrawRequested => self.redraw(),
             // Drag-and-drop import works on every platform (PLAN §6 M2).
-            WindowEvent::DroppedFile(path) => {
-                let effects = match self.shell.as_mut() {
-                    Some(shell) => shell.app.begin_import(path),
-                    None => Vec::new(),
-                };
-                self.apply(effects);
-            }
+            // One event per file: the batch is imported together once the loop
+            // has handed over all of them.
+            WindowEvent::DroppedFile(path) => self.dropped_files.push(path),
             WindowEvent::HoveredFile(_) => {
                 if let Some(shell) = &mut self.shell {
                     shell.app.set_drop_hover(true);
@@ -2151,6 +2203,11 @@ impl ApplicationHandler<UserEvent> for App {
             return;
         };
         let enabler = match event {
+            UserEvent::RepaintAfter(delay) => {
+                let due = Instant::now() + delay;
+                self.egui_due = Some(self.egui_due.map_or(due, |at| at.min(due)));
+                return;
+            }
             UserEvent::Repaint => {
                 shell.window.request_redraw();
                 // The HUD has its own context and frame; wake it too.
@@ -2203,6 +2260,17 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if !self.dropped_files.is_empty() {
+            let files = std::mem::take(&mut self.dropped_files);
+            let effects = match self.shell.as_mut() {
+                Some(shell) => shell.app.begin_imports(files),
+                None => Vec::new(),
+            };
+            self.apply(effects);
+            if let Some(shell) = &self.shell {
+                shell.window.request_redraw();
+            }
+        }
         // M9e (P1-1): a vetoed AppKit termination (Cmd-Q during a recording)
         // arrives as a flag the glass callback set; it goes through the same
         // funnel as the window close.
@@ -2266,6 +2334,11 @@ impl ApplicationHandler<UserEvent> for App {
             .map(|shell| cadence::repaint_interval(&shell.app, now))
             .unwrap_or(cadence::Cadence::EventDriven);
         let mut repaint = changed;
+        let egui_due = self.egui_due.is_some_and(|due| now >= due);
+        if egui_due {
+            self.egui_due = None;
+            repaint = true;
+        }
         match cadence {
             cadence::Cadence::Interval(interval) => {
                 let due = self.repaint_due.unwrap_or(now + interval);
@@ -2292,7 +2365,7 @@ impl ApplicationHandler<UserEvent> for App {
             .shell
             .as_ref()
             .and_then(|shell| shell.app.hud.cadence());
-        let mut hud_repaint = changed;
+        let mut hud_repaint = changed || egui_due;
         match hud_cadence {
             Some(interval) => {
                 let due = self.hud_due.unwrap_or(now + interval);
@@ -2321,6 +2394,10 @@ impl ApplicationHandler<UserEvent> for App {
         };
         if let Some(hud_interval) = hud_cadence {
             wake = Some(wake.map_or(hud_interval, |current| current.min(hud_interval)));
+        }
+        if let Some(due) = self.egui_due {
+            let delay = due.saturating_duration_since(now);
+            wake = Some(wake.map_or(delay, |current| current.min(delay)));
         }
         match wake {
             Some(interval) => {

@@ -98,6 +98,7 @@ impl HudWindow {
             None,
             None,
         );
+        let wake = proxy.clone();
         if let Some(proxy) = proxy {
             egui_state.init_accesskit::<UserEvent>(event_loop, window.as_ref(), proxy);
             tracing::info!("HUD accesskit adapter initialised");
@@ -111,7 +112,14 @@ impl HudWindow {
         // The HUD's egui context lives on the main thread and its repaint
         // callback fires inside `Context::run`, so a direct redraw request is
         // the same thread — no cross-thread hop, no M12 lock cycle.
-        ctx.set_request_repaint_callback(move |_| request_redraw());
+        // A delayed request joins the loop's wake schedule instead of drawing now.
+        ctx.set_request_repaint_callback(move |info| {
+            if info.delay.is_zero() {
+                request_redraw();
+            } else if let Some(proxy) = &wake {
+                let _ = proxy.send_event(UserEvent::RepaintAfter(info.delay));
+            }
+        });
 
         panel::configure_hud_window(&window)?;
         place_top_center(&window, event_loop);

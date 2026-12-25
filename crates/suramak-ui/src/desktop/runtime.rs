@@ -60,9 +60,7 @@ use suramak_core::settings::{
     AfterRecording, EngineSetting, LangMode, PolishBackendKind, PolishSettings, RecordSource,
     Settings,
 };
-use suramak_core::store::{
-    NoteRecord, PendingRecording, PendingRecordingPart, PendingRecordingStatus, Store,
-};
+use suramak_core::store::{NoteRecord, PendingRecording, PendingRecordingStatus, Store};
 use suramak_core::textrules::{
     build_prompt, EstimatedTokens, PromptBudget, PromptMeasurement, TextSettings,
 };
@@ -76,10 +74,12 @@ use suramak_playback::{
 };
 use uuid::Uuid;
 
+use crate::app::imports::ImportOrigin;
 use crate::app::{
     self, bilingual, diarization, model_manager, polish, record_source_label, settings_form,
     AppState, Effect, ExportFormat, RecordState,
 };
+use crate::desktop::recording_save::{self, CapturedAudio, SavePlan};
 use crate::desktop::watch;
 use crate::pending_transcription::{self, PendingTranscription};
 use suramak_core::diarization::{Diarization, Person};
@@ -173,9 +173,27 @@ pub struct Runtime {
     ipc: Option<IpcServer>,
     /// M21 #8: CLI-submitted jobs waiting in `AppState::queue` for the single slot.
     ipc_pending: VecDeque<IpcPendingJob>,
-    /// M21 #8: the IPC `job_id` of the job currently executing on `self.bridge`,
-    /// if the active job originated from the CLI.
-    ipc_active: Option<String>,
+    /// M21 #8: the CLI job currently executing, if the active job came from the
+    /// CLI.
+    ipc_active: Option<IpcPendingJob>,
+    /// Queue inputs left over from a CLI job that already failed; the next poll
+    /// takes them out of the queue.
+    ipc_orphans: Vec<PathBuf>,
+    /// Files whose CLI job was cancelled while they were still being prepared.
+    cancelled_imports: Vec<PathBuf>,
+    /// An in-memory queue for CLI jobs that asked not to be saved: the durable
+    /// queue writes every transcript it finishes. Lives only while such work
+    /// exists, because it holds its own loaded model.
+    scratch: Option<Bridge>,
+    /// Long imports being probed and split.
+    import_jobs: Vec<mpsc::Receiver<(Vec<app::imports::PreparedImport>, ImportOrigin)>>,
+    /// The export being written: destination and answer.
+    export_job: Option<(PathBuf, mpsc::Receiver<Result<(), String>>)>,
+    /// The stopped recording being mixed and written.
+    recording_save: Option<mpsc::Receiver<recording_save::SaveResult>>,
+    /// A recording whose save failed; kept until a retry works or the user
+    /// discards it.
+    unsaved_audio: Option<Box<CapturedAudio>>,
     /// M30.1: set when an incoming `IpcCommand::OpenFiles` asks the GUI window
     /// to surface and focus after enqueueing OS-associated media files.
     pending_activate: bool,
@@ -183,10 +201,41 @@ pub struct Runtime {
     backup_job: Option<mpsc::Receiver<Result<String, String>>>,
 }
 
+/// Appends a finished part to the parts before it, on the submitted file's clock.
+fn join_part(merged: Option<Transcript>, part: &Transcript, offset_ms: i64) -> Transcript {
+    let mut whole = match merged {
+        Some(whole) => whole,
+        None if offset_ms == 0 => return part.clone(),
+        None => Transcript {
+            segments: Vec::new(),
+            ..part.clone()
+        },
+    };
+    let base = whole.segments.len() as u32;
+    whole
+        .segments
+        .extend(part.segments.iter().enumerate().map(|(index, segment)| {
+            suramak_core::transcript::Segment {
+                idx: base + index as u32,
+                start_ms: segment.start_ms + offset_ms,
+                end_ms: segment.end_ms + offset_ms,
+                ..segment.clone()
+            }
+        }));
+    whole
+}
+
 /// Metadata for one CLI-submitted job queued in the desktop runtime (M21 #8).
+#[derive(Debug, Clone)]
 struct IpcPendingJob {
     job_id: String,
-    input: PathBuf,
+    /// What the queue runs for this job, with each part's start inside the
+    /// submitted file. One entry unless the file was over the session cap.
+    parts: Vec<(PathBuf, i64)>,
+    /// The part that runs next (or is running).
+    next_part: usize,
+    /// The finished parts, joined on the submitted file's clock.
+    merged: Option<Transcript>,
     lang: Option<String>,
     model: Option<String>,
     initial_prompt: Option<String>,
@@ -388,6 +437,13 @@ impl Runtime {
             ipc,
             ipc_pending: VecDeque::new(),
             ipc_active: None,
+            ipc_orphans: Vec::new(),
+            cancelled_imports: Vec::new(),
+            scratch: None,
+            import_jobs: Vec::new(),
+            export_job: None,
+            recording_save: None,
+            unsaved_audio: None,
             pending_activate: false,
             backup_job: None,
         }
@@ -452,7 +508,7 @@ impl Runtime {
     pub fn diarization_of(&self, id: Uuid) -> Result<Option<Diarization>, String> {
         self.store
             .as_ref()
-            .ok_or_else(|| "library database unavailable".to_string())?
+            .ok_or_else(|| "The library could not be opened".to_string())?
             .diarization(id)
             .map_err(|err| err.to_string())
     }
@@ -467,7 +523,7 @@ impl Runtime {
             return;
         }
         let Some(store) = &self.store else {
-            state.diarization.note = Some(("library database unavailable".to_string(), true));
+            state.diarization.note = Some(("The library could not be opened".to_string(), true));
             return;
         };
         let transcript = match store.get_transcript(id) {
@@ -654,7 +710,7 @@ impl Runtime {
                     .replace_diarization_run(transcript_id, &run, speakers, turns)
                     .map(|_| ())
                     .map_err(|err| err.to_string()),
-                None => Err("library database unavailable".to_string()),
+                None => Err("The library could not be opened".to_string()),
             };
             if let Err(reason) = written {
                 event = DiarizationEvent::Failed {
@@ -900,54 +956,12 @@ impl Runtime {
     /// in-flight job — its cancel token is dropped here, so a stale token can
     /// never be set against the next job.
     pub fn drain_worker(&mut self) -> Vec<WorkerEvent> {
-        let events = self.bridge.drain();
+        let mut events = self.bridge.drain();
+        if let Some(scratch) = &self.scratch {
+            events.extend(scratch.drain());
+        }
         for event in &events {
-            if let Some(ipc_id) = self.ipc_active.clone() {
-                match event {
-                    WorkerEvent::Progress { pct, .. } => {
-                        if let Some(ipc) = &self.ipc {
-                            ipc.mutate_status(&ipc_id, |s| {
-                                s.state = IpcJobState::Running;
-                                s.pct = *pct;
-                            });
-                        }
-                    }
-                    WorkerEvent::Finished {
-                        transcript,
-                        engine_used,
-                        ..
-                    } => {
-                        if let Some(ipc) = &self.ipc {
-                            ipc.mutate_status(&ipc_id, |s| {
-                                s.state = IpcJobState::Done;
-                                s.pct = 100;
-                                s.transcript_id = Some(transcript.id);
-                                s.transcript = Some((**transcript).clone());
-                                s.engine = Some(engine_used.as_str().to_string());
-                            });
-                        }
-                        self.ipc_active = None;
-                    }
-                    WorkerEvent::Error { message, .. } => {
-                        if let Some(ipc) = &self.ipc {
-                            ipc.mutate_status(&ipc_id, |s| {
-                                s.state = IpcJobState::Failed;
-                                s.error = Some(message.clone());
-                            });
-                        }
-                        self.ipc_active = None;
-                    }
-                    WorkerEvent::Cancelled { .. } => {
-                        if let Some(ipc) = &self.ipc {
-                            ipc.mutate_status(&ipc_id, |s| {
-                                s.state = IpcJobState::Cancelled;
-                            });
-                        }
-                        self.ipc_active = None;
-                    }
-                    _ => {}
-                }
-            }
+            self.report_to_ipc(event);
         }
         if events.iter().any(|event| {
             matches!(
@@ -958,8 +972,79 @@ impl Runtime {
             )
         }) {
             self.job_cancel = None;
+            // The scratch queue holds a second loaded model; let it go as soon
+            // as nothing needs it.
+            if self.scratch.is_some() && self.ipc_pending.iter().all(|job| job.save_to_db) {
+                self.scratch = None;
+            }
         }
         events
+    }
+
+    /// Mirrors one worker event into the CLI job it belongs to.
+    fn report_to_ipc(&mut self, event: &WorkerEvent) {
+        let Some(mut job) = self.ipc_active.take() else {
+            return;
+        };
+        let parts = job.parts.len().max(1);
+        let update = |apply: &dyn Fn(&mut suramak_core::ipc::IpcJobStatus)| {
+            if let Some(ipc) = &self.ipc {
+                ipc.mutate_status(&job.job_id, |status| apply(status));
+            }
+        };
+        match event {
+            WorkerEvent::Progress { pct, .. } => {
+                let overall = (job.next_part * 100 + usize::from(*pct)) / parts;
+                update(&|status| {
+                    status.state = IpcJobState::Running;
+                    status.pct = overall.min(100) as u8;
+                });
+                self.ipc_active = Some(job);
+            }
+            WorkerEvent::Finished {
+                transcript,
+                engine_used,
+                ..
+            } => {
+                let offset = job.parts.get(job.next_part).map_or(0, |(_, start)| *start);
+                let merged = join_part(job.merged.take(), transcript, offset);
+                if job.next_part + 1 < job.parts.len() {
+                    job.merged = Some(merged);
+                    job.next_part += 1;
+                    self.ipc_pending.push_front(job);
+                } else {
+                    update(&|status| {
+                        status.state = IpcJobState::Done;
+                        status.pct = 100;
+                        status.transcript_id = Some(merged.id);
+                        status.transcript = Some(merged.clone());
+                        status.engine = Some(engine_used.as_str().to_string());
+                    });
+                }
+            }
+            WorkerEvent::Error { message, .. } => {
+                update(&|status| {
+                    status.state = IpcJobState::Failed;
+                    status.error = Some(message.clone());
+                });
+                self.orphan_remaining_parts(&job);
+            }
+            WorkerEvent::Cancelled { .. } => {
+                update(&|status| status.state = IpcJobState::Cancelled);
+                self.orphan_remaining_parts(&job);
+            }
+            _ => self.ipc_active = Some(job),
+        }
+    }
+
+    /// A CLI job ended early: its later parts must not run on their own.
+    fn orphan_remaining_parts(&mut self, job: &IpcPendingJob) {
+        self.ipc_orphans.extend(
+            job.parts
+                .iter()
+                .skip(job.next_part + 1)
+                .map(|(path, _)| path.clone()),
+        );
     }
 
     /// M9e (P2-2): sets the in-flight job's cancel token. The worker observes
@@ -969,6 +1054,9 @@ impl Runtime {
         // M22A2: the bridge owns the durable driver now, so the cancel is its
         // command (the driver sets the job's own cooperative token).
         self.bridge.cancel();
+        if let Some(scratch) = &self.scratch {
+            scratch.cancel();
+        }
         match &self.job_cancel {
             Some(token) => {
                 token.cancel();
@@ -1233,7 +1321,7 @@ impl Runtime {
                         Some(store) => store
                             .set_transcript_session(id, Some(identity))
                             .map_err(|err| err.to_string()),
-                        None => Err("library database unavailable".to_string()),
+                        None => Err("The library could not be opened".to_string()),
                     };
                     if let Err(message) = result {
                         state.set_status(
@@ -1242,8 +1330,22 @@ impl Runtime {
                         );
                     }
                 }
-                Effect::SaveEdits { updates } => {
-                    let result = self.save_edits(state, &updates);
+                Effect::SaveEdits {
+                    transcript,
+                    updates,
+                } => {
+                    let result = self.save_edits(transcript, &updates);
+                    let still_open = state
+                        .editor
+                        .as_ref()
+                        .is_some_and(|editor| editor.transcript.id == transcript);
+                    if !still_open {
+                        if let Err(err) = result {
+                            state
+                                .set_status(format!("Your last edits were not saved: {err}"), true);
+                        }
+                        continue;
+                    }
                     if result.is_ok() {
                         // M15.6: a real text change just marked that row's word
                         // timing stale; adopt the store's answer so the strip
@@ -1357,7 +1459,7 @@ impl Runtime {
                         Some(store) => store
                             .search_hits(&query, suramak_core::search::SearchOptions::default())
                             .map_err(|err| err.to_string()),
-                        None => Err("library database unavailable".to_string()),
+                        None => Err("The library could not be opened".to_string()),
                     };
                     state.on_search_results(query, result);
                 }
@@ -1368,8 +1470,24 @@ impl Runtime {
                     translations,
                     bilingual,
                 } => {
-                    let result = write_export(&transcript, format, &dest, &translations, bilingual);
-                    state.on_export_done(&dest, result);
+                    self.start_export(transcript, format, dest, translations, bilingual, state);
+                }
+                Effect::PrepareImports { inputs, origin } => {
+                    self.start_import_preparation(inputs, origin);
+                }
+                Effect::RetryRecordingSave { dir } => match self.unsaved_audio.take() {
+                    Some(mut audio) => {
+                        if let Some(dir) = dir {
+                            audio.plan.dir = dir;
+                        }
+                        state.on_recording_saving(&audio.title);
+                        self.spawn_recording_save(*audio);
+                    }
+                    None => state.on_unsaved_recording_gone(),
+                },
+                Effect::DiscardFailedRecording => {
+                    self.unsaved_audio = None;
+                    state.on_unsaved_recording_gone();
                 }
                 Effect::StartCapture => self.start_capture(state),
                 Effect::StopCapture { title } => {
@@ -1425,6 +1543,14 @@ impl Runtime {
                 Effect::RunDiarization { id, count } => {
                     self.start_diarization(state, id, count);
                 }
+                Effect::SaveUiPrefs { prefs } => {
+                    let saved = crate::ui_prefs::UiPrefs::path()
+                        .ok_or_else(|| "no data folder".to_string())
+                        .and_then(|path| prefs.save(&path));
+                    if let Err(err) = saved {
+                        state.set_status(format!("Your view settings were not saved: {err}"), true);
+                    }
+                }
                 Effect::CancelDiarization => self.cancel_diarization(state),
                 Effect::RefreshDiarization { id } => {
                     let read = self.diarization_of(id);
@@ -1439,7 +1565,7 @@ impl Runtime {
                         Some(store) => store
                             .rename_speaker(id, speaker_id, &label)
                             .map_err(|err| err.to_string()),
-                        None => Err("library database unavailable".to_string()),
+                        None => Err("The library could not be opened".to_string()),
                     };
                     if let Err(err) = result {
                         state.diarization.note = Some((err, true));
@@ -1457,7 +1583,7 @@ impl Runtime {
                         Some(store) => store
                             .set_speaker_color(id, speaker_id, slot)
                             .map_err(|err| err.to_string()),
-                        None => Err("library database unavailable".to_string()),
+                        None => Err("The library could not be opened".to_string()),
                     };
                     if let Err(err) = result {
                         state.diarization.note = Some((err, true));
@@ -1468,11 +1594,11 @@ impl Runtime {
                 Effect::DeleteDiarization { id } => {
                     let result = match &self.store {
                         Some(store) => store.delete_diarization(id).map_err(|err| err.to_string()),
-                        None => Err("library database unavailable".to_string()),
+                        None => Err("The library could not be opened".to_string()),
                     };
                     match result {
                         Ok(()) => {
-                            state.set_status("speaker labels removed".to_string(), false);
+                            state.set_status("Speaker labels removed".to_string(), false);
                         }
                         Err(err) => state.diarization.note = Some((err, true)),
                     }
@@ -1594,7 +1720,7 @@ impl Runtime {
                             }
                             Err(err) => state.set_status(err, true),
                         },
-                        Err(err) => state.set_status(format!("undo failed: {err}"), true),
+                        Err(err) => state.set_status(format!("Undo did not work: {err}"), true),
                     }
                 }
                 // M15.5: the text rules live in the store, not settings.toml.
@@ -1709,7 +1835,7 @@ impl Runtime {
                             rows.map(|rows| rows.iter().map(NoteRecord::stored).collect())
                                 .map_err(|err| err.to_string())
                         }
-                        None => Err("library database unavailable".to_string()),
+                        None => Err("The library could not be opened".to_string()),
                     };
                     state.on_notes_loaded(transcript, result);
                 }
@@ -1729,10 +1855,10 @@ impl Runtime {
                 Effect::SaveNote { note } => {
                     let result = match &self.store {
                         Some(store) => store.save_note(&note).map_err(|err| err.to_string()),
-                        None => Err("library database unavailable".to_string()),
+                        None => Err("The library could not be opened".to_string()),
                     };
                     if let Err(message) = result {
-                        state.set_status(format!("notes could not be saved — {message}"), true);
+                        state.set_status(format!("The notes could not be saved: {message}"), true);
                     }
                 }
                 Effect::ExportNote { dest, markdown } => {
@@ -1766,7 +1892,7 @@ impl Runtime {
                             .set_translations(transcript, &records)
                             .map(|_| ())
                             .map_err(|err| err.to_string()),
-                        None => Err("library database unavailable".to_string()),
+                        None => Err("The library could not be opened".to_string()),
                     };
                     queue.extend(state.on_translations_saved(result));
                 }
@@ -1843,7 +1969,7 @@ impl Runtime {
                         Some(store) => store
                             .create_person(&display_name, note.as_deref())
                             .map_err(|err| err.to_string()),
-                        None => Err("library database unavailable".to_string()),
+                        None => Err("The library could not be opened".to_string()),
                     };
                     match outcome {
                         Ok(person) => {
@@ -1859,7 +1985,7 @@ impl Runtime {
                                         )
                                         .map(|_| ())
                                         .map_err(|err| err.to_string()),
-                                    None => Err("library database unavailable".to_string()),
+                                    None => Err("The library could not be opened".to_string()),
                                 };
                                 match linked {
                                     Ok(()) => {
@@ -1894,7 +2020,7 @@ impl Runtime {
                             .rename_person(id, &display_name)
                             .map(|_| ())
                             .map_err(|err| err.to_string()),
-                        None => Err("library database unavailable".to_string()),
+                        None => Err("The library could not be opened".to_string()),
                     };
                     match outcome {
                         Ok(()) => {
@@ -1910,7 +2036,7 @@ impl Runtime {
                 Effect::DeletePerson { id } => {
                     let outcome = match &self.store {
                         Some(store) => store.delete_person(id).map_err(|err| err.to_string()),
-                        None => Err("library database unavailable".to_string()),
+                        None => Err("The library could not be opened".to_string()),
                     };
                     match outcome {
                         Ok(()) => {
@@ -1933,7 +2059,7 @@ impl Runtime {
                             .link_speaker_to_person(transcript_id, speaker_id, person_id)
                             .map(|_| ())
                             .map_err(|err| err.to_string()),
-                        None => Err("library database unavailable".to_string()),
+                        None => Err("The library could not be opened".to_string()),
                     };
                     if let Err(err) = outcome {
                         state.diarization.note = Some((err, true));
@@ -1950,7 +2076,7 @@ impl Runtime {
                             .unlink_speaker(transcript_id, speaker_id)
                             .map(|_| ())
                             .map_err(|err| err.to_string()),
-                        None => Err("library database unavailable".to_string()),
+                        None => Err("The library could not be opened".to_string()),
                     };
                     if let Err(err) = outcome {
                         state.diarization.note = Some((err, true));
@@ -1988,10 +2114,11 @@ impl Runtime {
                     match paths::slm_runtime_dir()
                         .and_then(|dir| suramak_core::local_slm::remove_slm_runtime(&dir))
                     {
-                        Ok(_) => state.set_status("Removed local SLM runtime", false),
-                        Err(err) => {
-                            state.set_status(format!("could not remove local runtime: {err}"), true)
-                        }
+                        Ok(_) => state.set_status("Removed the helper program", false),
+                        Err(err) => state.set_status(
+                            format!("The helper program could not be removed: {err}"),
+                            true,
+                        ),
                     }
                     self.sync_slm_state(state);
                 }
@@ -2016,7 +2143,7 @@ impl Runtime {
                     match core_models::remove_slm_files(&self.slm_dir(), model) {
                         Ok(_) => state.set_status(format!("Removed {}", model.display_name), false),
                         Err(err) => state.set_status(
-                            format!("could not remove {}: {err}", model.display_name),
+                            format!("{} could not be removed: {err}", model.display_name),
                             true,
                         ),
                     }
@@ -2043,20 +2170,19 @@ impl Runtime {
                                     settings_form::SettingsForm::from_settings(&self.settings);
                             }
                             state.set_status(
-                                format!("Selected {} for local polish", model.display_name),
+                                format!("Clean-up now uses {}", model.display_name),
                                 false,
                             );
                         }
-                        Err(err) => {
-                            state.set_status(format!("could not save settings: {err}"), true)
-                        }
+                        Err(err) => state
+                            .set_status(format!("The settings could not be saved: {err}"), true),
                     }
                     self.sync_slm_state(state);
                 }
                 Effect::UnloadLocalPolish => {
                     self.unload_local_slm();
                     self.sync_slm_state(state);
-                    state.set_status("Local polish model unloaded", false);
+                    state.set_status("The clean-up model no longer uses memory", false);
                 }
                 Effect::CancelPolish => {
                     if let Some(job) = self.polish.take() {
@@ -2065,7 +2191,7 @@ impl Runtime {
                     state.polish = polish::PolishState::Idle;
                     state.polish_warnings.clear();
                     self.pending_polish_warnings = None;
-                    state.set_status("Polish cancelled", false);
+                    state.set_status("Clean-up cancelled", false);
                 }
                 Effect::CancelNotes => {
                     if let Some(job) = self.notes.take() {
@@ -2081,7 +2207,7 @@ impl Runtime {
     fn people_list(&self) -> Result<Vec<Person>, String> {
         match &self.store {
             Some(store) => store.list_people().map_err(|err| err.to_string()),
-            None => Err("library database unavailable".to_string()),
+            None => Err("The library could not be opened".to_string()),
         }
     }
 
@@ -2376,7 +2502,7 @@ impl Runtime {
                     let store = self
                         .store
                         .as_ref()
-                        .ok_or_else(|| "library database unavailable".to_string())?;
+                        .ok_or_else(|| "The library could not be opened".to_string())?;
                     let parts = store
                         .session_parts(session)
                         .map_err(|err| err.to_string())?;
@@ -2838,12 +2964,12 @@ impl Runtime {
     /// optional upstream `llama.cpp` local SLM runtime sidecar.
     fn start_slm_runtime_download(&mut self, state: &mut AppState) {
         if self.slm_download.is_some() {
-            state.set_status("a local download is already running", true);
+            state.set_status("Another download is still running", true);
             return;
         }
         let Some(pkg) = suramak_core::local_slm::current_host_runtime_package() else {
             state.set_status(
-                "no pinned local SLM runtime package is available for this platform",
+                "The helper program is not available for this system yet",
                 true,
             );
             return;
@@ -2851,7 +2977,10 @@ impl Runtime {
         let runtime_dir = match paths::slm_runtime_dir() {
             Ok(dir) => dir,
             Err(err) => {
-                state.set_status(format!("cannot resolve runtime dir: {err}"), true);
+                state.set_status(
+                    format!("The helper program has no folder to go to: {err}"),
+                    true,
+                );
                 return;
             }
         };
@@ -2925,7 +3054,7 @@ impl Runtime {
     /// M17.2: starts a background resumable download for a pinned local SLM.
     fn start_slm_download(&mut self, id: &str, state: &mut AppState) {
         if self.slm_download.is_some() {
-            state.set_status("a local model download is already running", true);
+            state.set_status("Another model is still downloading", true);
             return;
         }
         let Some(model) = core_models::slm_by_id(id) else {
@@ -3078,6 +3207,294 @@ impl Runtime {
         changed
     }
 
+    /// Everything that can finish while the app is idle: the CLI and "Open with"
+    /// channel, the backup, exports, import preparation, the recording save and
+    /// the local-model updates. Called on every pump; each source wakes the loop
+    /// itself, so an idle app still draws nothing.
+    pub fn poll_background(&mut self, state: &mut AppState) -> bool {
+        let mut changed = self.poll_slm_updates(state);
+        changed |= self.poll_backup_job(state);
+        changed |= self.poll_export_job(state);
+        changed |= self.poll_import_jobs(state);
+        changed |= self.poll_recording_save(state);
+        changed |= self.poll_ipc_commands(state);
+        changed |= self.settle_ipc_jobs(state);
+        changed
+    }
+
+    /// Closes CLI jobs whose queue item is gone (removed or cancelled in the
+    /// app), so the command line is not left waiting for a job that never runs.
+    fn settle_ipc_jobs(&mut self, state: &mut AppState) -> bool {
+        let orphans = std::mem::take(&mut self.ipc_orphans);
+        let mut changed = !orphans.is_empty();
+        for input in orphans {
+            state.drop_queued_input(&input);
+        }
+        if self.ipc_pending.is_empty() || state.imports_in_flight() {
+            return changed;
+        }
+        let ipc = &self.ipc;
+        self.ipc_pending.retain(|job| {
+            let queued = job
+                .parts
+                .get(job.next_part)
+                .is_some_and(|(path, _)| state.has_live_input(path));
+            if !queued {
+                changed = true;
+                if let Some(ipc) = ipc {
+                    ipc.mutate_status(&job.job_id, |status| {
+                        status.state = IpcJobState::Cancelled;
+                    });
+                }
+            }
+            queued
+        });
+        changed
+    }
+
+    fn start_import_preparation(&mut self, inputs: Vec<PathBuf>, origin: ImportOrigin) {
+        let (tx, rx) = mpsc::channel();
+        let wake = self.ctx.clone();
+        let spawned = {
+            let inputs = inputs.clone();
+            let tx = tx.clone();
+            thread::Builder::new()
+                .name("suramak-import-prepare".to_string())
+                .spawn(move || {
+                    let _ = tx.send((app::imports::prepare(inputs), origin));
+                    wake.request_repaint();
+                })
+        };
+        if spawned.is_err() {
+            let _ = tx.send((app::imports::prepare(inputs), origin));
+            self.ctx.request_repaint();
+        }
+        self.import_jobs.push(rx);
+    }
+
+    fn poll_import_jobs(&mut self, state: &mut AppState) -> bool {
+        let mut done = Vec::new();
+        let mut lost = 0usize;
+        self.import_jobs.retain(|rx| match rx.try_recv() {
+            Ok(result) => {
+                done.push(result);
+                false
+            }
+            Err(mpsc::TryRecvError::Empty) => true,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                lost += 1;
+                false
+            }
+        });
+        for _ in 0..lost {
+            state.on_import_preparation_lost();
+        }
+        let changed = lost > 0 || !done.is_empty();
+        for (mut prepared, origin) in done {
+            if origin == ImportOrigin::Background {
+                prepared.retain(|item| {
+                    let cancelled = self
+                        .cancelled_imports
+                        .iter()
+                        .position(|path| *path == item.original);
+                    if let Some(index) = cancelled {
+                        self.cancelled_imports.swap_remove(index);
+                    }
+                    cancelled.is_none()
+                });
+            }
+            for item in &prepared {
+                for job in &mut self.ipc_pending {
+                    if job.parts.len() == 1 && job.parts[0].0 == item.original {
+                        job.parts.clone_from(&item.parts);
+                    }
+                }
+            }
+            let effects = state.on_imports_prepared(prepared, origin);
+            self.apply(effects, state);
+        }
+        changed
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_export(
+        &mut self,
+        transcript: Box<Transcript>,
+        format: ExportFormat,
+        dest: PathBuf,
+        translations: Vec<(u32, suramak_core::translate::TranslationRecord)>,
+        bilingual: bool,
+        state: &mut AppState,
+    ) {
+        if self.export_job.is_some() {
+            state.on_export_done(&dest, Err("another export is still being written".into()));
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let wake = self.ctx.clone();
+        let target = dest.clone();
+        let spawned = thread::Builder::new()
+            .name("suramak-export".to_string())
+            .spawn(move || {
+                let _ = tx.send(write_export(
+                    &transcript,
+                    format,
+                    &target,
+                    &translations,
+                    bilingual,
+                ));
+                wake.request_repaint();
+            });
+        match spawned {
+            Ok(_) => {
+                state.export.running = true;
+                self.export_job = Some((dest, rx));
+            }
+            Err(err) => state.on_export_done(&dest, Err(err.to_string())),
+        }
+    }
+
+    fn poll_export_job(&mut self, state: &mut AppState) -> bool {
+        let Some((dest, rx)) = &self.export_job else {
+            return false;
+        };
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return false,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Err("the export stopped unexpectedly".to_string())
+            }
+        };
+        state.on_export_done(dest, result);
+        self.export_job = None;
+        true
+    }
+
+    fn spawn_recording_save(&mut self, audio: CapturedAudio) {
+        let wake = self.ctx.clone();
+        self.recording_save = Some(recording_save::spawn(audio, move || wake.request_repaint()));
+    }
+
+    fn poll_recording_save(&mut self, state: &mut AppState) -> bool {
+        let Some(rx) = &self.recording_save else {
+            return false;
+        };
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return false,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.recording_save = None;
+                state.record_failed("the recording could not be saved".to_string());
+                return true;
+            }
+        };
+        self.recording_save = None;
+        let effects = self.settle_recording_save(result, state);
+        self.apply(effects, state);
+        true
+    }
+
+    /// The save worker answered: hand the parts on, or keep the audio for a retry.
+    fn settle_recording_save(
+        &mut self,
+        result: recording_save::SaveResult,
+        state: &mut AppState,
+    ) -> Vec<Effect> {
+        let saved = match result {
+            Ok(saved) => saved,
+            Err((message, audio)) => {
+                self.unsaved_audio = Some(audio);
+                state.on_recording_save_failed(message);
+                return Vec::new();
+            }
+        };
+        if !saved.plan.for_later {
+            let paths = saved.parts.into_iter().map(|part| part.path).collect();
+            return state.on_recording_stopped_parts(paths, saved.plan.keep);
+        }
+        let file = saved.parts.first().map(|part| part.path.clone());
+        let title = saved.title.clone();
+        match self.insert_saved_recording(saved) {
+            Ok(()) => {
+                state.on_pending_loaded(self.pending_list());
+                state.on_recording_saved_for_later(&title)
+            }
+            Err(err) => {
+                state.on_recording_not_listed(err, file);
+                Vec::new()
+            }
+        }
+    }
+
+    fn insert_saved_recording(&self, saved: recording_save::SavedAudio) -> Result<(), String> {
+        let store = self
+            .store
+            .as_ref()
+            .ok_or_else(|| "the library could not be opened".to_string())?;
+        store
+            .insert_pending_recording(&PendingRecording {
+                id: Uuid::new_v4(),
+                title: saved.title,
+                created_at: chrono::Utc::now(),
+                duration_ms: saved.parts.iter().map(|part| part.duration_ms).sum(),
+                bytes: saved.parts.iter().map(|part| part.bytes).sum(),
+                parts: saved.parts,
+                status: PendingRecordingStatus::Pending,
+                stop_reason: Some("user".to_string()),
+                note: String::new(),
+                transcript_id: None,
+                session_id: None,
+            })
+            .map_err(|err| err.to_string())
+    }
+
+    /// Whether a stopped recording is still being written.
+    pub fn recording_save_running(&self) -> bool {
+        self.recording_save.is_some()
+    }
+
+    /// Quit arrived while a recording is being written: wait for it, then leave
+    /// the audio where the next launch finds it. `Err` keeps the app open.
+    pub fn finish_recording_save_for_quit(&mut self, state: &mut AppState) -> Result<(), String> {
+        let Some(rx) = self.recording_save.take() else {
+            return Ok(());
+        };
+        let result = rx
+            .recv()
+            .map_err(|_| "the recording could not be saved".to_string())?;
+        self.keep_for_next_launch(result, state)
+    }
+
+    fn keep_for_next_launch(
+        &mut self,
+        result: recording_save::SaveResult,
+        state: &mut AppState,
+    ) -> Result<(), String> {
+        let saved = match result {
+            Ok(saved) => saved,
+            Err((message, audio)) => {
+                self.unsaved_audio = Some(audio);
+                state.on_recording_save_failed(message.clone());
+                return Err(message);
+            }
+        };
+        let for_later = saved.plan.for_later;
+        self.file_for_next_launch(saved).inspect_err(|err| {
+            if for_later {
+                state.on_recording_not_listed(err.clone(), None);
+            }
+        })
+    }
+
+    /// Records written parts where the next launch finds them.
+    fn file_for_next_launch(&self, saved: recording_save::SavedAudio) -> Result<(), String> {
+        if saved.plan.for_later {
+            return self.insert_saved_recording(saved);
+        }
+        let parts = saved.parts.into_iter().map(|part| part.path).collect();
+        pending_transcription::write(&PendingTranscription::new_parts(saved.title, parts))
+    }
+
     /// M21 #8: drains incoming CLI IPC commands into the GUI's single-slot queue.
     fn poll_ipc_commands(&mut self, state: &mut AppState) -> bool {
         let mut commands = Vec::new();
@@ -3094,7 +3511,7 @@ impl Runtime {
         for cmd in commands {
             match cmd {
                 IpcCommand::Submit { jobs, request } => {
-                    if !matches!(state.record, RecordState::Idle) {
+                    if matches!(state.record, RecordState::Recording(_)) {
                         if let Some(ipc) = &self.ipc {
                             for job in jobs {
                                 ipc.mutate_status(&job.job_id, |s| {
@@ -3111,27 +3528,53 @@ impl Runtime {
                     }
                     let mut paths_to_queue = Vec::with_capacity(jobs.len());
                     for job in jobs {
+                        if !job.input.is_file() {
+                            if let Some(ipc) = &self.ipc {
+                                ipc.mutate_status(&job.job_id, |s| {
+                                    s.state = IpcJobState::Failed;
+                                    s.error =
+                                        Some(format!("file not found: {}", job.input.display()));
+                                });
+                            }
+                            continue;
+                        }
                         paths_to_queue.push(job.input.clone());
                         self.ipc_pending.push_back(IpcPendingJob {
                             job_id: job.job_id,
-                            input: job.input,
+                            parts: vec![(job.input, 0)],
+                            next_part: 0,
+                            merged: None,
                             lang: request.lang.clone(),
                             model: request.model.clone(),
                             initial_prompt: request.initial_prompt.clone(),
                             save_to_db: request.save_to_db,
                         });
                     }
-                    effects.extend(state.begin_imports(paths_to_queue));
+                    // Applied per command: a later Cancel in the same drain must
+                    // see this job in the queue.
+                    let queued = state.begin_imports_from(paths_to_queue, ImportOrigin::Background);
+                    self.apply(queued, state);
                 }
                 IpcCommand::Cancel { job_id } => {
-                    if self.ipc_active.as_deref() == Some(job_id.as_str()) {
-                        self.cancel_job();
-                    } else if let Some(pos) = self
+                    let running = self
+                        .ipc_active
+                        .as_ref()
+                        .is_some_and(|job| job.job_id == job_id);
+                    if running {
+                        effects.extend(state.cancel_job());
+                    } else if let Some(job) = self
                         .ipc_pending
                         .iter()
                         .position(|entry| entry.job_id == job_id)
+                        .and_then(|pos| self.ipc_pending.remove(pos))
                     {
-                        self.ipc_pending.remove(pos);
+                        // Taking the entry out is not enough: the file would
+                        // still run as an ordinary import.
+                        for (path, _) in job.parts.iter().skip(job.next_part) {
+                            if !state.drop_queued_input(path) && state.imports_in_flight() {
+                                self.cancelled_imports.push(path.clone());
+                            }
+                        }
                         if let Some(ipc) = &self.ipc {
                             ipc.mutate_status(&job_id, |s| {
                                 s.state = IpcJobState::Cancelled;
@@ -3141,14 +3584,7 @@ impl Runtime {
                 }
                 IpcCommand::OpenFiles { paths } => {
                     self.pending_activate = true;
-                    if !matches!(state.record, RecordState::Idle) {
-                        state.set_status(
-                            "Stop recording before opening files from another app".to_string(),
-                            true,
-                        );
-                    } else {
-                        effects.extend(state.begin_imports(paths));
-                    }
+                    effects.extend(state.begin_imports(paths));
                 }
             }
         }
@@ -3238,9 +3674,7 @@ impl Runtime {
     }
 
     pub fn live_tick(&mut self, state: &mut AppState) -> bool {
-        let mut changed = self.poll_slm_updates(state);
-        changed |= self.poll_backup_job(state);
-        changed |= self.poll_ipc_commands(state);
+        let mut changed = false;
         let stopping = matches!(&state.record, RecordState::Recording(rec) if rec.stopping);
         if stopping || self.session.is_none() {
             self.live = None;
@@ -3321,105 +3755,27 @@ impl Runtime {
         LiveStep::Keep
     }
 
-    /// Stops every session, mixes the sources into the one 16 kHz mono stream
-    /// (per-source gain/mute from the record view, clock-drift correction from
-    /// the session span) and writes the recording wav — to
-    /// `<data>/recordings/` when `keep_audio` is on, else to a temp dir
-    /// (deleted once the transcript is saved; see `AppState::on_transcript_saved`).
+    /// Stops every session and hands the audio to the save worker, which mixes
+    /// the sources into one 16 kHz mono stream and writes the parts: to
+    /// `<data>/recordings/` when the audio is kept, else to a temp dir that is
+    /// cleaned once the transcript is saved. The recording stays on screen as
+    /// "Saving recording…" until the worker answers.
     ///
     /// M7: the live machinery is torn down first — the decode thread is
-    /// signalled and detached (an in-flight window finishes on its own), so the
-    /// final pass runs against exactly the pre-M7 pipeline: the captured
-    /// buffers, the mix, the wav write and the job flow are untouched.
+    /// signalled and detached, so the final pass runs against exactly the
+    /// captured buffers.
     fn stop_capture(&mut self, title: &str, state: &mut AppState) -> Vec<Effect> {
         if self.live.take().is_some() {
             tracing::info!("live transcription: recording stopped — provisional content discarded");
         }
-        if self.settings.recording.after_recording == AfterRecording::SaveForLater {
-            match self.finalize_capture(title, true, state) {
-                Ok(Some(paths)) => {
-                    let total_parts = paths.len() as u32;
-                    let mut parts = Vec::with_capacity(paths.len());
-                    let mut total_ms: i64 = 0;
-                    let mut total_bytes: u64 = 0;
-                    for (idx, mut path) in paths.into_iter().enumerate() {
-                        let wav_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-                        let duration_ms = suramak_core::decode::probe_duration_ms(&path)
-                            .map(|ms| ms as i64)
-                            .unwrap_or_else(|| {
-                                wav_bytes.saturating_sub(44).saturating_mul(1_000) as i64 / 32_000
-                            });
-                        let mut bytes = wav_bytes;
-                        if self.settings.recording.compress_saved_audio {
-                            match suramak_core::opus_encode::compress_wav_to_opus(&path) {
-                                Ok((opus_path, opus_bytes)) => {
-                                    path = opus_path;
-                                    bytes = opus_bytes;
-                                }
-                                Err(err) => {
-                                    tracing::warn!(
-                                        "could not compress saved recording {}: {err}; keeping WAV",
-                                        path.display()
-                                    );
-                                }
-                            }
-                        }
-                        total_ms = total_ms.saturating_add(duration_ms);
-                        total_bytes = total_bytes.saturating_add(bytes);
-                        parts.push(PendingRecordingPart {
-                            path,
-                            duration_ms,
-                            bytes,
-                            part_index: (idx + 1) as u32,
-                            part_count: total_parts,
-                        });
-                    }
-                    let rec = PendingRecording {
-                        id: Uuid::new_v4(),
-                        title: title.to_string(),
-                        created_at: chrono::Utc::now(),
-                        duration_ms: total_ms,
-                        bytes: total_bytes,
-                        parts,
-                        status: PendingRecordingStatus::Pending,
-                        stop_reason: Some("user".to_string()),
-                        note: String::new(),
-                        transcript_id: None,
-                        session_id: None,
-                    };
-                    if let Some(store) = &self.store {
-                        if let Err(err) = store.insert_pending_recording(&rec) {
-                            state.record_failed(format!("could not save recording: {err}"));
-                            return Vec::new();
-                        }
-                    }
-                    state.on_pending_loaded(self.pending_list());
-                    state.on_recording_saved_for_later(title);
-                    Vec::new()
-                }
-                Ok(None) => {
-                    state.record_failed("no recording in progress".to_string());
-                    Vec::new()
-                }
-                Err(message) => {
-                    state.record_failed(message);
-                    Vec::new()
-                }
-            }
-        } else {
-            let keep = self.settings.storage.keep_audio;
-            match self.finalize_capture(title, keep, state) {
-                Ok(Some(paths)) => state.on_recording_stopped_parts(paths, keep),
-                Ok(None) => {
-                    state.record_failed("no recording in progress".to_string());
-                    Vec::new()
-                }
-                Err(message) => {
-                    state.record_failed(message);
-                    Vec::new()
-                }
-            }
+        let for_later = self.settings.recording.after_recording == AfterRecording::SaveForLater;
+        let keep = for_later || self.settings.storage.keep_audio;
+        match self.take_capture(title, keep, for_later, state) {
+            Ok(Some(audio)) => self.spawn_recording_save(audio),
+            Ok(None) => state.record_failed("no recording in progress".to_string()),
+            Err(message) => state.record_failed(message),
         }
+        Vec::new()
     }
 
     /// M28: lists pending (untranscribed) recordings from the store.
@@ -3433,13 +3789,13 @@ impl Runtime {
     /// M28: queues one saved recording's WAV part(s) through the existing import queue.
     fn transcribe_pending_desktop(&mut self, id: Uuid, state: &mut AppState) -> Vec<Effect> {
         let Some(store) = &self.store else {
-            state.set_status("library database unavailable".to_string(), true);
+            state.set_status("The library could not be opened".to_string(), true);
             return Vec::new();
         };
         let rec = match store.get_pending_recording(id) {
             Ok(rec) => rec,
             Err(err) => {
-                state.set_status(format!("saved recording unavailable: {err}"), true);
+                state.set_status(format!("The recording could not be opened: {err}"), true);
                 return Vec::new();
             }
         };
@@ -3453,7 +3809,7 @@ impl Runtime {
                 Some("audio file is missing"),
             );
             state.on_pending_loaded(self.pending_list());
-            state.set_status("saved recording audio file is missing".to_string(), true);
+            state.set_status("The recording's sound file is missing".to_string(), true);
             return Vec::new();
         }
         let _ = store.set_pending_recording_status(
@@ -3474,141 +3830,58 @@ impl Runtime {
         state.begin_imports(paths)
     }
 
-    /// Stops the capture session (if one is live) and writes the mixed wav:
-    /// the one finalize path Stop and the quit path's Stop & Save share.
-    ///
-    /// `keep` forces the recordings dir (the quit path always preserves the
-    /// wav) or follows the setting (Stop). `Ok(None)` when no session was live
-    /// — the quit path tolerates that (a capture-free build, or a session that
-    /// already finalized); the mix and write failures carry the same messages
-    /// the Stop path reports.
-    fn finalize_capture(
+    /// Stops the live capture (the streams must close on this thread) and
+    /// collects everything a save needs. `Ok(None)` when no session was live.
+    fn take_capture(
         &mut self,
         title: &str,
         keep: bool,
-        state: &mut AppState,
-    ) -> Result<Option<Vec<PathBuf>>, String> {
-        let Some(session) = self.session.take() else {
-            return Ok(None);
-        };
-        let (buffers, duration) = session.stop();
-        // The record view's per-source gain/mute (unity when it holds none or a
-        // different source count — e.g. a scripted stop).
-        let (labels, gains, mutes) = match &state.record {
-            RecordState::Recording(recording) if recording.sources.len() == buffers.len() => (
-                recording
-                    .sources
-                    .iter()
-                    .map(|source| source.label.clone())
-                    .collect::<Vec<_>>(),
-                recording
-                    .sources
-                    .iter()
-                    .map(|source| source.gain)
-                    .collect::<Vec<_>>(),
-                recording
-                    .sources
-                    .iter()
-                    .map(|source| source.muted)
-                    .collect::<Vec<_>>(),
-            ),
-            _ => (
-                (1..=buffers.len())
-                    .map(|index| format!("source {index}"))
-                    .collect(),
-                vec![1.0; buffers.len()],
-                vec![false; buffers.len()],
-            ),
-        };
-        let tracks: Vec<mix::MixTrack<'_>> = buffers
-            .iter()
-            .zip(labels.iter())
-            .zip(gains.iter().zip(mutes.iter()))
-            .map(|((buffer, label), (gain, muted))| mix::MixTrack {
-                label: label.clone(),
-                rate: buffer.rate,
-                samples: &buffer.samples,
-                gain: *gain,
-                muted: *muted,
-            })
-            .collect();
-        let outcome = mix::mix(&tracks, Some(duration))
-            .map_err(|err| format!("could not mix the recording: {err}"))?;
-        // The mix's honesty line: per-source measured clocks + saturation.
-        for report in &outcome.reports {
-            tracing::info!(
-                source = %report.label,
-                rate = report.rate,
-                samples = report.captured_samples,
-                seconds = report.captured_seconds,
-                drift_ppm = report.drift_ppm,
-                gain = report.applied_gain,
-                muted = report.muted,
-                clamped = report.clamped,
-                "capture source mixed"
-            );
-        }
-        if outcome.clipped_samples > 0 {
-            tracing::warn!(
-                clipped_samples = outcome.clipped_samples,
-                peak = outcome.peak,
-                "the mix exceeded full scale and saturated at the PCM boundary"
-            );
-        }
+        for_later: bool,
+        state: &AppState,
+    ) -> Result<Option<CapturedAudio>, String> {
+        // Resolve the folder before stopping: a failure here must not end the
+        // recording and lose its audio.
         let dir = if keep {
             paths::recordings_dir().map_err(|err| err.to_string())?
         } else {
             std::env::temp_dir().join(RECORDINGS_TEMP_DIR)
         };
-        let stem = app::recording_file_stem(title);
-        // M25B: one capture buffer, split at real pauses when it is over the
-        // platform cap. Each part is a slice of the same mixed samples, so the
-        // files concatenate to the uninterrupted capture sample for sample.
-        let split = suramak_core::session::write_split_wavs(
-            &outcome.samples,
-            resample::TARGET_RATE,
-            suramak_core::session::session_cap_ms(),
-            &dir,
-            &stem,
-        )
-        .map_err(|err| format!("could not write the recording: {err}"))?;
-        for part in &split.parts {
-            tracing::info!(
-                path = %part.path.display(),
-                part = %part.span.info.label(),
-                samples = part.span.samples(),
-                ms = part.span.duration_ms(resample::TARGET_RATE),
-                "recording part written"
-            );
-        }
-        if !split.plan.is_single() {
-            tracing::info!(
-                parts = split.parts.len(),
-                summary = %split.plan.summary(),
-                "the recording passed the session cap — split at pauses"
-            );
-        }
-        Ok(Some(
-            split.parts.iter().map(|part| part.path.clone()).collect(),
-        ))
+        let Some(session) = self.session.take() else {
+            return Ok(None);
+        };
+        let (buffers, duration) = session.stop();
+        let sources = match &state.record {
+            RecordState::Recording(recording) if recording.sources.len() == buffers.len() => {
+                recording
+                    .sources
+                    .iter()
+                    .map(|source| (source.label.clone(), source.gain, source.muted))
+                    .collect()
+            }
+            _ => (1..=buffers.len())
+                .map(|index| (format!("source {index}"), 1.0, false))
+                .collect(),
+        };
+        Ok(Some(CapturedAudio {
+            title: title.to_string(),
+            buffers,
+            duration,
+            sources,
+            plan: SavePlan {
+                dir,
+                for_later,
+                keep,
+                compress: for_later && self.settings.recording.compress_saved_audio,
+            },
+        }))
     }
 
-    /// M9e (P1-1): **Stop & Save** at quit — the bounded save.
+    /// M9e (P1-1): **Stop & Save** at quit — the bounded save, on this thread.
     ///
-    /// Stops the session through the same finalize path Stop uses (forced
-    /// `keep`, so the wav lands in the recordings dir), then writes the
-    /// pending-transcription entry the next launch auto-runs. No transcription
-    /// runs here: the exit stays bounded by the mix + write (the smoke measures
-    /// it). With no session live (a capture-free build, or an already-taken
-    /// session) the wav cannot be produced — the entry is still written with
-    /// the expected path, and the resume treats missing audio as nothing to
-    /// transcribe (never fabricating work).
-    ///
-    /// Returns the wav path when one was written.
-    pub fn save_recording_for_quit(
-        &mut self,
-        state: &mut AppState,
-    ) -> Result<Option<PathBuf>, String> {
+    /// Writes the recording to the recordings dir and the pending-transcription
+    /// entry the next launch runs. No transcription happens here. An `Err` means
+    /// the audio is not on disk: it stays in memory and the app stays open.
+    pub fn save_recording_for_quit(&mut self, state: &mut AppState) -> Result<(), String> {
         if self.live.take().is_some() {
             tracing::info!("quit: live transcription machinery torn down for stop & save");
         }
@@ -3616,28 +3889,20 @@ impl Runtime {
             RecordState::Recording(recording) => recording.title.clone(),
             _ => "Recording".to_string(),
         };
-        let wav = self.finalize_capture(&title, true, state)?;
-        let parts = match wav {
-            Some(parts) => parts,
+        match self.take_capture(&title, true, false, state)? {
+            Some(audio) => self.keep_for_next_launch(recording_save::save(audio), state),
             None => {
-                tracing::warn!(
-                    "quit: stop & save with no live capture session — writing the \
-                     pending entry without audio"
-                );
+                // A capture-free build, or a session that already finalized: the
+                // entry points at the expected path and the next launch treats
+                // missing audio as nothing to transcribe.
+                tracing::warn!("quit: stop & save with no live capture session");
                 let stem = app::recording_file_stem(&title);
-                vec![paths::recordings_dir()
-                    .map(|dir| dir.join(format!("{stem}.wav")))
-                    .map_err(|err| err.to_string())?]
+                let wav = paths::recordings_dir()
+                    .map_err(|err| err.to_string())?
+                    .join(format!("{stem}.wav"));
+                pending_transcription::write(&PendingTranscription::new_parts(title, vec![wav]))
             }
-        };
-        let entry = PendingTranscription::new_parts(title, parts);
-        pending_transcription::write(&entry)?;
-        tracing::info!(
-            wav = %entry.wav.display(),
-            parts = entry.parts.len() + 1,
-            "quit: stop & save — recording preserved, pending transcription written"
-        );
-        Ok(Some(entry.wav))
+        }
     }
 
     /// Starts the background download for `id` (one at a time).
@@ -3776,22 +4041,14 @@ impl Runtime {
         self.settings
             .save(&path)
             .map_err(|err| format!("could not write {}: {err}", path.display()))?;
-        let mut note = format!("settings saved to {}", path.display());
         let key = form.api_key.trim();
-        if !key.is_empty() {
-            if settings_form::api_key_supported() {
-                suramak_core::keychain::set_api_key(key).map_err(|err| {
-                    format!("settings saved, but the keychain refused the key: {err}")
-                })?;
-                note.push_str(" — API key stored in the OS keychain");
-            } else {
-                note.push_str(
-                    " — API key ignored (the keychain is macOS/Windows only; \
-                     set SURAMAK_OPENAI_API_KEY here)",
-                );
-            }
+        if key.is_empty() {
+            return Ok("Saved".to_string());
         }
-        Ok(note)
+        suramak_core::keychain::set_api_key(key).map_err(|err| {
+            format!("The settings are saved, but the API key could not be stored: {err}")
+        })?;
+        Ok("Saved. The API key is in your system's password store.".to_string())
     }
 
     /// Resolves model + engine plan, then hands the job to the bridge thread.
@@ -3799,10 +4056,19 @@ impl Runtime {
     /// M16.1: returns the effects a failed submit produced — the queue may
     /// advance to the next item (each failure is named, never a dead end).
     fn submit_job(&mut self, input: PathBuf, state: &mut AppState) -> Vec<Effect> {
-        let ipc_job = self
-            .ipc_pending
-            .iter()
-            .position(|entry| entry.input == input)
+        // Only a background item can belong to the command line: the same file
+        // picked by the user is the user's own job and is always saved.
+        let ipc_job = state
+            .running_job_is_background()
+            .then(|| {
+                self.ipc_pending.iter().position(|entry| {
+                    entry
+                        .parts
+                        .get(entry.next_part)
+                        .is_some_and(|(path, _)| *path == input)
+                })
+            })
+            .flatten()
             .and_then(|pos| self.ipc_pending.remove(pos));
         let fail_ipc = |ipc: &Option<IpcServer>, job: &Option<IpcPendingJob>, err: &str| {
             if let (Some(server), Some(meta)) = (ipc, job) {
@@ -3863,7 +4129,8 @@ impl Runtime {
             .as_ref()
             .and_then(|meta| meta.initial_prompt.clone())
             .or_else(|| self.initial_prompt());
-        let _ipc_save_to_db = ipc_job.as_ref().is_some_and(|meta| meta.save_to_db);
+        let save_to_db = ipc_job.as_ref().is_none_or(|meta| meta.save_to_db);
+        state.set_job_unsaved(!save_to_db);
 
         self.next_job_id += 1;
         // M9e (P2-2): one fresh cancel token per job; the runtime keeps the
@@ -3886,16 +4153,24 @@ impl Runtime {
             // resolved options to it.
             durable: None,
         };
-        if let Err(err) = self.bridge.submit(job) {
+        // The durable queue inserts every transcript it finishes, so a job that
+        // must not be saved runs on the in-memory one.
+        let bridge = if save_to_db {
+            &self.bridge
+        } else {
+            self.scratch
+                .get_or_insert_with(|| Bridge::spawn(self.ctx.clone()))
+        };
+        if let Err(err) = bridge.submit(job) {
             fail_ipc(&self.ipc, &ipc_job, &err);
             return state.job_failed(err);
         }
-        self.ipc_active = ipc_job.as_ref().map(|meta| meta.job_id.clone());
         if let (Some(server), Some(meta)) = (&self.ipc, &ipc_job) {
             server.mutate_status(&meta.job_id, |s| {
                 s.state = IpcJobState::Running;
             });
         }
+        self.ipc_active = ipc_job;
         self.job_cancel = Some(cancel);
         if duration_ms.is_none() {
             tracing::debug!(
@@ -3914,7 +4189,7 @@ impl Runtime {
         let store = self
             .store
             .as_ref()
-            .ok_or_else(|| "library database unavailable".to_string())?;
+            .ok_or_else(|| "The library could not be opened".to_string())?;
         store
             .insert_transcript_with_words(transcript, words)
             .map_err(|err| err.to_string())?;
@@ -3952,7 +4227,7 @@ impl Runtime {
     fn transcript(&self, id: Uuid) -> Result<Transcript, String> {
         self.store
             .as_ref()
-            .ok_or_else(|| "library database unavailable".to_string())?
+            .ok_or_else(|| "The library could not be opened".to_string())?
             .get_transcript(id)
             .map_err(|err| err.to_string())
     }
@@ -3996,23 +4271,19 @@ impl Runtime {
     fn delete_transcript(&self, id: Uuid) -> Result<(), String> {
         self.store
             .as_ref()
-            .ok_or_else(|| "library database unavailable".to_string())?
+            .ok_or_else(|| "The library could not be opened".to_string())?
             .delete_transcript(id)
             .map_err(|err| err.to_string())
     }
 
-    fn save_edits(&self, state: &AppState, updates: &[(u32, String)]) -> Result<(), String> {
-        let editor = state
-            .editor
-            .as_ref()
-            .ok_or_else(|| "no transcript open".to_string())?;
+    fn save_edits(&self, transcript: Uuid, updates: &[(u32, String)]) -> Result<(), String> {
         let store = self
             .store
             .as_ref()
-            .ok_or_else(|| "library database unavailable".to_string())?;
+            .ok_or_else(|| "The library could not be opened".to_string())?;
         for (idx, text) in updates {
             store
-                .update_segment_text(editor.transcript.id, *idx, text)
+                .update_segment_text(transcript, *idx, text)
                 .map_err(|err| err.to_string())?;
         }
         Ok(())
@@ -4021,7 +4292,7 @@ impl Runtime {
     fn load(&self, header: &Transcript) -> Result<Transcript, String> {
         self.store
             .as_ref()
-            .ok_or_else(|| "library database unavailable".to_string())?
+            .ok_or_else(|| "The library could not be opened".to_string())?
             .get_transcript(header.id)
             .map_err(|err| err.to_string())
     }
@@ -4032,7 +4303,10 @@ impl Runtime {
                 Ok(items) => (items, None),
                 Err(err) => (Vec::new(), Some(err.to_string())),
             },
-            None => (Vec::new(), Some("library database unavailable".to_string())),
+            None => (
+                Vec::new(),
+                Some("The library could not be opened".to_string()),
+            ),
         }
     }
 
@@ -4089,12 +4363,28 @@ impl Runtime {
             let _ = session.stop();
         }
 
+        // Files still being written (the session is ending without a quit
+        // confirm): give them the rest of the grace period.
+        if let Some(rx) = self.recording_save.take() {
+            if let Ok(Ok(saved)) = rx.recv_timeout(remaining(deadline)) {
+                if let Err(err) = self.file_for_next_launch(saved) {
+                    tracing::warn!("quit: the recording is on disk but not listed: {err}");
+                }
+            }
+        }
+        if let Some((_, rx)) = self.export_job.take() {
+            let _ = rx.recv_timeout(remaining(deadline));
+        }
+
         // 3. Playback: the existing transport teardown (`Stop` releases the
         //    engine; it owns no whisper context).
         self.playback_command(None, PlaybackCommand::Stop);
 
         // 4. The worker bridge: close the job channel, then wait for the thread.
-        let stopped = self.bridge.shutdown_and_wait(remaining(deadline));
+        let mut stopped = self.bridge.shutdown_and_wait(remaining(deadline));
+        if let Some(mut scratch) = self.scratch.take() {
+            stopped &= scratch.shutdown_and_wait(remaining(deadline));
+        }
 
         // 5. The store: checkpoint the WAL, then drop the connection here rather
         //    than at process death (SUR-MED-02). `shutdown::hard_exit` is
@@ -4532,6 +4822,7 @@ fn run_bridge(
     mut driver: QueueDriver<Worker, ThreadedPrefetch>,
 ) {
     let mut current: Option<u64> = None;
+    let mut waiting: VecDeque<Box<Job>> = VecDeque::new();
     loop {
         driver.run_once();
         for event in driver.drain_events() {
@@ -4551,13 +4842,30 @@ fn run_bridge(
                 ctx.request_repaint();
             }
         }
+        // A cancel must reach a job that is running, not wait for it to end. A
+        // submission that arrives now keeps its place until the driver is free,
+        // because its options apply to the whole driver.
+        while let Ok(command) = job_rx.try_recv() {
+            match command {
+                BridgeCommand::Submit(job) => waiting.push_back(job),
+                BridgeCommand::Cancel => {
+                    if let Some(id) = current {
+                        driver.cancel(id);
+                    }
+                }
+            }
+        }
         if !driver.is_idle() {
             // The driver's threads do the blocking work; this pump only moves
             // the state machine, exactly like the CLI batch loop.
             thread::sleep(Duration::from_millis(10));
             continue;
         }
-        match job_rx.recv() {
+        let next = match waiting.pop_front() {
+            Some(job) => Ok(BridgeCommand::Submit(job)),
+            None => job_rx.recv(),
+        };
+        match next {
             Ok(BridgeCommand::Submit(job)) => {
                 // The app submits one job at a time (its queue is the batch
                 // model), so the driver is idle here. The options ride the job
