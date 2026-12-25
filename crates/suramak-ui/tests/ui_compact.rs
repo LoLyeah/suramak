@@ -916,17 +916,59 @@ fn the_model_card_is_one_grouped_card_with_human_tiers() {
         .into_iter()
         .map(|control| control.label)
         .collect();
-    for name in ["Quick test", "Compact", "Balanced", "Highly accurate"] {
+    for name in [
+        "Whisper Tiny",
+        "Whisper Base",
+        "Whisper Small",
+        "Large v3 Turbo (Q5)",
+    ] {
         assert!(
             labels.iter().any(|label| label.contains(name)),
-            "the tier {name:?} is on the surface: {labels:?}"
+            "the model {name:?} is on the surface: {labels:?}"
         );
     }
     assert!(
         labels
             .iter()
-            .any(|label| label == "Balanced, 488 MB: Better accuracy for longer recordings."),
-        "the row's spoken copy carries the tier, size and human note: {labels:?}"
+            .any(|label| label == "Whisper Small, 488 MB: Better accuracy for longer recordings."),
+        "the row's spoken copy carries the model name, size and note: {labels:?}"
+    );
+}
+
+#[test]
+fn tapping_either_row_body_or_get_pill_on_uninstalled_model_starts_download() {
+    let mut app = seeded_app();
+    app.settings.model_id = "small".to_string();
+    app.seed_device(
+        DeviceProfile::new(16_000_000_000, 10_000_000_000, false, true),
+        &["small".to_string()],
+    );
+    app.open_settings(0.0);
+    app.advance(10.0);
+
+    // Models sit right at the top under Transcription — no scrolling needed!
+    let mut h = Harness::new(app);
+    h.frame();
+    h.frame();
+
+    // 1. Tapping the row body of an uninstalled model starts downloading it.
+    let turbo_row = h.control("Large v3 Turbo (Q5) model, not downloaded");
+    h.touch(1, egui::TouchPhase::Start, turbo_row.center());
+    let actions = h.touch(1, egui::TouchPhase::End, turbo_row.center());
+    assert!(
+        actions.contains(&compact::CompactAction::DownloadModel(
+            "turbo-q5-0".to_string()
+        )),
+        "tapping an uninstalled model row must start downloading it: {actions:?}"
+    );
+
+    // 2. Tapping the Get pill on another uninstalled model also starts downloading it.
+    let base_get = h.control("Get Whisper Base");
+    h.touch(2, egui::TouchPhase::Start, base_get.center());
+    let actions = h.touch(2, egui::TouchPhase::End, base_get.center());
+    assert!(
+        actions.contains(&compact::CompactAction::DownloadModel("base".to_string())),
+        "tapping the Get pill must start downloading the model: {actions:?}"
     );
 }
 
@@ -1088,7 +1130,7 @@ fn a_fresh_phone_reads_not_downloaded_and_never_in_use() {
         .map(|control| control.label)
         .collect();
     assert!(
-        labels.iter().any(|label| label == "Download Compact"),
+        labels.iter().any(|label| label == "Download Whisper Base"),
         "the configured model with no file offers a primary Download: {labels:?}"
     );
     assert!(
@@ -1108,7 +1150,7 @@ fn a_fresh_phone_reads_not_downloaded_and_never_in_use() {
         .map(|control| control.label)
         .collect();
     assert!(
-        labels.iter().any(|label| label == "In use Compact"),
+        labels.iter().any(|label| label == "In use Whisper Base"),
         "a verified + selected file is the only 'In use': {labels:?}"
     );
 }
@@ -1951,15 +1993,15 @@ fn settings_rows_follow_the_scroll_offset() {
         "every row moves together"
     );
 
-    // Scroll to the lower half of Settings (past the M31.2 Updates section)
-    // so the DEVICE card comes cleanly into the viewport.
-    h.app.settings_scroll = Some(600.0);
+    // Scroll to the bottom of Settings so the About & updates card comes cleanly
+    // into the viewport.
+    h.app.settings_scroll = Some(100_000.0);
     h.frame();
     h.frame();
     let note_at_bottom = h.control(compact::settings::DEVICE_NOTE);
     assert!(
         note_at_bottom.bottom() <= bands.content.bottom(),
-        "the DEVICE card is inside the viewport once scrolled"
+        "the About & updates card is inside the viewport once scrolled"
     );
 }
 

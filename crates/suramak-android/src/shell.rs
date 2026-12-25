@@ -121,6 +121,13 @@ pub struct CompactShell {
     logged_settings_point: bool,
     /// Compact editor audio playback bridge (`suramak-playback` over cpal/Oboe).
     playback: crate::playback_bridge::CompactPlaybackBridge,
+    /// Model id requested from the UI while waiting for JobScheduler to enter
+    /// `Phase::Running` (prevents stale `done` state from an earlier model
+    /// download from clobbering the newly tapped model's progress state).
+    download_requested: Option<String>,
+    /// Last model id for which `Phase::Done` was already handled via
+    /// `refresh_models` (prevents repeated refreshes while on Settings).
+    last_done_model: Option<String>,
 }
 
 impl Default for CompactShell {
@@ -154,6 +161,8 @@ impl CompactShell {
             logged_voice_note_sheet: false,
             logged_settings_point: false,
             playback: crate::playback_bridge::CompactPlaybackBridge::new(),
+            download_requested: None,
+            last_done_model: None,
         }
     }
 
@@ -621,6 +630,25 @@ impl CompactShell {
             }
             CompactAction::Setting(setting) => self.apply_setting(host, setting),
             CompactAction::DownloadModel(model) => {
+                // Show immediate progress feedback on the tapped model row so
+                // tapping a second model from Settings (when another model is
+                // already installed) visibly starts right away and keeps
+                // `poll_download` active.
+                if let Some(info) = suramak_core::models::find_model(&model) {
+                    host.with_app(|app| {
+                        app.on_download(
+                            model.clone(),
+                            0,
+                            info.size_bytes,
+                            0,
+                            compact::DownloadState::Running,
+                            "Starting download…",
+                            0.0,
+                        );
+                    });
+                }
+                self.download_requested = Some(model.clone());
+                self.last_done_model = None;
                 send_intent(
                     ACTION_DOWNLOAD,
                     &[
@@ -631,6 +659,7 @@ impl CompactShell {
                 self.last_poll = None;
             }
             CompactAction::CancelDownload => {
+                self.download_requested = None;
                 let reply = crate::host().dispatch(r#"{"op":"cancel"}"#);
                 log_reply("cancel download", &reply);
             }
@@ -1051,14 +1080,22 @@ impl CompactShell {
 
     /// The model job's progress, read from the same host the notification's
     /// `ModelDownloadJobService` polls. One poll per half second while a card
-    /// is up; the repeated percent is a no-op in `CompactApp::on_download`.
+    /// is up, a download was requested, or Settings is open; the repeated
+    /// percent is a no-op in `CompactApp::on_download`.
     fn poll_download(&mut self) {
         let host = match crate::compact_host() {
             Some(host) => host,
             None => return,
         };
-        let needs = host.with_app(|app| app.model_card_needed() || app.download.is_some());
-        if !needs.unwrap_or(false) {
+        let needs = self.download_requested.is_some()
+            || host
+                .with_app(|app| {
+                    app.model_card_needed()
+                        || app.download.is_some()
+                        || app.nav.current() == CompactRoute::Settings
+                })
+                .unwrap_or(false);
+        if !needs {
             return;
         }
         let now = Instant::now();
@@ -1099,9 +1136,17 @@ impl CompactShell {
         if model.is_empty() || total == 0 {
             return;
         }
+        // If the user just tapped a new model, ignore stale progress from an
+        // earlier completed/cancelled model until JobScheduler starts the new one.
+        if let Some(requested) = self.download_requested.as_deref() {
+            if model != requested {
+                return;
+            }
+        }
         let now = 0.0;
         match state_name {
             "running" => {
+                self.last_done_model = None;
                 host.with_app(|app| {
                     app.on_download(
                         model,
@@ -1115,6 +1160,11 @@ impl CompactShell {
                 });
             }
             "done" => {
+                if self.last_done_model.as_deref() == Some(model.as_str()) {
+                    return;
+                }
+                self.download_requested = None;
+                self.last_done_model = Some(model.clone());
                 host.with_app(|app| {
                     app.on_download(
                         model,
@@ -1130,11 +1180,13 @@ impl CompactShell {
                 log_reply("download complete", &reply);
             }
             "cancelled" => {
+                self.download_requested = None;
                 host.with_app(|app| {
                     app.on_download_resume(model, done, total, percent);
                 });
             }
             "failed" => {
+                self.download_requested = None;
                 host.with_app(|app| {
                     app.on_download(
                         model,

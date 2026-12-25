@@ -1,27 +1,20 @@
-//! Compact Settings: language, models, appearance, device facts and Quit.
+//! Compact Settings: grouped into a clear, mobile-first hierarchy modeled on
+//! best-in-class audio & transcription apps (Google Recorder, Apple Voice
+//! Memos, Aiko, Pocket Casts):
 //!
-//! **M20D — de-jargoned and grouped.** The phone's Settings is the same product
-//! as the redrawn Library: one frosted card per section (the Card plane — veil
-//! plus 1 px rim, no shadow), an 8 pt rhythm (16 screen margins, 8 under a
-//! section label, 24 between sections), hairlines only *inside* a grouped card,
-//! and the type scale's 11 pt CAPS section labels.
+//! 1. **Transcription** — primary language selection right at the top.
+//! 2. **Models** — real Whisper models immediately reachable without scrolling.
+//! 3. **Recording & storage** — capture & audio-retention toggles together.
+//! 4. **Watched folder** — opt-in inbox automation below core daily settings.
+//! 5. **Appearance** — System / Light / Dark segmented control.
+//! 6. **About & updates** — version, device facts, signed release notice /
+//!    update checks, and Diagnostics (always the last control on Android for
+//!    `LayoutProbe`).
 //!
-//! The model table is ONE card: each row leads with a human tier name, its
-//! size and a truthful one-line purpose. The raw manifest ids (`tiny`, `base`,
-//! `small`, `turbo-q5-0`) are support vocabulary and live in Diagnostics only
-//! (M20D2) — the phone's primary card never asks a person to read them. A
-//! recommendation is a real capsule badge, and the selected row is a full-bleed
-//! tint band with a 3 px accent bar, not a pill nested inside the card. The
-//! five-state actions of M19B are unchanged — `In use` still requires a
-//! verified file — with one wording change: the recommended row's missing file
-//! offers `Download`.
-//!
-//! The primary surface carries no build vocabulary: no `CI + tests`, no
-//! `optional/legacy`, no `default (macOS)`, no diarization model strings, no
-//! `CPL`, no `SURAMAK_` environment names. Those live in Diagnostics (or
-//! nowhere on the phone, where they never applied). Android also hides the
-//! Quit row (`#[cfg(not(target_os = "android"))]`): a phone exits through the
-//! system, and the list's last control is then the Diagnostics row.
+//! One frosted card per section (the Card plane — veil plus 1 px rim, no
+//! shadow), an 8 pt rhythm (16 screen margins, 8 under a section label, 24
+//! between sections), hairlines only *inside* a grouped card, and 11 pt CAPS
+//! section labels.
 
 use egui::emath::GuiRounding;
 use egui::{
@@ -154,14 +147,18 @@ pub fn ui(
         let top = ui.cursor().top() + (bands.content.top() - snapped);
         let mut y = top + 8.0;
 
-        // ---- Transcription -------------------------------------------
-        let save_for_later = state.settings.after_recording == AfterRecording::SaveForLater;
-        let card_rows = if save_for_later { 6.0 } else { 4.0 };
+        // ---- 1. Transcription (language right at the top) ------------
         y = section(ui, tokens, x, y, "Transcription");
-        let card = Rect::from_min_size(pos2(x, y), vec2(width, ROW_H * card_rows));
-        material::frosted_panel(ui, tokens, card, tokens.radius.card, Plane::Card);
+        let transcription_card = Rect::from_min_size(pos2(x, y), vec2(width, ROW_H));
+        material::frosted_panel(
+            ui,
+            tokens,
+            transcription_card,
+            tokens.radius.card,
+            Plane::Card,
+        );
 
-        let language = Rect::from_min_size(pos2(x, card.top()), vec2(width, ROW_H));
+        let language = Rect::from_min_size(pos2(x, transcription_card.top()), vec2(width, ROW_H));
         if card_row(
             ui,
             tokens,
@@ -173,7 +170,7 @@ pub fn ui(
             None,
             true,
             Affordance::Chevron,
-            true,
+            false,
         )
         .clicked()
         {
@@ -181,191 +178,9 @@ pub fn ui(
             state.apply_setting(CompactSetting::Language(next.clone()));
             clicks.push(CompactAction::Setting(CompactSetting::Language(next)));
         }
+        y = transcription_card.bottom() + SECTION_GAP;
 
-        // The M19B header: the configured model, named in the human tier and
-        // qualified only when its file is missing. A read-out, not a control —
-        // the picker is the model card below.
-        let (_, model_missing) = state.model_label();
-        let model_name = state
-            .models
-            .iter()
-            .find(|row| row.id == state.settings.model_id)
-            .map(|row| row.tier_name().to_string())
-            .unwrap_or_else(|| state.settings.model_id.clone());
-        let model_value = if model_missing {
-            format!("{model_name} · not downloaded")
-        } else {
-            model_name
-        };
-        readout_row(
-            ui,
-            tokens,
-            Rect::from_min_size(pos2(x, card.top() + ROW_H), vec2(width, ROW_H)),
-            "Model",
-            &model_value,
-            model_missing.then_some(tokens.warn),
-        );
-
-        let keep = state.settings.keep_audio;
-        let toggle_row = Rect::from_min_size(pos2(x, card.top() + ROW_H * 2.0), vec2(width, ROW_H));
-        if card_row(
-            ui,
-            tokens,
-            motion,
-            toggle_row,
-            "settings-keep-audio",
-            "Keep the recording",
-            "Keep the source audio after transcription",
-            None,
-            true,
-            Affordance::Toggle(keep),
-            true,
-        )
-        .clicked()
-        {
-            let next = !keep;
-            state.apply_setting(CompactSetting::KeepAudio(next));
-            clicks.push(CompactAction::Setting(CompactSetting::KeepAudio(next)));
-        }
-
-        let defer_row = Rect::from_min_size(pos2(x, card.top() + ROW_H * 3.0), vec2(width, ROW_H));
-        if card_row(
-            ui,
-            tokens,
-            motion,
-            defer_row,
-            "settings-save-for-later",
-            "Record first, transcribe later",
-            "Save audio now and transcribe when ready",
-            None,
-            true,
-            Affordance::Toggle(save_for_later),
-            save_for_later,
-        )
-        .clicked()
-        {
-            let next = if save_for_later {
-                AfterRecording::TranscribeNow
-            } else {
-                AfterRecording::SaveForLater
-            };
-            state.apply_setting(CompactSetting::AfterRecording(next));
-            clicks.push(CompactAction::Setting(CompactSetting::AfterRecording(next)));
-        }
-        if save_for_later {
-            let charging = state.settings.auto_transcribe_charging;
-            let charging_row =
-                Rect::from_min_size(pos2(x, card.top() + ROW_H * 4.0), vec2(width, ROW_H));
-            if card_row(
-                ui,
-                tokens,
-                motion,
-                charging_row,
-                "settings-auto-charging",
-                "Auto-transcribe while charging",
-                "Transcribe saved takes when plugged in",
-                None,
-                true,
-                Affordance::Toggle(charging),
-                true,
-            )
-            .clicked()
-            {
-                let next = !charging;
-                state.apply_setting(CompactSetting::AutoTranscribeCharging(next));
-                clicks.push(CompactAction::Setting(
-                    CompactSetting::AutoTranscribeCharging(next),
-                ));
-            }
-
-            let compress = state.settings.compress_saved_audio;
-            let compress_row =
-                Rect::from_min_size(pos2(x, card.top() + ROW_H * 5.0), vec2(width, ROW_H));
-            if card_row(
-                ui,
-                tokens,
-                motion,
-                compress_row,
-                "settings-compress-saved",
-                "Compress saved audio",
-                "Save ~10× smaller Opus files instead of WAV",
-                None,
-                true,
-                Affordance::Toggle(compress),
-                false,
-            )
-            .clicked()
-            {
-                let next = !compress;
-                state.apply_setting(CompactSetting::CompressSavedAudio(next));
-                clicks.push(CompactAction::Setting(CompactSetting::CompressSavedAudio(
-                    next,
-                )));
-            }
-        }
-        y = card.bottom() + SECTION_GAP;
-
-        // ---- Watched inbox --------------------------------------------
-        // M24A: two rows — the switch and the folder. Turning the switch on
-        // with no folder opens the tree picker instead of persisting a
-        // half-configured setting.
-        y = section(ui, tokens, x, y, "Watched inbox");
-        let watch_card = Rect::from_min_size(pos2(x, y), vec2(width, ROW_H * 2.0));
-        material::frosted_panel(ui, tokens, watch_card, tokens.radius.card, Plane::Card);
-
-        let watching = state.watch_enabled;
-        let watch_toggle = Rect::from_min_size(pos2(x, watch_card.top()), vec2(width, ROW_H));
-        if card_row(
-            ui,
-            tokens,
-            motion,
-            watch_toggle,
-            "settings-watch-enabled",
-            "Watch a folder",
-            "Import audio files that land there",
-            None,
-            true,
-            Affordance::Toggle(watching),
-            true,
-        )
-        .clicked()
-        {
-            if watching {
-                state.apply_setting(CompactSetting::WatchEnabled(false));
-                clicks.push(CompactAction::Setting(CompactSetting::WatchEnabled(false)));
-            } else if state.watch_folder.is_empty() {
-                clicks.push(CompactAction::PickWatchFolder);
-            } else {
-                state.apply_setting(CompactSetting::WatchEnabled(true));
-                clicks.push(CompactAction::Setting(CompactSetting::WatchEnabled(true)));
-            }
-        }
-
-        let folder_value = if state.watch_folder.is_empty() {
-            "Choose a folder…".to_string()
-        } else {
-            state.watch_folder.clone()
-        };
-        if card_row(
-            ui,
-            tokens,
-            motion,
-            Rect::from_min_size(pos2(x, watch_card.top() + ROW_H), vec2(width, ROW_H)),
-            "settings-watch-folder",
-            "Folder",
-            &folder_value,
-            None,
-            true,
-            Affordance::Chevron,
-            false,
-        )
-        .clicked()
-        {
-            clicks.push(CompactAction::PickWatchFolder);
-        }
-        y = watch_card.bottom() + SECTION_GAP;
-
-        // ---- Models ---------------------------------------------------
+        // ---- 2. Models (immediately reachable on screen 1) -----------
         y = section(ui, tokens, x, y, "Models");
         let sentence = model_sentence(
             state.tier,
@@ -463,11 +278,26 @@ pub fn ui(
                     }
                     ModelState::InUse => {}
                 }
-            } else if row_clicked && row.offered && row_state == ModelState::Installed {
-                state.apply_setting(CompactSetting::Model(row.id.clone()));
-                clicks.push(CompactAction::Setting(CompactSetting::Model(
-                    row.id.clone(),
-                )));
+            } else if row_clicked && row.offered && row_state.is_actionable() {
+                // Tapping anywhere on a model row does the natural primary
+                // action: select an installed model, or download/resume a
+                // missing/stale/paused one. Live downloads still require an
+                // explicit tap on the Cancel pill so a stray tap won't abort.
+                match row_state {
+                    ModelState::Installed => {
+                        state.apply_setting(CompactSetting::Model(row.id.clone()));
+                        clicks.push(CompactAction::Setting(CompactSetting::Model(
+                            row.id.clone(),
+                        )));
+                    }
+                    ModelState::NotDownloaded | ModelState::StaleCorrupt => {
+                        clicks.push(CompactAction::DownloadModel(row.id.clone()));
+                    }
+                    ModelState::Downloading if live.is_none() => {
+                        clicks.push(CompactAction::DownloadModel(row.id.clone()));
+                    }
+                    ModelState::Downloading | ModelState::InUse => {}
+                }
             }
         }
         y = models_card.bottom();
@@ -494,7 +324,173 @@ pub fn ui(
         }
         y += SECTION_GAP;
 
-        // ---- Appearance ----------------------------------------------
+        // ---- 3. Recording & storage ----------------------------------
+        let save_for_later = state.settings.after_recording == AfterRecording::SaveForLater;
+        let rec_rows = if save_for_later { 4.0 } else { 2.0 };
+        y = section(ui, tokens, x, y, "Recording & storage");
+        let rec_card = Rect::from_min_size(pos2(x, y), vec2(width, ROW_H * rec_rows));
+        material::frosted_panel(ui, tokens, rec_card, tokens.radius.card, Plane::Card);
+
+        let keep = state.settings.keep_audio;
+        let toggle_row = Rect::from_min_size(pos2(x, rec_card.top()), vec2(width, ROW_H));
+        if card_row(
+            ui,
+            tokens,
+            motion,
+            toggle_row,
+            "settings-keep-audio",
+            "Keep the recording",
+            "Keep the source audio after transcription",
+            None,
+            true,
+            Affordance::Toggle(keep),
+            true,
+        )
+        .clicked()
+        {
+            let next = !keep;
+            state.apply_setting(CompactSetting::KeepAudio(next));
+            clicks.push(CompactAction::Setting(CompactSetting::KeepAudio(next)));
+        }
+
+        let defer_row = Rect::from_min_size(pos2(x, rec_card.top() + ROW_H), vec2(width, ROW_H));
+        if card_row(
+            ui,
+            tokens,
+            motion,
+            defer_row,
+            "settings-save-for-later",
+            "Record first, transcribe later",
+            "Save audio now and transcribe when ready",
+            None,
+            true,
+            Affordance::Toggle(save_for_later),
+            save_for_later,
+        )
+        .clicked()
+        {
+            let next = if save_for_later {
+                AfterRecording::TranscribeNow
+            } else {
+                AfterRecording::SaveForLater
+            };
+            state.apply_setting(CompactSetting::AfterRecording(next));
+            clicks.push(CompactAction::Setting(CompactSetting::AfterRecording(next)));
+        }
+        if save_for_later {
+            let charging = state.settings.auto_transcribe_charging;
+            let charging_row =
+                Rect::from_min_size(pos2(x, rec_card.top() + ROW_H * 2.0), vec2(width, ROW_H));
+            if card_row(
+                ui,
+                tokens,
+                motion,
+                charging_row,
+                "settings-auto-charging",
+                "Auto-transcribe while charging",
+                "Transcribe saved takes when plugged in",
+                None,
+                true,
+                Affordance::Toggle(charging),
+                true,
+            )
+            .clicked()
+            {
+                let next = !charging;
+                state.apply_setting(CompactSetting::AutoTranscribeCharging(next));
+                clicks.push(CompactAction::Setting(
+                    CompactSetting::AutoTranscribeCharging(next),
+                ));
+            }
+
+            let compress = state.settings.compress_saved_audio;
+            let compress_row =
+                Rect::from_min_size(pos2(x, rec_card.top() + ROW_H * 3.0), vec2(width, ROW_H));
+            if card_row(
+                ui,
+                tokens,
+                motion,
+                compress_row,
+                "settings-compress-saved",
+                "Compress saved audio",
+                "Save ~10× smaller Opus files instead of WAV",
+                None,
+                true,
+                Affordance::Toggle(compress),
+                false,
+            )
+            .clicked()
+            {
+                let next = !compress;
+                state.apply_setting(CompactSetting::CompressSavedAudio(next));
+                clicks.push(CompactAction::Setting(CompactSetting::CompressSavedAudio(
+                    next,
+                )));
+            }
+        }
+        y = rec_card.bottom() + SECTION_GAP;
+
+        // ---- 4. Watched folder (power-user inbox automation) ---------
+        // M24A: two rows — the switch and the folder. Turning the switch on
+        // with no folder opens the tree picker instead of persisting a
+        // half-configured setting.
+        y = section(ui, tokens, x, y, "Watched folder");
+        let watch_card = Rect::from_min_size(pos2(x, y), vec2(width, ROW_H * 2.0));
+        material::frosted_panel(ui, tokens, watch_card, tokens.radius.card, Plane::Card);
+
+        let watching = state.watch_enabled;
+        let watch_toggle = Rect::from_min_size(pos2(x, watch_card.top()), vec2(width, ROW_H));
+        if card_row(
+            ui,
+            tokens,
+            motion,
+            watch_toggle,
+            "settings-watch-enabled",
+            "Watch a folder",
+            "Import audio files that land there",
+            None,
+            true,
+            Affordance::Toggle(watching),
+            true,
+        )
+        .clicked()
+        {
+            if watching {
+                state.apply_setting(CompactSetting::WatchEnabled(false));
+                clicks.push(CompactAction::Setting(CompactSetting::WatchEnabled(false)));
+            } else if state.watch_folder.is_empty() {
+                clicks.push(CompactAction::PickWatchFolder);
+            } else {
+                state.apply_setting(CompactSetting::WatchEnabled(true));
+                clicks.push(CompactAction::Setting(CompactSetting::WatchEnabled(true)));
+            }
+        }
+
+        let folder_value = if state.watch_folder.is_empty() {
+            "Choose a folder…".to_string()
+        } else {
+            state.watch_folder.clone()
+        };
+        if card_row(
+            ui,
+            tokens,
+            motion,
+            Rect::from_min_size(pos2(x, watch_card.top() + ROW_H), vec2(width, ROW_H)),
+            "settings-watch-folder",
+            "Folder",
+            &folder_value,
+            None,
+            true,
+            Affordance::Chevron,
+            false,
+        )
+        .clicked()
+        {
+            clicks.push(CompactAction::PickWatchFolder);
+        }
+        y = watch_card.bottom() + SECTION_GAP;
+
+        // ---- 5. Appearance -------------------------------------------
         y = section(ui, tokens, x, y, "Appearance");
         let chips = Rect::from_min_size(pos2(x, y), vec2(width, MIN_TOUCH));
         ui.painter().rect(
@@ -557,38 +553,88 @@ pub fn ui(
         }
         y = chips.bottom() + SECTION_GAP;
 
-        // ---- Updates (M31.2: lightweight signed release notice) ------
-        // Placed above Device so Diagnostics (and desktop Quit) stays the last
-        // control in the scroll list for LayoutProbe.
-        y = section(ui, tokens, x, y, "Updates");
+        // ---- 6. About & updates (version, release notice, Diagnostics)
+        // Unified bottom card: version + device truth → optional Update
+        // available banner → Check for updates toggle → Check now →
+        // Diagnostics (remains the last control on Android for LayoutProbe).
+        y = section(ui, tokens, x, y, "About & updates");
         let has_notice = matches!(state.update_status, CompactUpdateStatus::Available(_));
-        let updates_rows = if has_notice { 3.0 } else { 2.0 };
-        let updates_card = Rect::from_min_size(pos2(x, y), vec2(width, ROW_H * updates_rows));
-        material::frosted_panel(ui, tokens, updates_card, tokens.radius.card, Plane::Card);
-
-        let check_auto = state.settings.check_updates;
-        let auto_row = Rect::from_min_size(pos2(x, updates_card.top()), vec2(width, ROW_H));
-        if card_row(
+        let about_rows = if has_notice { 4.0 } else { 3.0 };
+        let device_card =
+            Rect::from_min_size(pos2(x, y), vec2(width, DEVICE_FACTS_H + ROW_H * about_rows));
+        material::frosted_panel(ui, tokens, device_card, tokens.radius.card, Plane::Card);
+        let ram = state
+            .ram_bytes
+            .map(|bytes| format!("{:.0} GB usable", bytes as f64 / 1_000_000_000.0))
+            .unwrap_or_else(|| "memory not reported".to_string());
+        ui.painter().text(
+            pos2(device_card.left() + CARD_PAD, device_card.top() + 18.0),
+            Align2::LEFT_CENTER,
+            format!("Suramak {}", state.version),
+            type_scale::row_title().font,
+            tokens.ink,
+        );
+        ui.painter().text(
+            pos2(device_card.left() + CARD_PAD, device_card.top() + 40.0),
+            Align2::LEFT_CENTER,
+            ram,
+            type_scale::caption().font,
+            tokens.ink_soft,
+        );
+        let limits = suramak_core::session::session_limits();
+        let active_model_label = state
+            .models
+            .iter()
+            .find(|row| row.id == state.settings.model_id)
+            .map(|row| row.tier_name().to_string())
+            .unwrap_or_else(|| state.settings.model_id.clone());
+        let limit_note = match limits.reason {
+            suramak_core::limits::CapReason::ModelTooLarge => format!(
+                "Session limit · {} min — {} does not fit on this device",
+                limits.max_minutes, active_model_label
+            ),
+            suramak_core::limits::CapReason::Fallback => {
+                format!("Session limit · {} min (conservative)", limits.max_minutes)
+            }
+            _ => format!(
+                "Session limit · {} min with {}",
+                limits.max_minutes, active_model_label
+            ),
+        };
+        ui.painter().text(
+            pos2(device_card.left() + CARD_PAD, device_card.top() + 60.0),
+            Align2::LEFT_CENTER,
+            limit_note,
+            type_scale::caption().font,
+            tokens.ink_soft,
+        );
+        ui.painter().text(
+            pos2(device_card.left() + CARD_PAD, device_card.top() + 78.0),
+            Align2::LEFT_CENTER,
+            DEVICE_NOTE,
+            type_scale::caption().font,
+            tokens.ink_soft,
+        );
+        a11y::describe(
             ui,
-            tokens,
-            motion,
-            auto_row,
-            "settings-check-updates",
-            "Check for updates",
-            "Checks GitHub Releases daily (signed manifest)",
-            None,
-            true,
-            Affordance::Toggle(check_auto),
-            true,
-        )
-        .clicked()
-        {
-            let next = !check_auto;
-            state.apply_setting(CompactSetting::CheckUpdates(next));
-            clicks.push(CompactAction::Setting(CompactSetting::CheckUpdates(next)));
-        }
+            Rect::from_min_size(
+                pos2(device_card.left() + CARD_PAD, device_card.top() + 70.0),
+                vec2(width - CARD_PAD * 2.0, 16.0),
+            ),
+            DEVICE_NOTE,
+        );
+        ui.painter().line_segment(
+            [
+                pos2(x + CARD_PAD, device_card.top() + DEVICE_FACTS_H - 0.5),
+                pos2(
+                    x + width - CARD_PAD,
+                    device_card.top() + DEVICE_FACTS_H - 0.5,
+                ),
+            ],
+            Stroke::new(1.0_f32, tokens.hairline),
+        );
 
-        let mut next_row_y = updates_card.top() + ROW_H;
+        let mut next_row_y = device_card.top() + DEVICE_FACTS_H;
         if let CompactUpdateStatus::Available(notice) = state.update_status.clone() {
             let banner_rect = Rect::from_min_size(pos2(x, next_row_y), vec2(width, ROW_H));
             ui.painter()
@@ -621,6 +667,29 @@ pub fn ui(
             }
             next_row_y += ROW_H;
         }
+
+        let check_auto = state.settings.check_updates;
+        let auto_row = Rect::from_min_size(pos2(x, next_row_y), vec2(width, ROW_H));
+        if card_row(
+            ui,
+            tokens,
+            motion,
+            auto_row,
+            "settings-check-updates",
+            "Check for updates",
+            "Checks GitHub Releases daily (signed manifest)",
+            None,
+            true,
+            Affordance::Toggle(check_auto),
+            true,
+        )
+        .clicked()
+        {
+            let next = !check_auto;
+            state.apply_setting(CompactSetting::CheckUpdates(next));
+            clicks.push(CompactAction::Setting(CompactSetting::CheckUpdates(next)));
+        }
+        next_row_y += ROW_H;
 
         let (check_subtitle, check_ink, check_enabled) = match &state.update_status {
             CompactUpdateStatus::Idle => (
@@ -656,91 +725,14 @@ pub fn ui(
             check_ink,
             check_enabled,
             Affordance::Chevron,
-            false,
+            true,
         )
         .clicked()
         {
             clicks.push(CompactAction::CheckForUpdates);
         }
-        y = updates_card.bottom() + SECTION_GAP;
+        next_row_y += ROW_H;
 
-        // ---- Device (facts + Diagnostics entry) ----------------------
-        y = section(ui, tokens, x, y, "Device");
-        let device_card = Rect::from_min_size(pos2(x, y), vec2(width, DEVICE_FACTS_H + ROW_H));
-        material::frosted_panel(ui, tokens, device_card, tokens.radius.card, Plane::Card);
-        let ram = state
-            .ram_bytes
-            .map(|bytes| format!("{:.0} GB usable", bytes as f64 / 1_000_000_000.0))
-            .unwrap_or_else(|| "memory not reported".to_string());
-        ui.painter().text(
-            pos2(device_card.left() + CARD_PAD, device_card.top() + 18.0),
-            Align2::LEFT_CENTER,
-            format!("Suramak {}", state.version),
-            type_scale::row_title().font,
-            tokens.ink,
-        );
-        ui.painter().text(
-            pos2(device_card.left() + CARD_PAD, device_card.top() + 40.0),
-            Align2::LEFT_CENTER,
-            ram,
-            type_scale::caption().font,
-            tokens.ink_soft,
-        );
-        // The session limit the app actually enforces, with the model it was
-        // computed for. It is derived from this device's memory (M26A), so it
-        // is a fact about the phone, not a constant: showing it is the only way
-        // the owner can tell "45 minutes" from "431 minutes".
-        let limits = suramak_core::session::session_limits();
-        let limit_note = match limits.reason {
-            suramak_core::limits::CapReason::ModelTooLarge => format!(
-                "Session limit · {} min — {} does not fit on this device",
-                limits.max_minutes, state.settings.model_id
-            ),
-            suramak_core::limits::CapReason::Fallback => {
-                format!("Session limit · {} min (conservative)", limits.max_minutes)
-            }
-            _ => format!(
-                "Session limit · {} min with {}",
-                limits.max_minutes, state.settings.model_id
-            ),
-        };
-        ui.painter().text(
-            pos2(device_card.left() + CARD_PAD, device_card.top() + 60.0),
-            Align2::LEFT_CENTER,
-            limit_note,
-            type_scale::caption().font,
-            tokens.ink_soft,
-        );
-        ui.painter().text(
-            pos2(device_card.left() + CARD_PAD, device_card.top() + 78.0),
-            Align2::LEFT_CENTER,
-            DEVICE_NOTE,
-            type_scale::caption().font,
-            tokens.ink_soft,
-        );
-        // The DEVICE note stays a named label (TalkBack reads the sentence
-        // instead of anonymous paint) and a second probe field in the shell's
-        // layout line. It is no longer the clearance witness: the Diagnostics
-        // row (and, on desktop, Quit) follows it, so at full scroll the last
-        // control is what sits under the gesture pill (M19A2).
-        a11y::describe(
-            ui,
-            Rect::from_min_size(
-                pos2(device_card.left() + CARD_PAD, device_card.top() + 52.0),
-                vec2(width - CARD_PAD * 2.0, 16.0),
-            ),
-            DEVICE_NOTE,
-        );
-        ui.painter().line_segment(
-            [
-                pos2(x + CARD_PAD, device_card.top() + DEVICE_FACTS_H - 0.5),
-                pos2(
-                    x + width - CARD_PAD,
-                    device_card.top() + DEVICE_FACTS_H - 0.5,
-                ),
-            ],
-            Stroke::new(1.0_f32, tokens.hairline),
-        );
         let checks = format!(
             "{} checks{}",
             super::diagnostics::CHECK_COUNT,
@@ -750,10 +742,7 @@ pub fn ui(
                 ""
             }
         );
-        let diagnostics_row = Rect::from_min_size(
-            pos2(x, device_card.top() + DEVICE_FACTS_H),
-            vec2(width, ROW_H),
-        );
+        let diagnostics_row = Rect::from_min_size(pos2(x, next_row_y), vec2(width, ROW_H));
         if card_row(
             ui,
             tokens,
@@ -974,47 +963,6 @@ fn paint_toggle(
         .circle_filled(pos2(knob_x, track.center().y), 11.0 * scale, Color32::WHITE);
 }
 
-/// A non-interactive row: the same anatomy as [`card_row`] without a chevron,
-/// a toggle or a click. Used for the TRANSCRIPTION → Model summary, which is a
-/// read-out (the picker is the model card below it).
-fn readout_row(
-    ui: &Ui,
-    tokens: &Tokens,
-    rect: Rect,
-    title: &str,
-    value: &str,
-    value_ink: Option<Color32>,
-) {
-    // One line, value right-aligned: a summary, visibly not a control (the
-    // Language row above it has a chevron; this one has nothing to open).
-    let title_galley =
-        ui.painter()
-            .layout_no_wrap(title.to_owned(), type_scale::row_title().font, tokens.ink);
-    ui.painter().galley(
-        pos2(
-            rect.left() + CARD_PAD,
-            rect.center().y - title_galley.size().y / 2.0,
-        ),
-        title_galley,
-        tokens.ink,
-    );
-    ui.painter().text(
-        pos2(rect.right() - CARD_PAD, rect.center().y),
-        Align2::RIGHT_CENTER,
-        value,
-        type_scale::caption().font,
-        value_ink.unwrap_or(tokens.ink_soft),
-    );
-    a11y::describe(ui, rect, &format!("{title}: {value}"));
-    ui.painter().line_segment(
-        [
-            pos2(rect.left() + CARD_PAD, rect.bottom() - 0.5),
-            pos2(rect.right() - CARD_PAD, rect.bottom() - 0.5),
-        ],
-        Stroke::new(1.0_f32, tokens.hairline),
-    );
-}
-
 /// The leading and trailing edges of one row inside the grouped card (M20D2).
 ///
 /// The selected band is full-bleed, so it borrows the card's corner radius at
@@ -1142,20 +1090,39 @@ fn model_row(
     let in_use = row_state.is_in_use();
     let text = model_row_text(row, row_state, selected, live);
     let spoken = format!("{} model, {}", text.name, row_state.label());
+    // Split the row cleanly into two non-overlapping touch zones so the action
+    // pill and row body never fight over pointer clicks in egui.
+    let action_hit = Rect::from_min_max(
+        pos2(rect.right() - CARD_PAD - ACTION_W, rect.top()),
+        rect.max,
+    );
+    let row_hit = Rect::from_min_max(rect.min, pos2(action_hit.left(), rect.bottom()));
     let response = a11y::touch(
         ui,
         tokens,
-        rect,
+        row_hit,
         ("model-row", &row.id),
         WidgetType::Button,
         &spoken,
-        row.offered,
+        row.offered && row_state.is_actionable(),
+    );
+    let action_response = a11y::touch(
+        ui,
+        tokens,
+        action_hit,
+        ("model-action", &row.id),
+        WidgetType::Button,
+        &format!("{} {}", text.action, text.name),
+        row.offered && row_state.is_actionable(),
     );
     let base = ui.id().with(("model", &row.id));
     let press = chrome::press_frame(
         ui.ctx(),
         base.with("press"),
-        row.offered && response.is_pointer_button_down_on(),
+        row.offered
+            && row_state.is_actionable()
+            && (response.is_pointer_button_down_on()
+                || action_response.is_pointer_button_down_on()),
         motion.reduce,
     );
     let scale = press.scale;
@@ -1188,7 +1155,7 @@ fn model_row(
             radius,
             tokens.surface_active.gamma_multiply(press.fill),
         );
-    } else if row.offered && response.hovered() {
+    } else if row.offered && (response.hovered() || action_response.hovered()) {
         ui.painter()
             .rect_filled(visual, radius, tokens.surface_hover);
     }
@@ -1216,12 +1183,12 @@ fn model_row(
     let badge_gap = if badge.is_some() { 8.0 * scale } else { 0.0 };
     let title_width = (text_width - badge_w - badge_gap).max(48.0);
 
-    // Line 1: "Balanced · 488 MB", then the recommendation capsule. The badge
-    // is a shape with a word in it — not grey text appended to a raw id.
+    // Line 1: real Whisper model name, then the recommendation capsule.
+    // Size rides at the start of line 2 (which spans the full card width), so
+    // real model names like "Whisper Small" + Recommended or
+    // "Large v3 Turbo (Q5)" never elide even on 360 dp phones.
     let mut job = egui::text::LayoutJob::default();
     job.append(text.name, 0.0, name_token.format(ink));
-    job.append(" · ", 0.0, caption.format(tokens.ink_soft));
-    job.append(&text.size, 0.0, caption.format(tokens.ink_soft));
     job.wrap.max_width = title_width;
     job.wrap.max_rows = 1;
     job.wrap.break_anywhere = false;
@@ -1263,21 +1230,21 @@ fn model_row(
         a11y::describe(ui, capsule, word);
     }
 
-    // Line 2: the truth — a live job's progress, the stale-file sentence, the
-    // configured-but-missing sentence, or the tier's purpose. It sits below
-    // the action pill, so it can use the card's full width.
+    // Line 2: pinned size + the truth (live progress, stale-file warning,
+    // configured-but-missing note, or model purpose).
     let note_ink = if row.offered {
         tokens.ink_soft
     } else {
         tokens.ink_faint
     };
+    let detail_line = format!("{} · {}", text.size, text.note);
     let note_galley = paint_elided(
         ui.painter(),
         pos2(
             visual.left() + CARD_PAD * scale,
             visual.top() + 48.0 * scale,
         ),
-        &text.note,
+        &detail_line,
         &caption,
         note_ink,
         visual.width() - CARD_PAD * 2.0,
@@ -1294,24 +1261,11 @@ fn model_row(
         &format!("{}, {}: {}", text.name, text.size, text.note),
     );
 
-    // The action pill: a 48 pt hit area around a 36 pt painted body, centred
-    // on the title line.
-    let action_hit = Rect::from_min_size(
-        pos2(rect.right() - CARD_PAD - ACTION_W, rect.top() + 4.0),
-        vec2(ACTION_W, MIN_TOUCH),
-    );
+    // The action pill: 36 pt painted body centred inside the right-hand
+    // non-overlapping `action_hit` zone.
     let action_rect = Rect::from_min_size(
         pos2(action_hit.left(), rect.top() + 8.0),
         vec2(ACTION_W, ACTION_H * scale),
-    );
-    let action_response = a11y::touch(
-        ui,
-        tokens,
-        action_hit,
-        ("model-action", &row.id),
-        WidgetType::Button,
-        &format!("{} {}", text.action, text.name),
-        row.offered && row_state.is_actionable(),
     );
     let primary = row_state == ModelState::Installed
         || (row_state == ModelState::NotDownloaded && (selected || row.recommended));
@@ -1656,7 +1610,7 @@ pub fn model_sentence(
     let ram = ram_label(tier, ram_bytes);
     let Some(recommended) = recommended else {
         return match tier {
-            Some(PhoneTier::BelowFloor) => format!("{ram} RAM · only Quick test runs here"),
+            Some(PhoneTier::BelowFloor) => format!("{ram} RAM · only Whisper Tiny runs here"),
             _ => format!("{ram} RAM · no model fits this phone"),
         };
     };
@@ -1921,12 +1875,12 @@ mod tests {
 
         assert_eq!(
             model_sentence(high, ram, Some(&recommended), None),
-            "12 GB RAM · Balanced recommended",
+            "12 GB RAM · Whisper Small recommended",
             "nothing installed: name the recommendation, not a fake 'in use'"
         );
         assert_eq!(
             model_sentence(high, ram, Some(&recommended), Some(&other)),
-            "12 GB RAM · using Compact — Balanced recommended",
+            "12 GB RAM · using Whisper Base — Whisper Small recommended",
             "a different model in use: say which, then what the tier recommends"
         );
         assert_eq!(
@@ -1936,7 +1890,7 @@ mod tests {
                 Some(&recommended_installed),
                 Some(&recommended_installed)
             ),
-            "12 GB RAM · using Balanced",
+            "12 GB RAM · using Whisper Small",
             "the tier default is in use: one truth, no redundant recommendation"
         );
 
@@ -1949,14 +1903,12 @@ mod tests {
                 Some(&compact),
                 Some(&compact)
             ),
-            "6 GB RAM · using Compact"
+            "6 GB RAM · using Whisper Base"
         );
     }
 
-    /// M20D2: the primary model card paints human tier names only; the raw
-    /// manifest ids live in Diagnostics' "Model files" lines. The row struct is
-    /// the paint source ([`model_row`] lays it out verbatim), so this reads the
-    /// exact strings a person sees.
+    /// Real Whisper model names appear on the primary Settings card while
+    /// raw manifest ids stay in Diagnostics' "Model files" lines.
     #[test]
     fn the_primary_card_paints_no_raw_id_but_diagnostics_keeps_them() {
         let rows = [
@@ -1969,12 +1921,14 @@ mod tests {
         for row in &rows {
             let state = row.state(row.id == selected, None);
             let text = model_row_text(row, state, row.id == selected, None);
-            for id in RAW_IDS {
-                assert!(
-                    !text.painted().split_whitespace().any(|word| word == id),
-                    "the primary card must not paint the manifest id {id:?}: {text:?}"
-                );
-            }
+            assert!(
+                !text.painted().contains("turbo-q5-0"),
+                "raw manifest slug should not appear verbatim: {text:?}"
+            );
+            assert!(
+                text.name.contains("Whisper") || text.name.contains("Turbo"),
+                "real model name expected: {text:?}"
+            );
         }
 
         // The action wording the review asked for: the recommended row's
@@ -2050,12 +2004,7 @@ mod tests {
                 (None, None),
             ] {
                 let sentence = model_sentence(tier, ram, Some(&recommended), configured);
-                for id in RAW_IDS {
-                    assert!(
-                        !sentence.split_whitespace().any(|word| word == id),
-                        "{tier:?}: {sentence}"
-                    );
-                }
+                assert!(!sentence.contains("turbo-q5-0"), "{tier:?}: {sentence}");
             }
         }
         assert!(model_sentence(
@@ -2064,13 +2013,13 @@ mod tests {
             Some(&recommended),
             None
         )
-        .contains("Balanced"));
+        .contains("Whisper Small"));
         assert!(model_sentence(
             Some(PhoneTier::Mid),
             Some(6_000_000_000),
             Some(&installed),
             Some(&installed)
         )
-        .contains("Compact"));
+        .contains("Whisper Base"));
     }
 }

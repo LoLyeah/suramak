@@ -747,20 +747,15 @@ impl ModelState {
 }
 
 impl ModelRow {
-    /// The phone's **human tier name** for this model (M20D).
-    ///
-    /// The manifest ids (`tiny`, `base`, `small`, `turbo-q5-0`) are the stable
-    /// machine vocabulary; they are not what a person should read first. The
-    /// Settings card leads with these names and keeps the id on a mono second
-    /// line (and in Diagnostics) so support can still name the file exactly.
+    /// The human-readable Whisper model name shown on the phone.
     pub fn tier_name(&self) -> &'static str {
         match self.id.as_str() {
-            "tiny" => "Quick test",
-            "base" => "Compact",
-            "small" => "Balanced",
-            "turbo-q5-0" => "Highly accurate",
-            "turbo-q8-0" => "High accuracy",
-            "turbo" => "Full accuracy",
+            "tiny" => "Whisper Tiny",
+            "base" => "Whisper Base",
+            "small" => "Whisper Small",
+            "turbo-q5-0" => "Large v3 Turbo (Q5)",
+            "turbo-q8-0" => "Large v3 Turbo (Q8)",
+            "turbo" => "Large v3 Turbo",
             _ => "Model",
         }
     }
@@ -778,10 +773,10 @@ impl ModelRow {
     /// product's own words. Unknown ids fall back to the manifest note.
     pub fn phone_note(&self) -> String {
         match self.id.as_str() {
-            "tiny" => "For quick tests — the least accurate, especially in Indonesian.".to_string(),
+            "tiny" => "Quick tests only — least accurate in Indonesian.".to_string(),
             "base" => "The lightest model for everyday notes.".to_string(),
             "small" => "Better accuracy for longer recordings.".to_string(),
-            "turbo-q5-0" => "Slower, but the most accurate model that fits a phone.".to_string(),
+            "turbo-q5-0" => "Slower, highest accuracy that fits a phone.".to_string(),
             _ => self.note.clone(),
         }
     }
@@ -4171,10 +4166,10 @@ mod tests {
     fn the_phone_tiers_are_human_and_the_ids_stay_machine_readable() {
         let rows = rows_at(12.0, &[]);
         let expected = [
-            ("tiny", "Quick test", "78 MB"),
-            ("base", "Compact", "148 MB"),
-            ("small", "Balanced", "488 MB"),
-            ("turbo-q5-0", "Highly accurate", "574 MB"),
+            ("tiny", "Whisper Tiny", "78 MB"),
+            ("base", "Whisper Base", "148 MB"),
+            ("small", "Whisper Small", "488 MB"),
+            ("turbo-q5-0", "Large v3 Turbo (Q5)", "574 MB"),
         ];
         for (id, name, size) in expected {
             let row = find_row(&rows, id);
