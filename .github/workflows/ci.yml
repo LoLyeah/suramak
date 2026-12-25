@@ -865,17 +865,33 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # Avoid actions/setup-java (temurin) hitting api.adoptium.net outages
-      # (matching release.yml's openjdk-17-jdk install).
+      # Pin JDK 17 explicitly without hitting api.adoptium.net: prefer the
+      # runner's preinstalled JDK 17, or install openjdk-17-jdk and point
+      # directly to /usr/lib/jvm/java-17-openjdk-amd64 (never `which javac`,
+      # which stays on the runner's default JDK 25 and breaks Gradle 8.9).
       - name: Set up JDK 17
         run: |
           set -euo pipefail
-          for attempt in 1 2 3; do
-            sudo apt-get update && sudo apt-get install -y openjdk-17-jdk && break
-            echo "apt attempt $attempt failed; retrying in $((attempt * 10))s"
-            sleep $((attempt * 10))
+          JDK17=""
+          for candidate in "${JAVA_HOME_17_X64:-}" /usr/lib/jvm/java-17-openjdk-amd64 /usr/lib/jvm/temurin-17-jdk-amd64; do
+            if [ -n "$candidate" ] && [ -x "$candidate/bin/javac" ]; then
+              JDK17="$candidate"
+              break
+            fi
           done
-          echo "JAVA_HOME=$(dirname "$(dirname "$(readlink -f "$(which javac)")")")" >> "$GITHUB_ENV"
+          if [ -z "$JDK17" ]; then
+            for attempt in 1 2 3; do
+              sudo apt-get update && sudo apt-get install -y openjdk-17-jdk && break
+              echo "apt attempt $attempt failed; retrying in $((attempt * 10))s"
+              sleep $((attempt * 10))
+            done
+            JDK17="/usr/lib/jvm/java-17-openjdk-amd64"
+          fi
+          test -x "$JDK17/bin/javac"
+          "$JDK17/bin/javac" -version 2>&1 | grep -q " 17\."
+          echo "JAVA_HOME=$JDK17" >> "$GITHUB_ENV"
+          echo "$JDK17/bin" >> "$GITHUB_PATH"
+          "$JDK17/bin/java" -version
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
@@ -984,17 +1000,33 @@ jobs:
             /usr/local/lib/android/sdk/ndk "$AGENT_TOOLSDIRECTORY" || true
           df -h /
 
-      # Avoid actions/setup-java (temurin) hitting api.adoptium.net outages
-      # (matching release.yml's openjdk-17-jdk install).
+      # Pin JDK 17 explicitly without hitting api.adoptium.net: prefer the
+      # runner's preinstalled JDK 17, or install openjdk-17-jdk and point
+      # directly to /usr/lib/jvm/java-17-openjdk-amd64 (never `which javac`,
+      # which stays on the runner's default JDK 25 and breaks Gradle 8.9).
       - name: Set up JDK 17
         run: |
           set -euo pipefail
-          for attempt in 1 2 3; do
-            sudo apt-get update && sudo apt-get install -y openjdk-17-jdk && break
-            echo "apt attempt $attempt failed; retrying in $((attempt * 10))s"
-            sleep $((attempt * 10))
+          JDK17=""
+          for candidate in "${JAVA_HOME_17_X64:-}" /usr/lib/jvm/java-17-openjdk-amd64 /usr/lib/jvm/temurin-17-jdk-amd64; do
+            if [ -n "$candidate" ] && [ -x "$candidate/bin/javac" ]; then
+              JDK17="$candidate"
+              break
+            fi
           done
-          echo "JAVA_HOME=$(dirname "$(dirname "$(readlink -f "$(which javac)")")")" >> "$GITHUB_ENV"
+          if [ -z "$JDK17" ]; then
+            for attempt in 1 2 3; do
+              sudo apt-get update && sudo apt-get install -y openjdk-17-jdk && break
+              echo "apt attempt $attempt failed; retrying in $((attempt * 10))s"
+              sleep $((attempt * 10))
+            done
+            JDK17="/usr/lib/jvm/java-17-openjdk-amd64"
+          fi
+          test -x "$JDK17/bin/javac"
+          "$JDK17/bin/javac" -version 2>&1 | grep -q " 17\."
+          echo "JAVA_HOME=$JDK17" >> "$GITHUB_ENV"
+          echo "$JDK17/bin" >> "$GITHUB_PATH"
+          "$JDK17/bin/java" -version
 
       # whisper-rs-sys builds whisper.cpp through cmake, exactly as in the
       # android-build job. Both tools are PREINSTALLED on the ubuntu-24.04

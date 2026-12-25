@@ -82,3 +82,25 @@ if(EXISTS "${_SURAMAK_RTE_GLSL}")
       "#ifndef RTE_GLSL\n#define RTE_GLSL\n${_SURAMAK_RTE_CONTENT}\n#endif // RTE_GLSL\n")
   endif()
 endif()
+
+# M29.1: Keep `vulkan-shaders-gen`'s ExternalProject paths under Windows's
+# 260-char MAX_PATH limit when building with Visual Studio / MSBuild. Without
+# explicit short PREFIX/BINARY_DIR overrides, MSBuild's FileTracker (`FTK1011`)
+# exceeds 260 chars inside `ggml/src/ggml-vulkan/vulkan-shaders-gen-prefix/src/
+# vulkan-shaders-gen-build/CMakeFiles/CMakeScratch/.../*.tlog`.
+set(_SURAMAK_VK_CMAKE "${CMAKE_SOURCE_DIR}/ggml/src/ggml-vulkan/CMakeLists.txt")
+if(EXISTS "${_SURAMAK_VK_CMAKE}")
+  file(READ "${_SURAMAK_VK_CMAKE}" _SURAMAK_VK_CMAKE_CONTENT)
+  string(FIND "${_SURAMAK_VK_CMAKE_CONTENT}" "SURAMAK_SHORT_EP_DIR" _SURAMAK_VK_PATCHED)
+  if(_SURAMAK_VK_PATCHED EQUAL -1)
+    string(REPLACE
+      "    ExternalProject_Add(\n        vulkan-shaders-gen\n        SOURCE_DIR \${CMAKE_CURRENT_SOURCE_DIR}/vulkan-shaders"
+      "    # SURAMAK_SHORT_EP_DIR\n    ExternalProject_Add(\n        vulkan-shaders-gen\n        PREFIX \"\${CMAKE_BINARY_DIR}/v\"\n        TMP_DIR \"\${CMAKE_BINARY_DIR}/v/t\"\n        STAMP_DIR \"\${CMAKE_BINARY_DIR}/v/s\"\n        BINARY_DIR \"\${CMAKE_BINARY_DIR}/v/b\"\n        SOURCE_DIR \${CMAKE_CURRENT_SOURCE_DIR}/vulkan-shaders"
+      _SURAMAK_VK_CMAKE_NEW
+      "${_SURAMAK_VK_CMAKE_CONTENT}")
+    if(NOT _SURAMAK_VK_CMAKE_NEW STREQUAL _SURAMAK_VK_CMAKE_CONTENT)
+      message(STATUS "suramak: shortening vulkan-shaders-gen ExternalProject dirs in ${_SURAMAK_VK_CMAKE} (MAX_PATH / FTK1011)")
+      file(WRITE "${_SURAMAK_VK_CMAKE}" "${_SURAMAK_VK_CMAKE_NEW}")
+    endif()
+  endif()
+endif()

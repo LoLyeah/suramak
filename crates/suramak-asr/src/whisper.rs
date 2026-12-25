@@ -302,6 +302,17 @@ pub fn vulkan_devices() -> Vec<VulkanDevice> {
     #[cfg(feature = "vulkan")]
     {
         install_log_hooks();
+        // SAFETY: `ggml_backend_vk_reg()` initializes `ggml-vulkan` inside a C++
+        // `try { ... } catch (...)` block and returns NULL on any Vulkan loader or
+        // missing-ICD error. Calling `whisper_rs::vulkan::list_devices()` directly
+        // invokes `ggml_backend_vk_get_device_count()`, which calls
+        // `ggml_vk_instance_init()` without catching C++ exceptions — causing Rust
+        // to abort (`Rust cannot catch foreign exceptions`) on hosts where
+        // `libvulkan.so.1` or `vulkan-1.dll` exists without a working Vulkan ICD.
+        let reg = unsafe { whisper_rs::whisper_rs_sys::ggml_backend_vk_reg() };
+        if reg.is_null() {
+            return Vec::new();
+        }
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             whisper_rs::vulkan::list_devices()
                 .into_iter()

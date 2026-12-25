@@ -61,4 +61,20 @@ if grep -E '\.cargo/|sherpa-rs|/target/(release|debug)/' "$libs" >/dev/null; the
   fail "ld.so touched a dev/build path — Linux package is not self-contained"
 fi
 
+# Also prove `suramak-cli doctor` stays crash-free when `libvulkan.so.1` is
+# present with zero Vulkan ICDs (minimal/headless Linux hosts). Without the
+# `ggml_backend_vk_reg()` C++ exception guard, ggml-vulkan throws across FFI
+# and Rust aborts.
+no_icd_out="$SMOKE_REAL/doctor-no-icd.txt"
+if ! env -i \
+  HOME="$SMOKE_REAL/home" \
+  TMPDIR="$SMOKE_REAL/tmp" \
+  PATH=/usr/bin:/bin \
+  VK_DRIVER_FILES=/nonexistent \
+  VK_ICD_FILENAMES=/nonexistent \
+  "$SMOKE_APP/suramak-cli" doctor >"$no_icd_out" 2>&1; then
+  cat "$no_icd_out" >&2 || true
+  fail "suramak-cli doctor failed without a Vulkan ICD (C++ exception guard regressed?)"
+fi
+
 echo "LINUX-PARAKEET-SMOKE-OK: ld.so loaded sherpa-onnx + onnxruntime cleanly from $SMOKE_APP"

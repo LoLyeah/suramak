@@ -217,15 +217,36 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      # Pin JDK 17 explicitly without hitting api.adoptium.net: prefer the
+      # runner's preinstalled JDK 17, or install openjdk-17-jdk and point
+      # directly to /usr/lib/jvm/java-17-openjdk-amd64 (never `which javac`,
+      # which stays on the runner's default JDK 25 and breaks Gradle 8.9).
       - name: JDK 17 (javac required for Kotlin)
         run: |
-          sudo apt-get update
-          sudo apt-get install -y openjdk-17-jdk
-          echo JAVA_HOME=$(dirname $(dirname $(readlink -f $(which javac)))) >> $GITHUB_ENV
+          set -euo pipefail
+          JDK17=""
+          for candidate in "${JAVA_HOME_17_X64:-}" /usr/lib/jvm/java-17-openjdk-amd64 /usr/lib/jvm/temurin-17-jdk-amd64; do
+            if [ -n "$candidate" ] && [ -x "$candidate/bin/javac" ]; then
+              JDK17="$candidate"
+              break
+            fi
+          done
+          if [ -z "$JDK17" ]; then
+            for attempt in 1 2 3; do
+              sudo apt-get update && sudo apt-get install -y openjdk-17-jdk && break
+              echo "apt attempt $attempt failed; retrying in $((attempt * 10))s"
+              sleep $((attempt * 10))
+            done
+            JDK17="/usr/lib/jvm/java-17-openjdk-amd64"
+          fi
+          test -x "$JDK17/bin/javac"
+          "$JDK17/bin/javac" -version 2>&1 | grep -q " 17\."
+          echo "JAVA_HOME=$JDK17" >> "$GITHUB_ENV"
+          echo "$JDK17/bin" >> "$GITHUB_PATH"
+          "$JDK17/bin/java" -version
 
       - name: Android SDK + NDK r27d (sha256-pinned)
         run: |
-          echo JAVA_HOME=$(dirname $(dirname $(readlink -f $(which javac)))) >> $GITHUB_ENV
           echo "ANDROID_HOME=/usr/local/lib/android/sdk" >> $GITHUB_ENV
           echo "ANDROID_SDK_ROOT=/usr/local/lib/android/sdk" >> $GITHUB_ENV
           sudo apt-get install -y ninja-build
@@ -247,14 +268,6 @@ jobs:
         env:
           SURAMAK_ANDROID_KEYSTORE_B64: ${{ secrets.SURAMAK_ANDROID_KEYSTORE_B64 }}
           SURAMAK_ANDROID_KEYSTORE_PASS: ${{ secrets.SURAMAK_ANDROID_KEYSTORE_PASS }}
-
-      # The runner image now defaults to JDK 25, which Gradle 8.9 cannot use
-      # ("What went wrong: 25.0.5" — release run 45120616476). Pin the JDK the
-      # Android build has always used, exactly as the CI jobs do.
-      - uses: actions/setup-java@v6
-        with:
-          distribution: temurin
-          java-version: "17"
 
       - name: Rust cache (android targets)
         uses: Swatinem/rust-cache@v2
