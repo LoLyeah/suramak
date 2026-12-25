@@ -4171,6 +4171,9 @@ impl Runtime {
                     Ok(path) => path,
                     Err(err) => {
                         fail_ipc(&self.ipc, &ipc_job, &err);
+                        if let Some(meta) = &ipc_job {
+                            self.orphan_remaining_parts(meta);
+                        }
                         return state.job_failed(err);
                     }
                 }
@@ -4242,6 +4245,9 @@ impl Runtime {
         };
         if let Err(err) = bridge.submit(job) {
             fail_ipc(&self.ipc, &ipc_job, &err);
+            if let Some(meta) = &ipc_job {
+                self.orphan_remaining_parts(meta);
+            }
             return state.job_failed(err);
         }
         if let (Some(server), Some(meta)) = (&self.ipc, &ipc_job) {

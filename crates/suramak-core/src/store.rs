@@ -2722,17 +2722,30 @@ impl Store {
         &self,
         after: Option<&str>,
     ) -> Result<(usize, Option<String>), SuramakError> {
+        let has_deleted_at = Self::column_exists(&self.conn, "transcripts", "deleted_at")?;
+        let sql = if has_deleted_at {
+            "SELECT transcript_id, idx, text, source_text,
+                    ('seg:' || transcript_id || ':' || printf('%010d', idx))
+             FROM segments
+             WHERE length(trim(text, char(9) || char(10) || char(13) || ' ')) > 0
+               AND transcript_id NOT IN
+                   (SELECT id FROM transcripts WHERE deleted_at IS NOT NULL)
+               AND (?1 IS NULL
+                    OR ('seg:' || transcript_id || ':' || printf('%010d', idx)) > ?1)
+             ORDER BY ('seg:' || transcript_id || ':' || printf('%010d', idx))
+             LIMIT ?2"
+        } else {
+            "SELECT transcript_id, idx, text, source_text,
+                    ('seg:' || transcript_id || ':' || printf('%010d', idx))
+             FROM segments
+             WHERE length(trim(text, char(9) || char(10) || char(13) || ' ')) > 0
+               AND (?1 IS NULL
+                    OR ('seg:' || transcript_id || ':' || printf('%010d', idx)) > ?1)
+             ORDER BY ('seg:' || transcript_id || ':' || printf('%010d', idx))
+             LIMIT ?2"
+        };
         let rows: Vec<(String, i64, String, Option<String>, String)> = {
-            let mut stmt = self.conn.prepare(
-                "SELECT transcript_id, idx, text, source_text,
-                        ('seg:' || transcript_id || ':' || printf('%010d', idx))
-                 FROM segments
-                 WHERE length(trim(text, char(9) || char(10) || char(13) || ' ')) > 0
-                   AND (?1 IS NULL
-                        OR ('seg:' || transcript_id || ':' || printf('%010d', idx)) > ?1)
-                 ORDER BY ('seg:' || transcript_id || ':' || printf('%010d', idx))
-                 LIMIT ?2",
-            )?;
+            let mut stmt = self.conn.prepare(sql)?;
             let rows = stmt.query_map(params![after, SEARCH_BACKFILL_CHUNK as i64], |row| {
                 Ok((
                     row.get(0)?,
@@ -2776,14 +2789,23 @@ impl Store {
         &self,
         after: Option<&str>,
     ) -> Result<(usize, Option<String>), SuramakError> {
+        let has_deleted_at = Self::column_exists(&self.conn, "transcripts", "deleted_at")?;
+        let sql = if has_deleted_at {
+            "SELECT id, title, ('title:' || id)
+             FROM transcripts
+             WHERE deleted_at IS NULL
+               AND (?1 IS NULL OR ('title:' || id) > ?1)
+             ORDER BY ('title:' || id)
+             LIMIT ?2"
+        } else {
+            "SELECT id, title, ('title:' || id)
+             FROM transcripts
+             WHERE (?1 IS NULL OR ('title:' || id) > ?1)
+             ORDER BY ('title:' || id)
+             LIMIT ?2"
+        };
         let rows: Vec<(String, String, String)> = {
-            let mut stmt = self.conn.prepare(
-                "SELECT id, title, ('title:' || id)
-                 FROM transcripts
-                 WHERE (?1 IS NULL OR ('title:' || id) > ?1)
-                 ORDER BY ('title:' || id)
-                 LIMIT ?2",
-            )?;
+            let mut stmt = self.conn.prepare(sql)?;
             let rows = stmt.query_map(params![after, SEARCH_BACKFILL_CHUNK as i64], |row| {
                 Ok((row.get(0)?, row.get(1)?, row.get(2)?))
             })?;
@@ -3005,10 +3027,14 @@ impl Store {
         tx.execute("DELETE FROM segment_fts_map", [])?;
         tx.commit()?;
 
+        let has_deleted_at = Self::column_exists(&self.conn, "transcripts", "deleted_at")?;
+        let sql = if has_deleted_at {
+            "SELECT id FROM transcripts WHERE deleted_at IS NULL ORDER BY created_at, id"
+        } else {
+            "SELECT id FROM transcripts ORDER BY created_at, id"
+        };
         let ids: Vec<String> = {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT id FROM transcripts ORDER BY created_at, id")?;
+            let mut stmt = self.conn.prepare(sql)?;
             let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
             rows.collect::<Result<Vec<_>, _>>()?
         };
@@ -10296,5 +10322,65 @@ mod tests {
         let deleted = store.delete_pending_recording(rec_id).unwrap();
         assert!(deleted.is_some());
         assert!(store.delete_pending_recording(rec_id).unwrap().is_none());
+    }
+
+    #[test]
+    fn index_rebuilds_exclude_soft_deleted_transcripts_and_stay_consistent() {
+        let store = Store::open_in_memory().unwrap();
+        let make = |title: &str, text: &str| {
+            Transcript::new(
+                title.to_string(),
+                Source::File {
+                    name: format!("{title}.wav"),
+                },
+                "tiny".to_string(),
+                Some("en".to_string()),
+                None,
+                vec![Segment {
+                    idx: 0,
+                    start_ms: 0,
+                    end_ms: 1_000,
+                    text: text.to_string(),
+                }],
+            )
+        };
+        let kept = make("Live meeting", "alpha beta gamma");
+        let gone = make("Deleted meeting", "zephyr unicorn phantom");
+        store.insert_transcript(&kept).unwrap();
+        store.insert_transcript(&gone).unwrap();
+
+        store.soft_delete_transcript(gone.id).unwrap();
+        assert!(store.search_index_consistent().unwrap());
+        assert!(store.segment_index_consistent().unwrap());
+
+        store.rebuild_search_index().unwrap();
+        store.rebuild_segment_index().unwrap();
+
+        assert!(
+            store.search_index_consistent().unwrap(),
+            "search index must stay consistent after rebuilding with a soft-deleted row"
+        );
+        assert!(
+            store.segment_index_consistent().unwrap(),
+            "segment index must stay consistent after rebuilding with a soft-deleted row"
+        );
+        let deleted_hits = store
+            .search_hits("zephyr", crate::search::SearchOptions::default())
+            .unwrap();
+        assert!(
+            deleted_hits.hits.is_empty(),
+            "soft-deleted segments must not reappear after rebuild"
+        );
+        let deleted_title_hits = store
+            .search_hits("Deleted", crate::search::SearchOptions::default())
+            .unwrap();
+        assert!(
+            deleted_title_hits.hits.is_empty(),
+            "soft-deleted titles must not reappear after rebuild"
+        );
+        let kept_hits = store
+            .search_hits("alpha", crate::search::SearchOptions::default())
+            .unwrap();
+        assert_eq!(kept_hits.hits.len(), 1);
     }
 }

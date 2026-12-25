@@ -93,6 +93,7 @@ fn next_deadline(state: &AppState) -> Option<Instant> {
             status,
             state.toasts.next_deadline(),
             state.settings_deadline(),
+            state.search.pending_deadline(),
         ])
         .flatten()
         .min()
@@ -286,5 +287,24 @@ mod tests {
             repaint_interval(&state, Instant::now()),
             Cadence::Interval(RECORDING_INTERVAL)
         );
+    }
+
+    #[test]
+    fn idle_search_debounce_schedules_a_wake_and_settles_once_applied() {
+        let mut state = idle();
+        let t0 = Instant::now();
+        state.search.query = "rapat".to_string();
+        state.on_search_edited(t0);
+        let interval = repaint_interval(&state, t0).interval().expect("wake");
+        assert_eq!(interval, crate::app::search::SEARCH_DEBOUNCE);
+
+        state.on_search_results(
+            "rapat".to_string(),
+            Ok(suramak_core::search::SearchResults {
+                hits: Vec::new(),
+                total: 0,
+            }),
+        );
+        assert_eq!(repaint_interval(&state, t0), Cadence::EventDriven);
     }
 }

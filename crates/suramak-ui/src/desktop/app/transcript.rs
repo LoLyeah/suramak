@@ -318,7 +318,12 @@ fn text_job(
     job.wrap.max_width = wrap;
     let mut cursor = 0;
     for mark in marks {
-        if mark.range.start < cursor || mark.range.end > text.len() {
+        if mark.range.start < cursor
+            || mark.range.start > mark.range.end
+            || mark.range.end > text.len()
+            || !text.is_char_boundary(mark.range.start)
+            || !text.is_char_boundary(mark.range.end)
+        {
             continue;
         }
         if mark.range.start > cursor {
@@ -1233,6 +1238,40 @@ mod tests {
         assert_eq!(
             text_job("", &ty::body(), 20.0, Color32::BLACK, 200.0, &[]).text,
             ""
+        );
+    }
+
+    #[test]
+    fn stale_multibyte_and_inverted_marks_never_panic() {
+        let text = "Halo — “dunia” café 😊";
+        let mid_emdash = text.find('—').unwrap() + 1;
+        let mid_quote = text.find('“').unwrap() + 2;
+        let valid_start = text.find("café").unwrap();
+        let valid_end = valid_start + "café".len();
+        let marks = [
+            Mark {
+                range: mid_emdash..mid_quote,
+                background: Color32::RED,
+                underline: Color32::TRANSPARENT,
+            },
+            Mark {
+                range: valid_end..valid_start,
+                background: Color32::GREEN,
+                underline: Color32::TRANSPARENT,
+            },
+            Mark {
+                range: valid_start..valid_end,
+                background: Color32::BLUE,
+                underline: Color32::TRANSPARENT,
+            },
+        ];
+        let job = text_job(text, &ty::body(), 20.0, Color32::BLACK, 200.0, &marks);
+        assert_eq!(job.text, text);
+        assert!(
+            job.sections
+                .iter()
+                .any(|section| section.format.background == Color32::BLUE),
+            "valid marks after skipped stale marks still render"
         );
     }
 }

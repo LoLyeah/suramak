@@ -47,6 +47,15 @@ fn might_exceed_cap(input: &Path, cap_ms: i64) -> bool {
     std::fs::metadata(input).is_ok_and(|meta| meta.len() > ceiling)
 }
 
+/// Durable directory for split over-cap session parts (under `<recordings_dir>/sessions/<uuid>`
+/// so OS temp cleanup never breaks playback or diarization across reboots).
+fn session_parts_dir() -> PathBuf {
+    let base = suramak_core::paths::recordings_dir()
+        .map(|dir| dir.join("sessions"))
+        .unwrap_or_else(|_| std::env::temp_dir().join("suramak-session-parts"));
+    base.join(uuid::Uuid::new_v4().to_string())
+}
+
 /// Expands every file over the session cap into `Part N of M` files cut at real
 /// pauses. Reads and decodes audio: worker threads only.
 ///
@@ -63,13 +72,7 @@ pub fn prepare(inputs: Vec<PathBuf>) -> Vec<PreparedImport> {
             if !over {
                 return PreparedImport::whole(input);
             }
-            let stamp = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|duration| duration.as_nanos())
-                .unwrap_or(0);
-            let dir = std::env::temp_dir()
-                .join("suramak-session-parts")
-                .join(stamp.to_string());
+            let dir = session_parts_dir();
             match suramak_core::session::split_audio_file(&input, &dir, cap) {
                 Ok(Some(output)) => PreparedImport {
                     note: Some(output.plan.summary()),
@@ -240,5 +243,24 @@ impl AppState {
             None => {}
         }
         effects
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_parts_dir_uses_durable_recordings_dir_and_is_unique() {
+        let a = session_parts_dir();
+        let b = session_parts_dir();
+        assert_ne!(a, b);
+        if let Ok(recordings) = suramak_core::paths::recordings_dir() {
+            assert!(
+                a.starts_with(recordings.join("sessions")),
+                "expected durable recordings/sessions dir, got {}",
+                a.display()
+            );
+        }
     }
 }

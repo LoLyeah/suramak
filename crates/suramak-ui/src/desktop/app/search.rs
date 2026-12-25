@@ -80,6 +80,21 @@ impl SearchState {
             self.applied = None;
         }
     }
+
+    /// When a typed query is waiting for [`SEARCH_DEBOUNCE`] to elapse before
+    /// querying the store, returns that deadline so the frame loop wakes to run
+    /// it even when the app is otherwise idle.
+    pub fn pending_deadline(&self) -> Option<Instant> {
+        let query = self.query.trim();
+        if query.is_empty()
+            || self.applied.as_deref() == Some(query)
+            || self.in_flight.as_deref() == Some(query)
+            || suramak_core::search::match_query(query).is_none()
+        {
+            return None;
+        }
+        self.last_edit.map(|last| last + SEARCH_DEBOUNCE)
+    }
 }
 
 impl AppState {

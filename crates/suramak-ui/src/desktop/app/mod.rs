@@ -227,16 +227,77 @@ pub fn record_source_label(source: &RecordSource) -> String {
     }
 }
 
+/// Maximum UTF-8 byte length for a sanitized file stem, leaving room for
+/// suffixes like `-quote.png` or ` (Part 10 of 10).wav` within 255-byte FS limits.
+const MAX_FILE_STEM_BYTES: usize = 180;
+
+fn is_windows_reserved_device_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 /// Filesystem-safe file stem for a recording title:
 /// `Recording 2026-10-13 14:05:33` → `Recording 2026-10-13 14-05-33`.
 pub fn recording_file_stem(title: &str) -> String {
-    title
+    let cleaned: String = title
         .chars()
         .map(|c| match c {
             ':' | '/' | '\\' | '*' | '?' | '"' | '<' | '>' | '|' => '-',
+            c if c.is_control() => '-',
             other => other,
         })
-        .collect()
+        .collect();
+    let trimmed = cleaned.trim_matches(['.', ' ']);
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut bounded = String::with_capacity(trimmed.len().min(MAX_FILE_STEM_BYTES));
+    for ch in trimmed.chars() {
+        if bounded.len() + ch.len_utf8() > MAX_FILE_STEM_BYTES {
+            break;
+        }
+        bounded.push(ch);
+    }
+    let bounded = bounded.trim_end_matches(['.', ' ']);
+    if bounded.is_empty() {
+        return String::new();
+    }
+    let (head, rest) = match bounded.split_once('.') {
+        Some((head, rest)) => (head, Some(rest)),
+        None => (bounded, None),
+    };
+    if is_windows_reserved_device_name(head.trim_end_matches(' ')) {
+        match rest {
+            Some(rest) => format!("{head}_.{rest}"),
+            None => format!("{head}_"),
+        }
+    } else {
+        bounded.to_string()
+    }
 }
 
 /// The **elapsed hh:mm:ss** clock for recordings (M9c copy sweep: the one
@@ -351,8 +412,24 @@ pub fn midpoint_word_boundary(text: &str) -> usize {
         }
     }
     // A caret on a whitespace run is a valid "split here" input: the builder
-    // treats the run under the caret as the boundary.
-    best.map(|(offset, _)| offset).unwrap_or(middle.max(1))
+    // treats the run under the caret as the boundary. When there is no
+    // whitespace, snap the fallback to a valid UTF-8 char boundary so the
+    // builder reports `NoWordBoundary` instead of `NotCharBoundary`.
+    if let Some((offset, _)) = best {
+        return offset;
+    }
+    let mut fallback = middle.max(1).min(text.len());
+    while fallback > 0 && !text.is_char_boundary(fallback) {
+        fallback -= 1;
+    }
+    if fallback == 0 {
+        fallback = text
+            .char_indices()
+            .nth(1)
+            .map(|(offset, _)| offset)
+            .unwrap_or(0);
+    }
+    fallback
 }
 
 /// A human label for an engine id (`cpu` → `CPU`, `coreml` → `Core ML`) —
@@ -5429,9 +5506,37 @@ mod tests {
             ("Q&A dr. Budi", "Q&A dr. Budi"),
             ("..", "transcript"),
             ("", "transcript"),
+            ("CON", "CON_"),
+            ("nul", "nul_"),
+            ("COM1.wav", "COM1_"),
+            ("LPT9.notes", "LPT9_.notes"),
+            ("Meeting... ", "Meeting"),
+            ("Line1\nLine2\0End", "Line1-Line2-End"),
         ] {
             assert_eq!(title_stem(title), stem, "{title:?}");
         }
+        let long_indonesian = "Rapat—Evaluasi—".repeat(30);
+        let bounded = title_stem(&long_indonesian);
+        assert!(bounded.len() <= MAX_FILE_STEM_BYTES);
+        assert!(!bounded.is_empty());
+    }
+
+    #[test]
+    fn midpoint_word_boundary_is_always_a_utf8_char_boundary() {
+        for text in ["Halo—dunia", "café", "😊", "😊😊", "“kutipan”"] {
+            let pos = midpoint_word_boundary(text);
+            assert!(
+                text.is_char_boundary(pos),
+                "offset {pos} is not a char boundary in {text:?}"
+            );
+        }
+        assert_eq!(
+            suramak_core::segment_edit::split_text(
+                "Halo—dunia",
+                midpoint_word_boundary("Halo—dunia"),
+            ),
+            Err(suramak_core::segment_edit::EditError::NoWordBoundary)
+        );
     }
 
     #[test]

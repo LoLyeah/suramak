@@ -1089,6 +1089,7 @@ mod tests {
     }
 
     /// Width of `text` in `family` at `size`, through egui's real layout.
+    #[cfg(not(target_os = "macos"))]
     fn width(ctx: &egui::Context, family: FontFamily, size: f32, text: &str) -> f32 {
         ctx.fonts_mut(|fonts| {
             fonts
