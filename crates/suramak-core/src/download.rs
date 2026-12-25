@@ -30,6 +30,13 @@ pub fn download_with_progress(
     })
 }
 
+/// Phase reported by [`download_with_phase_checked`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownloadPhase {
+    Downloading { written: u64 },
+    Verifying,
+}
+
 /// [`download_with_progress`] whose callback can also **stop** the transfer.
 ///
 /// Returning `false` from `on_progress` abandons the stream at the next chunk
@@ -43,11 +50,36 @@ pub fn download_with_progress_checked(
     expected_sha256: &str,
     mut on_progress: impl FnMut(u64) -> bool,
 ) -> Result<(), SuramakError> {
+    download_with_phase_checked(url, dest, expected_sha256, |phase| match phase {
+        DownloadPhase::Downloading { written } => on_progress(written),
+        DownloadPhase::Verifying => true,
+    })
+}
+
+/// Like [`download_with_progress_checked`], also surfacing the `Verifying` phase
+/// before finalizing the checksum check.
+pub fn download_with_phase_checked(
+    url: &str,
+    dest: &Path,
+    expected_sha256: &str,
+    mut on_phase: impl FnMut(DownloadPhase) -> bool,
+) -> Result<(), SuramakError> {
     let part_path = part_path(dest);
 
-    if dest.exists() {
-        info!("already exists: {}", dest.display());
-        return Ok(());
+    if dest.is_file() {
+        match verify_sha256(dest, expected_sha256) {
+            Ok(()) => {
+                info!("already exists and verified: {}", dest.display());
+                return Ok(());
+            }
+            Err(err) => {
+                warn!(
+                    "existing {} failed sha256 verification ({err}) — removing and re-downloading",
+                    dest.display()
+                );
+                let _ = std::fs::remove_file(dest);
+            }
+        }
     }
 
     let existing_bytes = if part_path.exists() {
@@ -56,13 +88,17 @@ pub fn download_with_progress_checked(
     } else {
         0
     };
-    if !on_progress(existing_bytes) {
+    if !on_phase(DownloadPhase::Downloading {
+        written: existing_bytes,
+    }) {
         return Err(SuramakError::Cancelled);
     }
 
     let client = reqwest::blocking::Client::builder()
         .https_only(false)
         .use_rustls_tls()
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .tcp_keepalive(std::time::Duration::from_secs(20))
         .build()?;
 
     let mut req = client.get(url);
@@ -70,15 +106,8 @@ pub fn download_with_progress_checked(
         req = req.header("Range", format!("bytes={existing_bytes}-"));
     }
 
-    let mut resp = req.send()?;
+    let resp = req.send()?;
     let status = resp.status();
-    // A server either honours the Range (206: body starts at `existing_bytes`)
-    // or it doesn't. Both non-206 answers poison the append below: a 200 body
-    // appended to the existing bytes corrupts the file (double data), and a
-    // stale `.part` that is already complete-sized gets HTTP 416 on every
-    // retry, locking the user out of the download forever. So: resume ONLY on a
-    // real 206; on 416 drop the stale part (the next attempt starts clean);
-    // on 200 restart from byte 0.
     let resuming = existing_bytes > 0 && status.as_u16() == 206;
     if existing_bytes > 0 && !resuming {
         if status.as_u16() == 416 {
@@ -86,21 +115,14 @@ pub fn download_with_progress_checked(
             warn!(
                 "the server refused the resume range (HTTP 416) — removed the stale partial download; returning the error so the next attempt starts from scratch"
             );
-            // RETURN — audit pass 2 (SUR2-NEW-01): without this, execution fell
-            // through to opening .part and streaming the 416 error body (an HTML
-            // page) into it, failing only later at the sha256 check with a
-            // misleading message. The removal already happened above, so a fresh
-            // start is guaranteed; this return just reports the real cause.
             return Err(SuramakError::Http(resp.error_for_status().unwrap_err()));
         } else if !status.is_success() {
             return Err(SuramakError::Http(resp.error_for_status().unwrap_err()));
         } else {
-            // 200: the server ignored the Range header — the body is the full
-            // file, so discard the partial bytes and write from zero.
             debug!(
                 "the server ignored the Range header (HTTP 200) — restarting the download from byte 0"
             );
-            if !on_progress(0) {
+            if !on_phase(DownloadPhase::Downloading { written: 0 }) {
                 return Err(SuramakError::Cancelled);
             }
         }
@@ -127,26 +149,47 @@ pub fn download_with_progress_checked(
     };
 
     let base = if resuming { existing_bytes } else { 0 };
+    // Fresh transfers (base == 0) hash inline in a single pass with zero extra
+    // disk reads; resumed transfers verify the combined .part file from disk.
+    let mut inline_hasher = (!resuming).then(Sha256::new);
     let mut written = 0u64;
-    let mut buf = [0u8; 65536];
-    loop {
-        let n = resp.read(&mut buf)?;
-        if n == 0 {
-            break;
+    stream_with_idle_timeout(resp, std::time::Duration::from_secs(30), |chunk| {
+        if let Some(bytes) = chunk {
+            file.write_all(bytes)?;
+            if let Some(hasher) = inline_hasher.as_mut() {
+                hasher.update(bytes);
+            }
+            written += bytes.len() as u64;
         }
-        file.write_all(&buf[..n])?;
-        written += n as u64;
-        if !on_progress(base + written) {
-            // Keep the .part: the next attempt resumes from here.
+        if !on_phase(DownloadPhase::Downloading {
+            written: base + written,
+        }) {
             return Err(SuramakError::Cancelled);
         }
-    }
+        Ok(())
+    })?;
+    file.flush()?;
     drop(file);
 
-    // Verify checksum over the full file. A mismatch means the bytes on disk
-    // are corrupt (or the server misbehaved): keep nothing — a leftover .part
-    // would either fail verification again or 416 the next attempt.
-    if let Err(err) = verify_sha256(&part_path, expected_sha256) {
+    if !on_phase(DownloadPhase::Verifying) {
+        return Err(SuramakError::Cancelled);
+    }
+
+    let verify_result = match inline_hasher {
+        Some(hasher) => {
+            let actual = format!("{:x}", hasher.finalize());
+            if actual == expected_sha256 {
+                Ok(())
+            } else {
+                Err(SuramakError::ChecksumMismatch {
+                    expected: expected_sha256.to_string(),
+                    actual,
+                })
+            }
+        }
+        None => verify_sha256(&part_path, expected_sha256),
+    };
+    if let Err(err) = verify_result {
         let _ = std::fs::remove_file(&part_path);
         warn!("checksum mismatch — removed the partial download; the next attempt starts from scratch");
         return Err(err);
@@ -155,6 +198,62 @@ pub fn download_with_progress_checked(
     crate::fs_util::rename_with_retry(&part_path, dest)?;
     info!("download complete: {}", dest.display());
     Ok(())
+}
+
+/// Streams `reader` through a bounded channel so idle stalls time out after
+/// `idle_timeout` (preserving `.part` for resume, with NO total transfer cap)
+/// and cancellation is observed within 250 ms even on a blackholed socket.
+pub(crate) fn stream_with_idle_timeout<R: Read + Send + 'static>(
+    mut reader: R,
+    idle_timeout: std::time::Duration,
+    mut on_event: impl FnMut(Option<&[u8]>) -> Result<(), SuramakError>,
+) -> Result<(), SuramakError> {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<std::io::Result<Vec<u8>>>(2);
+    let _reader_thread = std::thread::Builder::new()
+        .name("suramak-http-read".to_string())
+        .spawn(move || {
+            let mut buf = vec![0u8; 65536];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if tx.send(Ok(buf[..n].to_vec())).is_err() {
+                            break;
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(err) => {
+                        let _ = tx.send(Err(err));
+                        break;
+                    }
+                }
+            }
+        })?;
+
+    let poll_step = std::time::Duration::from_millis(250);
+    let mut last_byte_at = std::time::Instant::now();
+    loop {
+        match rx.recv_timeout(poll_step) {
+            Ok(Ok(chunk)) => {
+                last_byte_at = std::time::Instant::now();
+                on_event(Some(&chunk))?;
+            }
+            Ok(Err(err)) => return Err(SuramakError::Io(err)),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                on_event(None)?;
+                if last_byte_at.elapsed() >= idle_timeout {
+                    return Err(SuramakError::Io(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!(
+                            "download stalled for {}s without receiving data — partial file kept for resume",
+                            idle_timeout.as_secs()
+                        ),
+                    )));
+                }
+            }
+        }
+    }
 }
 
 /// Verifies sha256 of a file against an expected hex string.
@@ -341,7 +440,13 @@ pub fn install_file(
         }
     }
 
-    check_space(models_dir, size_bytes)?;
+    // Subtract bytes already written to `<file>.part` so resuming a 90%-complete
+    // model on tight storage is not refused by double-counting the `.part` file.
+    let existing_part_bytes = std::fs::metadata(part_path(&dest))
+        .map(|meta| meta.len())
+        .unwrap_or(0);
+    let remaining_bytes = size_bytes.saturating_sub(existing_part_bytes);
+    check_space(models_dir, remaining_bytes)?;
     download_with_progress_checked(url, &dest, expected_sha256, &mut on_progress)?;
 
     let actual = std::fs::metadata(&dest)?.len();
@@ -352,7 +457,6 @@ pub fn install_file(
             dest.display()
         )));
     }
-    verify_sha256(&dest, expected_sha256)?;
     Ok(())
 }
 

@@ -4,6 +4,7 @@
 pub mod android;
 // M30.5: portable library backup & cross-device migration archive (`.suramak-backup`).
 pub mod backup;
+pub mod cpu;
 pub mod decode;
 pub mod device;
 pub mod diagnostics;
@@ -41,7 +42,7 @@ pub mod updates;
 // M24A: the watched inbox (polling scanner, settle gate, sha256 dedupe).
 pub mod watch;
 
-pub use error::SuramakError;
+pub use error::{classify_job_error, JobErrorKind, SuramakError};
 // M22A: the journal stores absolute timestamps; the same re-export rule as the
 // id below — a caller of the store speaks in core's types, not a second
 // dependency edge.

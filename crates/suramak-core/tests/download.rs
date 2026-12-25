@@ -128,14 +128,29 @@ fn download_checksum_mismatch_returns_error() {
 
 #[test]
 fn download_skips_if_dest_exists() {
-    // No server needed — file already there.
+    // No server needed — verified file already there.
     let dir = tempfile::tempdir().unwrap();
     let dest = dir.path().join("exists.bin");
     std::fs::write(&dest, b"data").unwrap();
+    let hash = sha256_of(b"data");
 
     // Arbitrary URL that would fail if actually contacted.
-    download("http://127.0.0.1:1/nope", &dest, "any").unwrap();
-    // Should not error because dest already exists.
+    download("http://127.0.0.1:1/nope", &dest, &hash).unwrap();
+    // Should not error because verified dest already exists.
+}
+
+#[test]
+fn download_replaces_corrupt_existing_dest() {
+    let body = b"authentic-model-weights".to_vec();
+    let hash = sha256_of(&body);
+    let addr = spawn_file_server(body.clone());
+
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("corrupt.bin");
+    std::fs::write(&dest, b"tampered-or-truncated").unwrap();
+
+    download(&format!("http://{addr}/corrupt.bin"), &dest, &hash).unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), body);
 }
 
 #[test]

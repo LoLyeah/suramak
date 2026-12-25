@@ -108,12 +108,9 @@ pub enum AsrError {
     SpeechTranscriberUnsupported,
 }
 
-/// Decode thread count suggestion: physical parallelism, clamped to 2..=8.
+/// Decode thread count suggestion: physical/big-core sized via shared `suramak_core::cpu`.
 pub fn default_threads() -> i32 {
-    std::thread::available_parallelism()
-        .map(|n| n.get() as i32)
-        .unwrap_or(2)
-        .clamp(2, 8)
+    suramak_core::cpu::recommended_inference_threads() as i32
 }
 
 /// whisper.cpp's own system-info line, e.g.
@@ -679,8 +676,9 @@ impl ContextCache {
 
     /// Returns the cached context for `model_path`, loading it on first use.
     ///
-    /// `use_gpu` comes from the resolved engine ([`EngineId::use_gpu`]); the Core ML
-    /// encoder itself is not a context parameter (see the module docs).
+    /// Bounded to capacity 1: switching models or GPU/CPU mode evicts the
+    /// previous context BEFORE allocating the new one so RAM and VRAM never
+    /// accumulate across model switches.
     pub fn get_or_load(
         &mut self,
         model_path: &Path,
@@ -692,6 +690,7 @@ impl ContextCache {
         install_log_hooks();
         let key = (model_path.to_path_buf(), use_gpu);
         if !self.contexts.contains_key(&key) {
+            self.contexts.clear();
             let mut params = WhisperContextParameters::default();
             params.use_gpu(use_gpu);
             // On non-macOS Vulkan builds, validate the delay-loaded Vulkan
@@ -728,6 +727,16 @@ impl ContextCache {
             .expect("context was just inserted"))
     }
 
+    /// Evicts a specific `(model_path, use_gpu)` entry (e.g. failed Vulkan context).
+    pub fn evict(&mut self, model_path: &Path, use_gpu: bool) {
+        self.contexts.remove(&(model_path.to_path_buf(), use_gpu));
+    }
+
+    /// Evicts all loaded contexts immediately to free RAM/VRAM.
+    pub fn clear(&mut self) {
+        self.contexts.clear();
+    }
+
     /// Number of loaded contexts.
     pub fn len(&self) -> usize {
         self.contexts.len()
@@ -754,39 +763,33 @@ pub struct TranscribeOutcome {
     pub engine_used: EngineId,
     /// Non-fatal notes: engine downgrades, Core ML fallback, ignored requests.
     pub warnings: Vec<String>,
+    /// ISO language code auto-detected by whisper.cpp (e.g. `"en"`, `"id"`), if available.
+    pub detected_language: Option<String>,
 }
 
 /// User-data payload for the whisper.cpp progress callback.
 struct ProgressContext<'a> {
     on_progress: &'a mut dyn FnMut(u8),
+    abort_flag: &'a std::sync::atomic::AtomicBool,
+    panicked: bool,
 }
 
 /// User-data payload for the whisper.cpp new-segment callback (M22A).
-///
-/// The callback runs synchronously on the decoding thread inside `full()`, so a
-/// stack local of [`transcribe`] is alive for every invocation. It only reads
-/// the finalized segment out of the state and forwards it; it never touches the
-/// context, never allocates a store and never unwinds.
 struct SegmentContext<'a> {
     on_segment: &'a mut dyn FnMut(Segment),
     /// Absolute time of the first sample in the buffer (0 for a fresh run).
     offset_ms: i64,
     /// Index the first produced segment carries (0 for a fresh run).
     next_idx: u32,
+    abort_flag: &'a std::sync::atomic::AtomicBool,
+    panicked: bool,
 }
 
-/// C trampoline for `FullParams::set_new_segment_callback` (M22A).
-///
-/// whisper.cpp calls it after each segment is finalized, with `n_new` new
-/// segments since the previous call. Reading the segment here is what lets a
-/// long transcription checkpoint before `full()` returns — the difference
-/// between losing a lecture on an OS kill and losing at most ~5 s of it.
-///
-/// # Safety
-///
-/// `user_data` must point to a live [`SegmentContext`] for the whole duration of
-/// the `full()` call, and `state` must be the state that callback belongs to
-/// (whisper.cpp's contract). Both hold for the stack locals of [`transcribe`].
+struct AbortContext<'a> {
+    cancel: &'a CancelToken,
+    callback_panic: &'a std::sync::atomic::AtomicBool,
+}
+
 unsafe extern "C" fn segment_trampoline(
     _ctx: *mut whisper_context,
     state: *mut whisper_state,
@@ -797,38 +800,41 @@ unsafe extern "C" fn segment_trampoline(
         return;
     }
     let segment_ctx = &mut *(user_data as *mut SegmentContext<'_>);
-    let count = whisper_rs::whisper_rs_sys::whisper_full_n_segments_from_state(state);
-    let first = (count - n_new).max(0);
-    for index in first..count {
-        let text =
-            whisper_rs::whisper_rs_sys::whisper_full_get_segment_text_from_state(state, index);
-        if text.is_null() {
-            continue;
+    if segment_ctx.panicked {
+        return;
+    }
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let count = whisper_rs::whisper_rs_sys::whisper_full_n_segments_from_state(state);
+        let first = (count - n_new).max(0);
+        for index in first..count {
+            let text =
+                whisper_rs::whisper_rs_sys::whisper_full_get_segment_text_from_state(state, index);
+            if text.is_null() {
+                continue;
+            }
+            let text = CStr::from_ptr(text).to_string_lossy().trim().to_string();
+            let start_ms =
+                whisper_rs::whisper_rs_sys::whisper_full_get_segment_t0_from_state(state, index)
+                    * 10;
+            let end_ms =
+                whisper_rs::whisper_rs_sys::whisper_full_get_segment_t1_from_state(state, index)
+                    * 10;
+            (segment_ctx.on_segment)(Segment {
+                idx: segment_ctx.next_idx + index as u32,
+                start_ms: segment_ctx.offset_ms + start_ms,
+                end_ms: segment_ctx.offset_ms + end_ms,
+                text,
+            });
         }
-        // Lossy, exactly like the batch read below: whisper.cpp can emit
-        // non-UTF-8 token bytes for some languages, and a transcript that keeps
-        // going is better than one that fails at the end.
-        let text = CStr::from_ptr(text).to_string_lossy().trim().to_string();
-        let start_ms =
-            whisper_rs::whisper_rs_sys::whisper_full_get_segment_t0_from_state(state, index) * 10;
-        let end_ms =
-            whisper_rs::whisper_rs_sys::whisper_full_get_segment_t1_from_state(state, index) * 10;
-        (segment_ctx.on_segment)(Segment {
-            idx: segment_ctx.next_idx + index as u32,
-            start_ms: segment_ctx.offset_ms + start_ms,
-            end_ms: segment_ctx.offset_ms + end_ms,
-            text,
-        });
+    }));
+    if res.is_err() {
+        segment_ctx.panicked = true;
+        segment_ctx
+            .abort_flag
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
-/// C trampoline for `FullParams::set_progress_callback`.
-///
-/// # Safety
-///
-/// `user_data` must point to a live [`ProgressContext`] for the whole duration of the
-/// `full()` call. whisper.cpp invokes the callback synchronously on the decoding thread,
-/// so a stack local of [`transcribe`] satisfies this.
 unsafe extern "C" fn progress_trampoline(
     _ctx: *mut whisper_context,
     _state: *mut whisper_state,
@@ -838,31 +844,31 @@ unsafe extern "C" fn progress_trampoline(
     if user_data.is_null() {
         return;
     }
-    // SAFETY: caller guarantees `user_data` points to a live ProgressContext.
     let progress_ctx = &mut *(user_data as *mut ProgressContext<'_>);
+    if progress_ctx.panicked {
+        return;
+    }
     let pct = progress.clamp(0, 100) as u8;
-    (progress_ctx.on_progress)(pct);
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        (progress_ctx.on_progress)(pct);
+    }));
+    if res.is_err() {
+        progress_ctx.panicked = true;
+        progress_ctx
+            .abort_flag
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
-/// C trampoline for `FullParams::set_abort_callback` — the M9e cancel token's
-/// check point inside whisper's decoding loop.
-///
-/// whisper.cpp calls it between decoding chunks and aborts the run when it
-/// returns `true` (the engine's own designed abort path — the same mechanism
-/// whisper.cpp's server uses for client disconnects; the context is not torn).
-///
-/// # Safety
-///
-/// `user_data` must point to a live [`CancelToken`] for the whole duration of
-/// the `full()` call. whisper.cpp invokes the callback synchronously on the
-/// decoding thread, so a stack local of [`transcribe`] satisfies this.
 unsafe extern "C" fn abort_trampoline(user_data: *mut c_void) -> bool {
     if user_data.is_null() {
         return false;
     }
-    // SAFETY: caller guarantees `user_data` points to a live CancelToken.
-    let token = &*(user_data as *const CancelToken);
-    token.is_cancelled()
+    let abort_ctx = &*(user_data as *const AbortContext<'_>);
+    abort_ctx.cancel.is_cancelled()
+        || abort_ctx
+            .callback_panic
+            .load(std::sync::atomic::Ordering::SeqCst)
 }
 
 /// Runs whisper on 16 kHz mono [`suramak_core::pcm::PcmSlice`] audio and returns
@@ -942,10 +948,14 @@ pub fn transcribe(
     params.set_print_timestamps(false);
     params.set_token_timestamps(true);
 
+    let callback_panic = std::sync::atomic::AtomicBool::new(false);
+
     // Progress forwarding via the raw C callback + user-data pointer (PLAN §2).
     // `progress_ctx` lives on this stack frame for the whole `full()` call.
     let mut progress_ctx = ProgressContext {
         on_progress: &mut on_progress,
+        abort_flag: &callback_panic,
+        panicked: false,
     };
     // SAFETY: both pointers are valid for the duration of `state.full()` below; the
     // callback only reads the context and forwards the percentage.
@@ -963,6 +973,8 @@ pub fn transcribe(
         on_segment,
         offset_ms: from_ms,
         next_idx,
+        abort_flag: &callback_panic,
+        panicked: false,
     };
     unsafe {
         params.set_new_segment_callback(Some(segment_trampoline));
@@ -971,15 +983,13 @@ pub fn transcribe(
         );
     }
 
-    // M9e (P2-2): the cooperative cancel token rides whisper.cpp's own abort
-    // callback — checked inside the decoding loop, between chunks. `cancel`
-    // lives on the caller's stack for the whole call (the same lifetime rule as
-    // `progress_ctx` above); the callback only reads the atomic flag.
-    // SAFETY: `cancel` outlives `state.full()` (a borrow of the caller's
-    // parameter); the trampoline reads one atomic and never touches the state.
+    let abort_ctx = AbortContext {
+        cancel,
+        callback_panic: &callback_panic,
+    };
     unsafe {
         params.set_abort_callback(Some(abort_trampoline));
-        params.set_abort_callback_user_data(cancel as *const CancelToken as *mut c_void);
+        params.set_abort_callback_user_data(&abort_ctx as *const AbortContext<'_> as *mut c_void);
     }
 
     // M22A resume: `samples` is the job's whole 16 kHz mono audio and `from_ms`
@@ -1007,10 +1017,20 @@ pub fn transcribe(
     // compute graph); the honest answer is `Cancelled`, checked before the
     // error is interpreted. No segments are read either way — the partial
     // results are discarded here.
+    if callback_panic.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err(AsrError::Inference(
+            "whisper callback panicked inside FFI boundary".to_string(),
+        ));
+    }
     if cancel.is_cancelled() {
         return Err(AsrError::Cancelled);
     }
     full.map_err(|e| AsrError::Inference(e.to_string()))?;
+
+    let detected_language = {
+        let lang_id = state.full_lang_id_from_state();
+        whisper_rs::get_lang_str(lang_id).map(str::to_string)
+    };
 
     let n_segments = state.full_n_segments();
     if n_segments < 0 {
@@ -1066,6 +1086,7 @@ pub fn transcribe(
         words,
         engine_used,
         warnings,
+        detected_language,
     })
 }
 
@@ -1227,9 +1248,15 @@ impl WindowSession {
         params.set_print_realtime(false);
         params.set_print_timestamps(false);
 
-        let mut progress_ctx = ProgressContext { on_progress };
+        let callback_panic = std::sync::atomic::AtomicBool::new(false);
+
+        let mut progress_ctx = ProgressContext {
+            on_progress,
+            abort_flag: &callback_panic,
+            panicked: false,
+        };
         // SAFETY: both pointers are valid for the whole `state.full()` call
-        // below; the callback only reads the percentage.
+        // below; the callback only reads the percentage and catches any panic.
         unsafe {
             params.set_progress_callback(Some(progress_trampoline));
             params.set_progress_callback_user_data(
@@ -1241,9 +1268,11 @@ impl WindowSession {
             on_segment,
             offset_ms,
             next_idx,
+            abort_flag: &callback_panic,
+            panicked: false,
         };
         // SAFETY: `segment_ctx` lives on this frame for the whole call; the
-        // trampoline only reads the finalized segment.
+        // trampoline only reads the finalized segment and catches any panic.
         unsafe {
             params.set_new_segment_callback(Some(segment_trampoline));
             params.set_new_segment_callback_user_data(
@@ -1251,14 +1280,23 @@ impl WindowSession {
             );
         }
 
-        // SAFETY: `cancel` outlives the call (a borrow of the caller's token);
-        // the trampoline reads one atomic.
+        let abort_ctx = AbortContext {
+            cancel,
+            callback_panic: &callback_panic,
+        };
+        // SAFETY: `abort_ctx` outlives the call; the trampoline reads two atomics.
         unsafe {
             params.set_abort_callback(Some(abort_trampoline));
-            params.set_abort_callback_user_data(cancel as *const CancelToken as *mut c_void);
+            params
+                .set_abort_callback_user_data(&abort_ctx as *const AbortContext<'_> as *mut c_void);
         }
 
         let full = self.state.full(params, samples);
+        if callback_panic.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(AsrError::Inference(
+                "whisper callback panicked inside FFI boundary".to_string(),
+            ));
+        }
         if cancel.is_cancelled() {
             return Err(AsrError::Cancelled);
         }

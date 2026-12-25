@@ -750,15 +750,39 @@ pub fn repair_take(path: &Path) -> Result<StreamedWav, AsrError> {
 /// sample leaves a valid, empty WAV); [`finish`](Self::finish) pads the final
 /// resampler chunk, truncates to the exact input duration, and patches the
 /// sizes — the same tail `write_recording_wav` produces.
+/// Live telemetry snapshot for durable streaming-to-disk capture sessions.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct StreamingCaptureStats {
+    /// Total bytes written across all parts on disk so far (including WAV headers).
+    pub bytes_on_disk: u64,
+    /// Total 16 kHz mono frames committed so far.
+    pub frames_written: u64,
+    /// Current rolling 100 ms RMS level (0.0..=1.0).
+    pub rms: f32,
+    /// Peak absolute sample amplitude observed in the most recent pushed block.
+    pub peak: f32,
+}
+
+/// Streaming 16 kHz mono PCM16 WAV writer.
+///
+/// Resamples device-rate mono blocks incrementally with `rubato::FftFixedIn`,
+/// matching [`suramak_core::resample::to_16khz_mono`] sample-for-sample (including
+/// FFT group-delay compensation and tail flushing).
 pub struct StreamingWav {
     path: PathBuf,
     /// `None` when the device already records at 16 kHz (core's fast path).
     resampler: Option<FftFixedIn<f32>>,
+    out_buf: Vec<Vec<f32>>,
+    remaining_skip: usize,
     device_rate: u32,
     /// Mono device-rate samples not yet forming a full 1024-sample chunk.
     pending: Vec<f32>,
     /// Real (not padding) device-rate samples pushed so far.
     input_samples: u64,
+    /// Live rolling 100 ms RMS meter for desktop/Android streaming UI seams.
+    rolling_rms: crate::capture::RollingRms,
+    /// Most recent block peak amplitude (0.0..=1.0).
+    last_peak: f32,
     /// The 16 kHz tail: one part, or a rotating take.
     rotator: Option<PartRotator>,
 }
@@ -789,24 +813,31 @@ impl StreamingWav {
                 "the capture device reported a zero sample rate".to_string(),
             ));
         }
-        let resampler = if device_rate == TARGET_RATE {
-            None
+        let (resampler, out_buf, remaining_skip) = if device_rate == TARGET_RATE {
+            (None, Vec::new(), 0)
         } else {
-            Some(
+            let resampler =
                 FftFixedIn::<f32>::new(device_rate as usize, TARGET_RATE as usize, CHUNK, 2, 1)
                     .map_err(|err| {
                         AsrError::Capture(format!(
                             "could not start the {device_rate} Hz -> 16 kHz resampler: {err}"
                         ))
-                    })?,
-            )
+                    })?;
+            let delay = resampler.output_delay();
+            let out_buf = resampler.output_buffer_allocate(true);
+            (Some(resampler), out_buf, delay)
         };
+        let rms_window = ((u64::from(device_rate) * 100) / 1000).max(1) as usize;
         Ok(Self {
             path: path.to_path_buf(),
             resampler,
+            out_buf,
+            remaining_skip,
             device_rate,
             pending: Vec::with_capacity(CHUNK),
             input_samples: 0,
+            rolling_rms: crate::capture::RollingRms::new(rms_window),
+            last_peak: 0.0,
             rotator: Some(PartRotator::create(path, policy)?),
         })
     }
@@ -846,6 +877,14 @@ impl StreamingWav {
         if samples.is_empty() {
             return Ok(());
         }
+        self.rolling_rms.push_block(samples);
+        self.last_peak = samples.iter().fold(0.0f32, |peak, s| {
+            if s.is_finite() {
+                peak.max(s.abs())
+            } else {
+                peak
+            }
+        });
         self.input_samples += samples.len() as u64;
         if self.resampler.is_none() {
             // 16 kHz native: the data chunk is the input, sample for sample.
@@ -862,6 +901,25 @@ impl StreamingWav {
             }
         }
         Ok(())
+    }
+
+    /// Approximate total WAV bytes written across all parts on disk so far.
+    pub fn bytes_on_disk(&self) -> u64 {
+        let Some(rotator) = self.rotator.as_ref() else {
+            return 0;
+        };
+        let closed_bytes: u64 = rotator.parts.iter().map(|p| p.bytes).sum();
+        closed_bytes.saturating_add(WAV_HEADER_BYTES + rotator.frames.saturating_mul(2))
+    }
+
+    /// Live telemetry snapshot (`bytes_on_disk`, `frames_written`, `rms`, `peak`).
+    pub fn live_stats(&self) -> StreamingCaptureStats {
+        StreamingCaptureStats {
+            bytes_on_disk: self.bytes_on_disk(),
+            frames_written: self.frames_written(),
+            rms: self.rolling_rms.value(),
+            peak: self.last_peak,
+        }
     }
 
     /// Samples pushed (before resampling) so far.
@@ -882,13 +940,22 @@ impl StreamingWav {
     /// to the input's exact 16 kHz duration, patches every header and syncs.
     /// A multi-part take lands as `Part N of M`.
     pub fn finish(mut self) -> Result<StreamedWav, AsrError> {
-        if self.resampler.is_some() && !self.pending.is_empty() {
-            // The desktop path pads the last chunk with zeros too
-            // (`to_16khz_mono`), so this is the same tail, not an approximation.
-            self.pending.resize(CHUNK, 0.0);
-            self.process_chunk()?;
-        }
         let expected = self.expected_frames();
+        if self.resampler.is_some() {
+            if !self.pending.is_empty() {
+                self.pending.resize(CHUNK, 0.0);
+                self.process_chunk()?;
+            }
+            while self.frames_written() < expected {
+                let before = self.frames_written();
+                self.pending.clear();
+                self.pending.resize(CHUNK, 0.0);
+                self.process_chunk()?;
+                if self.frames_written() == before && self.remaining_skip == 0 {
+                    break;
+                }
+            }
+        }
         let mut rotator = self
             .rotator
             .take()
@@ -919,24 +986,36 @@ impl StreamingWav {
             as u64
     }
 
-    /// Resamples the full 1024-sample `pending` chunk and appends the result.
+    /// Resamples the full 1024-sample `pending` chunk and appends the result,
+    /// stripping the resampler's initial FFT group delay to match `to_16khz_mono`.
     fn process_chunk(&mut self) -> Result<(), AsrError> {
-        let resampler = self
-            .resampler
-            .as_mut()
-            .expect("process_chunk is only called with a resampler");
-        let chunk = std::mem::take(&mut self.pending);
-        debug_assert_eq!(chunk.len(), CHUNK);
-        let output = resampler.process(&[chunk], None).map_err(|err| {
-            AsrError::Capture(format!("the 16 kHz resampler failed mid-recording: {err}"))
-        })?;
-        if let Some(samples) = output.first() {
+        debug_assert_eq!(self.pending.len(), CHUNK);
+        let written = {
+            let resampler = self
+                .resampler
+                .as_mut()
+                .expect("process_chunk is only called with a resampler");
+            let (_, written) = resampler
+                .process_into_buffer(&[self.pending.as_slice()], &mut self.out_buf, None)
+                .map_err(|err| {
+                    AsrError::Capture(format!("the 16 kHz resampler failed mid-recording: {err}"))
+                })?;
+            written
+        };
+        self.pending.clear();
+        if self.remaining_skip >= written {
+            self.remaining_skip -= written;
+            return Ok(());
+        }
+        let start = self.remaining_skip;
+        self.remaining_skip = 0;
+        let samples = &self.out_buf[0][start..written];
+        if !samples.is_empty() {
             self.rotator
                 .as_mut()
                 .expect("the rotator is open until finish")
                 .write(samples)?;
         }
-        self.pending = Vec::with_capacity(CHUNK);
         Ok(())
     }
 }
@@ -1747,6 +1826,30 @@ mod rotation_tests {
             let decoded = suramak_core::decode::decode_file(&part.path).unwrap();
             assert_eq!(decoded.samples.len() as u64, part.frames);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn streaming_wav_live_stats_tracks_bytes_rms_and_peak() {
+        let dir = root("live-stats");
+        let path = dir.join("live.wav");
+        let mut stream = StreamingWav::create(&path, 48_000).unwrap();
+        let initial = stream.live_stats();
+        assert_eq!(initial.bytes_on_disk, 44);
+        assert_eq!(initial.frames_written, 0);
+        assert_eq!(initial.rms, 0.0);
+
+        let block: Vec<f32> = (0..4_800)
+            .map(|i| 0.5 * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 48_000.0).sin())
+            .collect();
+        stream.push(&block).unwrap();
+        let live = stream.live_stats();
+        assert!(live.bytes_on_disk > 44, "expected written audio bytes");
+        assert!(live.frames_written > 0);
+        assert!(live.rms > 0.2 && live.rms < 0.5, "rms={}", live.rms);
+        assert!(live.peak > 0.45 && live.peak <= 0.51, "peak={}", live.peak);
+
+        let _ = stream.finish().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

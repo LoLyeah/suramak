@@ -222,7 +222,13 @@ struct DecoderSetup {
     rate: u32,
     channels: u16,
     declared_frames: Option<u64>,
+    /// True when `declared_frames` is an estimate (e.g., CBR/VBR MP3 without an
+    /// exact Xing/Info frame count) rather than a container-exact sample count.
+    duration_is_estimated: bool,
 }
+
+/// Maximum consecutive corrupt audio packets skipped before aborting decode.
+const MAX_CONSECUTIVE_DECODE_ERRORS: usize = 32;
 
 fn open_decoder(
     mss: MediaSourceStream,
@@ -278,9 +284,13 @@ fn open_decoder(
         .channels
         .map(|c| c.count() as u16)
         .unwrap_or(1);
-    // A container that knows its length (Ogg granule, WAV frames, MKV Duration)
-    // lets a cut-off file fail below instead of looking like a short recording.
     let declared_frames = track.codec_params.n_frames;
+    let duration_is_estimated = matches!(
+        track.codec_params.codec,
+        symphonia::core::codecs::CODEC_TYPE_MP1
+            | symphonia::core::codecs::CODEC_TYPE_MP2
+            | symphonia::core::codecs::CODEC_TYPE_MP3
+    );
 
     Ok(DecoderSetup {
         format,
@@ -289,6 +299,7 @@ fn open_decoder(
         rate,
         channels,
         declared_frames,
+        duration_is_estimated,
     })
 }
 
@@ -302,12 +313,12 @@ fn decode_stream_inner(
         return Err(SuramakError::Cancelled);
     }
     let mut setup = open_decoder(mss, hint, label)?;
-    let rate = setup.rate;
-    let channels = setup.channels;
     let declared_frames = setup.declared_frames;
+    let duration_is_estimated = setup.duration_is_estimated;
 
     let mut samples: Vec<f32> = Vec::new();
     let mut frames_decoded = 0u64;
+    let mut observed_spec: Option<(u32, u16)> = None;
 
     // Third-party demuxers can panic on malformed input (symphonia-format-mkv's
     // EBML reader does on a truncated Matroska cluster). The packet loop runs
@@ -315,11 +326,28 @@ fn decode_stream_inner(
     // abort. Panics from our own code are caught too — the alternative is a
     // crashed import for a file the user just shared.
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        run_packets(&mut setup, &mut frames_decoded, cancelled, &mut |buf| {
-            append_samples(&mut samples, buf);
+        run_packets(&mut setup, &mut frames_decoded, cancelled, &mut |chunk| {
+            match chunk {
+                PacketChunk::Audio(buf) => {
+                    let spec = buf.spec();
+                    let ch = spec.channels.count() as u16;
+                    if ch == 0 {
+                        return Ok(());
+                    }
+                    if observed_spec.is_none() {
+                        observed_spec = Some((spec.rate.max(1), ch));
+                    }
+                    append_samples(&mut samples, buf);
+                }
+                PacketChunk::Silence { frames, channels } => {
+                    let count = frames.saturating_mul(usize::from(channels.max(1)));
+                    samples.resize(samples.len().saturating_add(count), 0.0);
+                }
+            }
             Ok(())
         })
     }));
+    let (rate, channels) = observed_spec.unwrap_or((setup.rate, setup.channels));
     match outcome {
         Ok(Ok(())) => {}
         Ok(Err(err)) => return Err(err),
@@ -327,7 +355,13 @@ fn decode_stream_inner(
             // If the container declared a length and the panic happened with
             // most of it missing, "truncated" is the honest diagnosis; the
             // panic is just how this demuxer reports the missing bytes.
-            if let Some(err) = truncation_error(label, declared_frames, frames_decoded, rate) {
+            if let Some(err) = truncation_error(
+                label,
+                declared_frames,
+                frames_decoded,
+                rate,
+                duration_is_estimated,
+            ) {
                 return Err(err);
             }
             return Err(SuramakError::DecoderPanic {
@@ -344,7 +378,13 @@ fn decode_stream_inner(
     // Truncation: a declared length minus a 100 ms codec-delay/padding tolerance
     // is the floor a complete file must reach. Short files fail with a named,
     // actionable error instead of silently importing half a voice note.
-    if let Some(err) = truncation_error(label, declared_frames, frames_decoded, rate) {
+    if let Some(err) = truncation_error(
+        label,
+        declared_frames,
+        frames_decoded,
+        rate,
+        duration_is_estimated,
+    ) {
         return Err(err);
     }
 
@@ -355,15 +395,29 @@ fn decode_stream_inner(
     })
 }
 
+enum PacketChunk<'a> {
+    Audio(&'a AudioBufferRef<'a>),
+    Silence { frames: usize, channels: u16 },
+}
+
 /// The packet loop, factored out so callers can wrap it in `catch_unwind` (the
 /// decoder is foreign code) and choose where decoded frames go: the in-memory
 /// [`AudioBuffer`] or the streaming 16 kHz writer.
+///
+/// Bounded corrupt packets (`Error::DecodeError`, up to
+/// [`MAX_CONSECUTIVE_DECODE_ERRORS`] in a row) are skipped with equivalent
+/// silence insertion so a single damaged MP3/AAC frame never aborts a long file.
 fn run_packets(
     setup: &mut DecoderSetup,
     frames_decoded: &mut u64,
     cancelled: &dyn Fn() -> bool,
-    sink: &mut dyn FnMut(&AudioBufferRef<'_>) -> Result<(), SuramakError>,
+    sink: &mut dyn FnMut(PacketChunk<'_>) -> Result<(), SuramakError>,
 ) -> Result<(), SuramakError> {
+    let mut consecutive_decode_errors = 0usize;
+    let mut total_skipped_packets = 0usize;
+    let mut last_frame_size: usize = 0;
+    let mut last_channels: u16 = setup.channels.max(1);
+
     loop {
         // Cooperative cancellation: one check per demuxed packet (M15.2).
         if cancelled() {
@@ -387,28 +441,94 @@ fn run_packets(
             continue;
         }
 
-        let decoded = setup.decoder.decode(&packet)?;
-        *frames_decoded += decoded.frames() as u64;
-        sink(&decoded)?;
+        let decoded = match setup.decoder.decode(&packet) {
+            Ok(buf) => {
+                consecutive_decode_errors = 0;
+                buf
+            }
+            Err(symphonia::core::errors::Error::DecodeError(reason)) => {
+                consecutive_decode_errors += 1;
+                total_skipped_packets += 1;
+                if consecutive_decode_errors > MAX_CONSECUTIVE_DECODE_ERRORS {
+                    return Err(SuramakError::Symphonia(
+                        symphonia::core::errors::Error::DecodeError(reason),
+                    ));
+                }
+                let silence_frames = if packet.dur() > 0 {
+                    usize::try_from(packet.dur()).unwrap_or(last_frame_size)
+                } else {
+                    last_frame_size
+                };
+                if silence_frames > 0 {
+                    *frames_decoded += silence_frames as u64;
+                    sink(PacketChunk::Silence {
+                        frames: silence_frames,
+                        channels: last_channels,
+                    })?;
+                }
+                tracing::warn!(
+                    skipped = total_skipped_packets,
+                    consecutive = consecutive_decode_errors,
+                    reason,
+                    "skipping corrupt audio packet with silence placeholder"
+                );
+                continue;
+            }
+            Err(err) => return Err(SuramakError::Symphonia(err)),
+        };
+
+        let ch = decoded.spec().channels.count() as u16;
+        if ch == 0 {
+            continue;
+        }
+        last_channels = ch;
+        let frames = decoded.frames();
+        if frames > 0 {
+            last_frame_size = frames;
+        }
+        *frames_decoded += frames as u64;
+        sink(PacketChunk::Audio(&decoded))?;
+    }
+    if total_skipped_packets > 0 {
+        tracing::warn!(
+            total_skipped_packets,
+            "completed audio decode after skipping corrupt packet(s)"
+        );
     }
     Ok(())
 }
 
 /// The named truncation error when fewer frames than the container declared were
 /// decoded (100 ms tolerance for codec delay/padding), else `None`.
+///
+/// For estimated-duration formats (CBR/VBR MP3 without an exact Xing/Info sample
+/// count), a clean EOF is accepted as complete even when Symphonia's byte-rate
+/// estimate drifts from the decoded frame count (avoiding false truncation on
+/// valid 60/90-minute CBR MP3s), logging a warning on large discrepancies.
 fn truncation_error(
     label: &InputLabel,
     declared_frames: Option<u64>,
     frames_decoded: u64,
     rate: u32,
+    duration_is_estimated: bool,
 ) -> Option<SuramakError> {
     let expected = declared_frames.filter(|frames| *frames > 0)?;
+    let rate = rate.max(1);
     let tolerance = u64::from(rate) / 10;
     if frames_decoded.saturating_add(tolerance) >= expected {
         return None;
     }
     let got_s = frames_decoded as f64 / f64::from(rate);
     let want_s = expected as f64 / f64::from(rate);
+    if duration_is_estimated {
+        tracing::warn!(
+            file = %label.name,
+            decoded_s = got_s,
+            estimated_s = want_s,
+            "MP3 estimated duration differed from decoded frames; accepting clean EOF"
+        );
+        return None;
+    }
     Some(SuramakError::Truncated {
         name: label.name.clone(),
         detail: format!("decoded {got_s:.2} s of a declared {want_s:.2} s"),
@@ -610,19 +730,22 @@ macro_rules! append_frames {
         let convert = $conv;
         let n_frames = b.frames();
         let n_ch = b.spec().channels.count();
-        if $mono && n_ch != 1 {
+        if n_ch == 0 || n_frames == 0 {
+        } else if $mono && n_ch != 1 {
             let inv = 1.0f32 / n_ch as f32;
             for i in 0..n_frames {
                 let mut sum = 0.0f32;
                 for ch in 0..n_ch {
                     sum += convert(b.chan(ch)[i]);
                 }
-                out.push(sum * inv);
+                let sample = sum * inv;
+                out.push(if sample.is_finite() { sample } else { 0.0 });
             }
         } else {
             for i in 0..n_frames {
                 for ch in 0..n_ch {
-                    out.push(convert(b.chan(ch)[i]));
+                    let sample = convert(b.chan(ch)[i]);
+                    out.push(if sample.is_finite() { sample } else { 0.0 });
                 }
             }
         }
@@ -833,17 +956,15 @@ fn decode_to_pcm_inner(
         hint.with_extension(ext);
     }
     let mut setup = open_decoder(mss, hint, label)?;
-    let rate = setup.rate;
+    let initial_rate = setup.rate;
     let declared_frames = setup.declared_frames;
+    let duration_is_estimated = setup.duration_is_estimated;
 
-    // Disk preflight before the temp file exists: `duration × 64 000 + 100 MB`.
-    // A container that declares its frame count answers exactly; one that does
-    // not falls back to the header probe, and an unknowable duration is charged
-    // the fixed headroom only (never an invented length).
+    // Disk preflight before the temp file exists: `duration × 64 000 + 100 MB`
+    // without reopening `input` redundantly.
     let duration_ms = declared_frames
         .filter(|frames| *frames > 0)
-        .map(|frames| frames.saturating_mul(1000) / u64::from(rate.max(1)))
-        .or_else(|| probe_duration_ms(input));
+        .map(|frames| frames.saturating_mul(1000) / u64::from(initial_rate.max(1)));
     let needed = pcm::temp_space_needed(duration_ms);
     let out_dir = out_path
         .parent()
@@ -855,17 +976,27 @@ fn decode_to_pcm_inner(
     // a decoder error, a resampler error and a panic all unwind through the
     // guard. Only the successful `PcmSlice::open_temp` disarms it.
     let mut guard = TempPcmGuard::new(out_path.to_path_buf());
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(out_path)?;
-    let mut writer = Pcm16kWriter::new(file, rate)?;
+    let mut open_opts = std::fs::OpenOptions::new();
+    open_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.mode(0o600);
+    }
+    let file = open_opts.open(out_path)?;
+    let mut writer = Pcm16kWriter::new(file, initial_rate)?;
 
     let mut frames_decoded = 0u64;
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        run_packets(&mut setup, &mut frames_decoded, cancelled, &mut |buf| {
-            writer.push(buf)
-        })
+        run_packets(
+            &mut setup,
+            &mut frames_decoded,
+            cancelled,
+            &mut |chunk| match chunk {
+                PacketChunk::Audio(buf) => writer.push(buf),
+                PacketChunk::Silence { frames, .. } => writer.push_silence(frames),
+            },
+        )
     }));
     match outcome {
         Ok(Ok(())) => {}
@@ -878,10 +1009,17 @@ fn decode_to_pcm_inner(
         }
     }
 
+    let rate = writer.rate;
     if frames_decoded == 0 {
         return Err(SuramakError::NoAudioData);
     }
-    if let Some(err) = truncation_error(label, declared_frames, frames_decoded, rate) {
+    if let Some(err) = truncation_error(
+        label,
+        declared_frames,
+        frames_decoded,
+        rate,
+        duration_is_estimated,
+    ) {
         return Err(err);
     }
     writer.finish()?;
@@ -933,42 +1071,79 @@ struct Pcm16kWriter {
     pending: Vec<f32>,
     chunk: Vec<f32>,
     resampler: Option<FftFixedIn<f32>>,
+    out_buf: Vec<Vec<f32>>,
+    remaining_skip: usize,
     rate: u32,
+    spec_initialized: bool,
     mono_frames: u64,
     written_samples: u64,
 }
 
 impl Pcm16kWriter {
     fn new(file: std::fs::File, rate: u32) -> Result<Self, SuramakError> {
-        let resampler = if rate == TARGET_RATE {
-            None
-        } else {
-            Some(
-                FftFixedIn::<f32>::new(
-                    rate as usize,
-                    TARGET_RATE as usize,
-                    STREAM_CHUNK_SAMPLES,
-                    2,
-                    1,
-                )
-                .map_err(|e| SuramakError::ResamplerInit(format!("resampler init: {e}")))?,
-            )
-        };
-        Ok(Self {
+        let mut writer = Self {
             file,
             bytes: Vec::with_capacity(STREAM_BYTE_BUFFER),
             pending: Vec::with_capacity(STREAM_CHUNK_SAMPLES * 2),
             chunk: vec![0.0; STREAM_CHUNK_SAMPLES],
-            resampler,
+            resampler: None,
+            out_buf: Vec::new(),
+            remaining_skip: 0,
             rate,
+            spec_initialized: false,
             mono_frames: 0,
             written_samples: 0,
-        })
+        };
+        writer.configure_rate(rate)?;
+        Ok(writer)
+    }
+
+    fn configure_rate(&mut self, rate: u32) -> Result<(), SuramakError> {
+        self.rate = rate.max(1);
+        if self.rate == TARGET_RATE {
+            self.resampler = None;
+            self.out_buf.clear();
+            self.remaining_skip = 0;
+        } else {
+            let resampler = FftFixedIn::<f32>::new(
+                self.rate as usize,
+                TARGET_RATE as usize,
+                STREAM_CHUNK_SAMPLES,
+                2,
+                1,
+            )
+            .map_err(|e| SuramakError::ResamplerInit(format!("resampler init: {e}")))?;
+            self.remaining_skip = resampler.output_delay();
+            self.out_buf = resampler.output_buffer_allocate(true);
+            self.resampler = Some(resampler);
+        }
+        Ok(())
     }
 
     fn push(&mut self, buf: &AudioBufferRef<'_>) -> Result<(), SuramakError> {
+        if !self.spec_initialized {
+            self.spec_initialized = true;
+            let actual_rate = buf.spec().rate;
+            if actual_rate > 0 && actual_rate != self.rate && self.mono_frames == 0 {
+                self.configure_rate(actual_rate)?;
+            }
+        }
         self.mono_frames += buf.frames() as u64;
         append_mono(&mut self.pending, buf);
+        self.drain_pending()
+    }
+
+    fn push_silence(&mut self, frames: usize) -> Result<(), SuramakError> {
+        if frames == 0 {
+            return Ok(());
+        }
+        self.mono_frames += frames as u64;
+        self.pending
+            .resize(self.pending.len().saturating_add(frames), 0.0);
+        self.drain_pending()
+    }
+
+    fn drain_pending(&mut self) -> Result<(), SuramakError> {
         if self.resampler.is_none() {
             return self.write_pending();
         }
@@ -976,14 +1151,28 @@ impl Pcm16kWriter {
             self.chunk
                 .copy_from_slice(&self.pending[..STREAM_CHUNK_SAMPLES]);
             self.pending.drain(..STREAM_CHUNK_SAMPLES);
-            let frames = self
-                .resampler
-                .as_mut()
-                .expect("resampler present")
-                .process(&[self.chunk.as_slice()], None)?;
-            self.write_samples(&frames[0])?;
+            self.process_chunk()?;
         }
         Ok(())
+    }
+
+    fn process_chunk(&mut self) -> Result<(), SuramakError> {
+        let written = {
+            let resampler = self.resampler.as_mut().expect("resampler present");
+            let (_, written) =
+                resampler.process_into_buffer(&[self.chunk.as_slice()], &mut self.out_buf, None)?;
+            written
+        };
+        if self.remaining_skip >= written {
+            self.remaining_skip -= written;
+            return Ok(());
+        }
+        let start = self.remaining_skip;
+        self.remaining_skip = 0;
+        let out_buf = std::mem::take(&mut self.out_buf);
+        let result = self.write_samples(&out_buf[0][start..written]);
+        self.out_buf = out_buf;
+        result
     }
 
     fn write_pending(&mut self) -> Result<(), SuramakError> {
@@ -995,20 +1184,26 @@ impl Pcm16kWriter {
     }
 
     fn finish(mut self) -> Result<(), SuramakError> {
-        if let Some(resampler) = self.resampler.as_mut() {
+        if self.resampler.is_some() {
             if !self.pending.is_empty() {
-                // The same padding `to_16khz_mono` applies to its last chunk.
-                self.pending.resize(STREAM_CHUNK_SAMPLES, 0.0);
-                let frames = resampler.process(&[self.pending.as_slice()], None)?;
-                self.write_samples(&frames[0])?;
+                let len = self.pending.len();
+                self.chunk[..len].copy_from_slice(&self.pending);
+                self.chunk[len..].fill(0.0);
+                self.pending.clear();
+                self.process_chunk()?;
             }
-            self.flush_bytes()?;
-            // rubato's FFT latency can leave a clip a few frames short of the
-            // ideal length; the in-memory path truncates to the ideal, never
-            // pads to it. `min` reproduces both directions exactly.
             let expected = ((self.mono_frames as f64 * f64::from(TARGET_RATE))
                 / f64::from(self.rate))
             .round() as u64;
+            self.chunk.fill(0.0);
+            while self.written_samples < expected {
+                let before = self.written_samples;
+                self.process_chunk()?;
+                if self.written_samples == before && self.remaining_skip == 0 {
+                    break;
+                }
+            }
+            self.flush_bytes()?;
             let bytes = expected.min(self.written_samples) * 4;
             self.file.set_len(bytes)?;
         } else {
@@ -1021,10 +1216,31 @@ impl Pcm16kWriter {
 
     fn write_samples(&mut self, samples: &[f32]) -> Result<(), SuramakError> {
         self.written_samples += samples.len() as u64;
-        for sample in samples {
-            self.bytes.extend_from_slice(&sample.to_le_bytes());
-            if self.bytes.len() >= STREAM_BYTE_BUFFER {
-                self.flush_bytes()?;
+        #[cfg(target_endian = "little")]
+        {
+            let raw: &[u8] = bytemuck::cast_slice(samples);
+            let mut offset = 0usize;
+            while offset < raw.len() {
+                let space = STREAM_BYTE_BUFFER.saturating_sub(self.bytes.len());
+                if space == 0 {
+                    self.flush_bytes()?;
+                    continue;
+                }
+                let take = (raw.len() - offset).min(space);
+                self.bytes.extend_from_slice(&raw[offset..offset + take]);
+                offset += take;
+                if self.bytes.len() >= STREAM_BYTE_BUFFER {
+                    self.flush_bytes()?;
+                }
+            }
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            for sample in samples {
+                self.bytes.extend_from_slice(&sample.to_le_bytes());
+                if self.bytes.len() >= STREAM_BYTE_BUFFER {
+                    self.flush_bytes()?;
+                }
             }
         }
         Ok(())
@@ -1272,5 +1488,34 @@ mod tests {
         assert_eq!(ebml_vint(&[0x40, 0x01], 0), Some((1, 2, false)));
         assert_eq!(ebml_vint(&[0xFF], 0), Some((127, 1, true)));
         assert_eq!(ebml_vint(&[0x00], 0), None);
+    }
+
+    #[test]
+    fn estimated_mp3_duration_drift_does_not_falsely_reject_long_cbr_files() {
+        let label = InputLabel::new("lecture-90min.mp3");
+        let rate = 44_100u32;
+        let declared_90m = u64::from(rate) * 90 * 60;
+        let decoded_89m40s = u64::from(rate) * (89 * 60 + 40);
+        // Exact containers still reject a 20s shortfall as truncated.
+        assert!(matches!(
+            truncation_error(&label, Some(declared_90m), decoded_89m40s, rate, false),
+            Some(SuramakError::Truncated { .. })
+        ));
+        // Estimated MP3 headers accept a clean EOF without false truncation.
+        assert!(truncation_error(&label, Some(declared_90m), decoded_89m40s, rate, true).is_none());
+    }
+
+    #[test]
+    fn single_corrupt_mp3_frame_is_skipped_without_aborting_decode() {
+        let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/audio/en.mp3");
+        let mut bytes = std::fs::read(&fixture).expect("read en.mp3");
+        let mid = bytes.len() / 2;
+        for b in &mut bytes[mid..mid + 12] {
+            *b ^= 0xFF;
+        }
+        let buf = decode_bytes(bytes, Some("mp3")).expect("corrupt mid-frame should not abort");
+        assert!(!buf.samples.is_empty());
+        assert!(buf.samples.iter().all(|s| s.is_finite()));
     }
 }

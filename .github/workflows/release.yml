@@ -6,6 +6,12 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  # Match [profile.release-dist] in Cargo.toml (thin LTO, 1 codegen unit, symbol
+  # stripping) while preserving target/release/ paths for make-app.sh, suramak.iss,
+  # and scripts/android/build-apk.sh. Local `cargo build --release` stays fast.
+  CARGO_PROFILE_RELEASE_LTO: thin
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
+  CARGO_PROFILE_RELEASE_STRIP: symbols
 
 jobs:
   macos-app:

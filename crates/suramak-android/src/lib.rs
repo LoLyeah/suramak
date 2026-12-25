@@ -21,7 +21,22 @@
 
 use std::ffi::{c_char, CString};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
+
+static LIBRARY_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+/// Monotonic counter incremented whenever transcripts or pending recordings
+/// change in SQLite. Used by the Android shell to detect library mutations
+/// without polling SQLite every second while idle.
+pub fn library_generation() -> u64 {
+    LIBRARY_GENERATION.load(Ordering::Acquire)
+}
+
+/// Signals that the library or pending recordings table changed in SQLite.
+pub fn bump_library_generation() {
+    LIBRARY_GENERATION.fetch_add(1, Ordering::AcqRel);
+}
 
 pub mod compact_host;
 pub mod export_job;

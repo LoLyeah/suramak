@@ -125,18 +125,34 @@ impl Drop for OpusEnc {
     }
 }
 
-/// Computes the standard Ogg CRC-32 (polynomial `0x04c11db7`, MSB-first, init 0, no final xor).
-fn ogg_crc32(data: &[u8]) -> u32 {
-    let mut crc: u32 = 0;
-    for &byte in data {
-        crc ^= u32::from(byte) << 24;
-        for _ in 0..8 {
+const fn build_ogg_crc32_table() -> [u32; 256] {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = (i as u32) << 24;
+        let mut bit = 0;
+        while bit < 8 {
             if (crc & 0x8000_0000) != 0 {
                 crc = (crc << 1) ^ 0x04c1_1db7;
             } else {
                 crc <<= 1;
             }
+            bit += 1;
         }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+}
+
+const OGG_CRC32_TABLE: [u32; 256] = build_ogg_crc32_table();
+
+/// Computes the standard Ogg CRC-32 (polynomial `0x04c11db7`, MSB-first, init 0, no final xor).
+fn ogg_crc32(data: &[u8]) -> u32 {
+    let mut crc: u32 = 0;
+    for &byte in data {
+        let idx = ((crc >> 24) as u8 ^ byte) as usize;
+        crc = (crc << 8) ^ OGG_CRC32_TABLE[idx];
     }
     crc
 }
@@ -215,17 +231,29 @@ pub fn encode_pcm16_16khz_mono_to_opus(
     samples: &[i16],
     out_path: &Path,
 ) -> Result<u64, SuramakError> {
+    let mut cursor = 0usize;
+    encode_pcm16_stream_to_opus(out_path, |frame| {
+        if cursor >= samples.len() {
+            return Ok(0);
+        }
+        let take = (samples.len() - cursor).min(frame.len());
+        frame[..take].copy_from_slice(&samples[cursor..cursor + take]);
+        cursor += take;
+        Ok(take)
+    })
+}
+
+/// Streams 16 kHz mono PCM16 frames from `read_frame` into an RFC 7845 Ogg-Opus
+/// file atomically, using bounded (< 8 KiB) memory regardless of recording length.
+fn encode_pcm16_stream_to_opus(
+    out_path: &Path,
+    mut read_frame: impl FnMut(&mut [i16; FRAME_SAMPLES]) -> Result<usize, SuramakError>,
+) -> Result<u64, SuramakError> {
     let (mut encoder, lookahead_16k) = OpusEnc::new_16khz_mono_voip()?;
     let pre_skip_48k: u16 = (lookahead_16k.max(0) as u32)
         .saturating_mul(3)
         .min(u32::from(u16::MAX)) as u16;
-
-    // Pad with encoder lookahead so the final samples aren't truncated, and round
-    // up to a multiple of FRAME_SAMPLES (at least 1 frame).
-    let padded_len = (samples.len() + lookahead_16k.max(0) as usize).max(FRAME_SAMPLES);
-    let total_packets = padded_len.div_ceil(FRAME_SAMPLES);
-    let end_granule_48k = (u64::from(pre_skip_48k) + (samples.len() as u64).saturating_mul(3))
-        .min((total_packets as u64).saturating_mul(GRANULE_STEP_48K));
+    let lookahead_samples = lookahead_16k.max(0) as usize;
 
     let part_path = PathBuf::from(format!("{}.part", out_path.display()));
     let write_result = (|| -> Result<u64, SuramakError> {
@@ -255,40 +283,92 @@ pub fn encode_pcm16_16khz_mono_to_opus(
         tags.extend_from_slice(&0u32.to_le_bytes()); // 0 user comments
         ogg.write_page(0x00, 0, &[&tags])?;
 
-        // Audio pages.
+        // Audio pages — streamed one 20 ms frame (320 i16) at a time.
         let mut frame = [0i16; FRAME_SAMPLES];
         let mut pkt_buf = vec![0u8; MAX_PACKET_BYTES];
         let mut page_packets: Vec<Vec<u8>> = Vec::with_capacity(PACKETS_PER_PAGE);
         let mut page_segments: usize = 0;
+        let mut total_samples: u64 = 0;
+        let mut pkt_idx: u64 = 0;
+        let mut trailing_pad_in_last_frame: usize = 0;
 
-        for pkt_idx in 0..total_packets {
-            let start = pkt_idx * FRAME_SAMPLES;
-            if start < samples.len() {
-                let copy = (samples.len() - start).min(FRAME_SAMPLES);
-                frame[..copy].copy_from_slice(&samples[start..start + copy]);
-                if copy < FRAME_SAMPLES {
-                    frame[copy..].fill(0);
-                }
-            } else {
-                frame.fill(0);
-            }
-            let encoded_len = encoder.encode_frame(&frame, &mut pkt_buf)?;
+        let push_frame = |encoder: &mut OpusEnc,
+                          ogg: &mut OggWriter<BufWriter<File>>,
+                          frame: &[i16; FRAME_SAMPLES],
+                          pkt_buf: &mut [u8],
+                          page_packets: &mut Vec<Vec<u8>>,
+                          page_segments: &mut usize,
+                          pkt_idx: &mut u64|
+         -> Result<(), SuramakError> {
+            let encoded_len = encoder.encode_frame(frame, pkt_buf)?;
             let segs = lacing_segments(encoded_len);
             if !page_packets.is_empty()
-                && (page_packets.len() >= PACKETS_PER_PAGE || page_segments + segs > 255)
+                && (page_packets.len() >= PACKETS_PER_PAGE || *page_segments + segs > 255)
             {
                 let refs: Vec<&[u8]> = page_packets.iter().map(Vec::as_slice).collect();
-                ogg.write_page(
-                    0x00,
-                    (pkt_idx as u64).saturating_mul(GRANULE_STEP_48K),
-                    &refs,
-                )?;
+                ogg.write_page(0x00, pkt_idx.saturating_mul(GRANULE_STEP_48K), &refs)?;
                 page_packets.clear();
-                page_segments = 0;
+                *page_segments = 0;
             }
             page_packets.push(pkt_buf[..encoded_len].to_vec());
-            page_segments += segs;
+            *page_segments += segs;
+            *pkt_idx += 1;
+            Ok(())
+        };
+
+        loop {
+            let read = read_frame(&mut frame)?;
+            if read == 0 {
+                break;
+            }
+            total_samples = total_samples.saturating_add(read as u64);
+            if read < FRAME_SAMPLES {
+                frame[read..].fill(0);
+                trailing_pad_in_last_frame = FRAME_SAMPLES - read;
+                push_frame(
+                    &mut encoder,
+                    &mut ogg,
+                    &frame,
+                    &mut pkt_buf,
+                    &mut page_packets,
+                    &mut page_segments,
+                    &mut pkt_idx,
+                )?;
+                break;
+            }
+            push_frame(
+                &mut encoder,
+                &mut ogg,
+                &frame,
+                &mut pkt_buf,
+                &mut page_packets,
+                &mut page_segments,
+                &mut pkt_idx,
+            )?;
         }
+
+        // Flush remaining encoder lookahead (or emit at least one silent frame for empty input).
+        let remaining_lookahead = if pkt_idx == 0 {
+            lookahead_samples.max(FRAME_SAMPLES)
+        } else {
+            lookahead_samples.saturating_sub(trailing_pad_in_last_frame)
+        };
+        let extra_frames = remaining_lookahead.div_ceil(FRAME_SAMPLES);
+        frame.fill(0);
+        for _ in 0..extra_frames {
+            push_frame(
+                &mut encoder,
+                &mut ogg,
+                &frame,
+                &mut pkt_buf,
+                &mut page_packets,
+                &mut page_segments,
+                &mut pkt_idx,
+            )?;
+        }
+
+        let end_granule_48k = (u64::from(pre_skip_48k) + total_samples.saturating_mul(3))
+            .min(pkt_idx.saturating_mul(GRANULE_STEP_48K));
 
         if !page_packets.is_empty() {
             let refs: Vec<&[u8]> = page_packets.iter().map(Vec::as_slice).collect();
@@ -307,7 +387,7 @@ pub fn encode_pcm16_16khz_mono_to_opus(
         })?;
         drop(file);
 
-        fs::rename(&part_path, out_path).map_err(|err| {
+        crate::fs_util::rename_with_retry(&part_path, out_path).map_err(|err| {
             SuramakError::AudioEncode(format!(
                 "could not rename {} to {}: {err}",
                 part_path.display(),
@@ -330,6 +410,9 @@ pub fn encode_pcm16_16khz_mono_to_opus(
 
 /// Compresses a 16 kHz mono 16-bit PCM WAV file into a sibling `.opus` file and
 /// removes the original WAV only after the compressed file is verified on disk.
+///
+/// Streams 20 ms frames directly from a buffered reader so peak memory stays
+/// under a few kilobytes even on multi-hour recordings.
 pub fn compress_wav_to_opus(wav_path: &Path) -> Result<(PathBuf, u64), SuramakError> {
     let reader = hound::WavReader::open(wav_path).map_err(|err| {
         SuramakError::AudioEncode(format!("could not open WAV {}: {err}", wav_path.display()))
@@ -345,15 +428,28 @@ pub fn compress_wav_to_opus(wav_path: &Path) -> Result<(PathBuf, u64), SuramakEr
             spec.sample_rate, spec.channels, spec.bits_per_sample, spec.sample_format
         )));
     }
-    let samples: Vec<i16> = reader
-        .into_samples::<i16>()
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|err| {
-            SuramakError::AudioEncode(format!("could not read WAV {}: {err}", wav_path.display()))
-        })?;
-
+    let mut sample_iter = reader.into_samples::<i16>();
     let opus_path = wav_path.with_extension("opus");
-    let bytes = encode_pcm16_16khz_mono_to_opus(&samples, &opus_path)?;
+    let bytes = encode_pcm16_stream_to_opus(&opus_path, |frame| {
+        let mut count = 0usize;
+        while count < frame.len() {
+            match sample_iter.next() {
+                Some(Ok(sample)) => {
+                    frame[count] = sample;
+                    count += 1;
+                }
+                Some(Err(err)) => {
+                    return Err(SuramakError::AudioEncode(format!(
+                        "could not read WAV {}: {err}",
+                        wav_path.display()
+                    )));
+                }
+                None => break,
+            }
+        }
+        Ok(count)
+    })?;
+    drop(sample_iter);
     if bytes == 0 || !opus_path.is_file() {
         return Err(SuramakError::AudioEncode(format!(
             "compressed Opus file {} is missing or empty",
@@ -440,6 +536,55 @@ mod tests {
         assert!(
             (80..=300).contains(&duration_ms),
             "unexpected short decoded duration: {duration_ms} ms"
+        );
+    }
+
+    #[test]
+    fn ogg_crc32_lut_matches_bitwise_reference() {
+        fn bitwise_ref(data: &[u8]) -> u32 {
+            let mut crc: u32 = 0;
+            for &byte in data {
+                crc ^= u32::from(byte) << 24;
+                for _ in 0..8 {
+                    crc = if (crc & 0x8000_0000) != 0 {
+                        (crc << 1) ^ 0x04c1_1db7
+                    } else {
+                        crc << 1
+                    };
+                }
+            }
+            crc
+        }
+        for payload in [
+            b"".as_slice(),
+            b"OggS",
+            b"OpusHead\x01\x01\x38\x01\x80\x3e\x00\x00\x00\x00\x00",
+            b"The quick brown fox jumps over the lazy dog 1234567890",
+        ] {
+            assert_eq!(ogg_crc32(payload), bitwise_ref(payload));
+        }
+    }
+
+    #[test]
+    fn streaming_wav_encoder_matches_in_memory_slice_encoder_bit_for_bit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wav_path = dir.path().join("parity.wav");
+        let slice_opus = dir.path().join("slice.opus");
+        let sample_count = FRAME_SAMPLES * 7 + 113;
+        write_sine_wav(&wav_path, sample_count, 520.0);
+
+        let samples: Vec<i16> = hound::WavReader::open(&wav_path)
+            .expect("open")
+            .into_samples::<i16>()
+            .collect::<Result<Vec<_>, _>>()
+            .expect("read");
+        encode_pcm16_16khz_mono_to_opus(&samples, &slice_opus).expect("slice encode");
+        let (stream_opus, _) = compress_wav_to_opus(&wav_path).expect("stream encode");
+
+        assert_eq!(
+            fs::read(&slice_opus).expect("read slice opus"),
+            fs::read(&stream_opus).expect("read stream opus"),
+            "streaming WAV compression must be byte-identical to slice encoding"
         );
     }
 }

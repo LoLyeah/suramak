@@ -64,17 +64,6 @@ fn assert_speech_track(name: &str) {
     assert_speech_track_at(name, 16_000);
 }
 
-/// Asserts `name` fails with the actionable error and returns its message.
-fn assert_actionable_unsupported(name: &str) -> String {
-    let error = decode_file(&fixture(name))
-        .err()
-        .unwrap_or_else(|| panic!("{name}: expected an error"));
-    let SuramakError::UnsupportedFormat { .. } = &error else {
-        panic!("{name}: expected UnsupportedFormat, got {error:?}");
-    };
-    error.to_string()
-}
-
 #[test]
 fn mp4_aac_decodes_its_audio_track() {
     assert_speech_track("sample-en.mp4");
@@ -113,17 +102,9 @@ fn raw_opus_voice_note_decodes_its_audio_track() {
 }
 
 #[test]
-fn m4a_alac_is_rejected_with_a_conversion_hint() {
-    // A genuinely unsupported codec: the isomp4 reader demuxes the ALAC track
-    // (codec params filled from the `alac` atom) but this build has no ALAC
-    // decoder — the recipe must still be handed to the user.
-    let message = assert_actionable_unsupported("sample-en-alac.m4a");
-    assert!(message.contains("sample-en-alac.m4a"), "{message}");
-    assert!(message.contains("ALAC"), "{message}");
-    assert!(
-        message.contains(r#"ffmpeg -i "sample-en-alac.m4a" "sample-en-alac.mp4""#),
-        "{message}"
-    );
+fn m4a_alac_decodes_natively_with_alac_feature() {
+    // ALAC is now enabled natively via symphonia's `alac` feature.
+    assert_speech_track("sample-en-alac.m4a");
 }
 
 #[test]
@@ -145,19 +126,19 @@ fn a_garbage_webm_file_fails_with_the_same_actionable_error() {
 }
 
 #[test]
-fn a_file_ending_mid_marker_fails_with_the_actionable_error() {
+fn a_file_ending_mid_marker_fails_with_the_same_actionable_error() {
     // A marker candidate at the very end of the file makes the probe's scan run
-    // off the end (`IoError(UnexpectedEof)`, the real `.aiff` case) — the same
-    // actionable error as the no-reader case, not a raw "end of stream".
+    // off the end (`IoError(UnexpectedEof)`) — the same actionable error as the
+    // no-reader case, not a raw "end of stream".
     let dir = tempfile::tempdir().expect("tempdir");
-    let path = dir.path().join("clip.aiff");
-    std::fs::write(&path, b"FORM\0\0\0\0AIFF not really audio, ends in RIFF").expect("write");
+    let path = dir.path().join("clip.wma");
+    std::fs::write(&path, b"not really audio, ends in RIFF").expect("write");
     let error = decode_file(&path).expect_err("garbage must not decode");
     let message = error.to_string();
-    assert!(message.contains("cannot decode clip.aiff"), "{message}");
+    assert!(message.contains("cannot decode clip.wma"), "{message}");
     assert!(message.contains("format is not supported"), "{message}");
     assert!(
-        message.contains(r#"ffmpeg -i "clip.aiff" "clip.mp4""#),
+        message.contains(r#"ffmpeg -i "clip.wma" "clip.mp4""#),
         "{message}"
     );
     assert!(matches!(error, SuramakError::UnsupportedFormat { .. }));

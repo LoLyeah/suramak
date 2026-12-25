@@ -113,7 +113,7 @@ Local Polish (`Local model (offline)` in **Settings → Polish**, or `suramak-cl
 - **Rust** (`stable`, MSVC target `x86_64-pc-windows-msvc`)
 - **Visual Studio 2022, 2025, or 18 (2026) Build Tools** with the *Desktop development with C++* workload and Windows 10/11 SDK (`cl.exe`, `rc.exe`, `dumpbin.exe`)
 - **CMake** and **Ninja** (bundled with Visual Studio Build Tools, or installed separately)
-- **LLVM / `libclang.dll`** (required by `bindgen` if building optional `--features parakeet`; set `LIBCLANG_PATH` if not auto-detected)
+- **LLVM / `libclang.dll`** (required by `bindgen` for `whisper-rs-sys` when building `suramak-asr`, `suramak-cli`, `suramak-ui`, or optional `--features parakeet`; install LLVM or a `libclang` package and set `LIBCLANG_PATH` to the directory containing `libclang.dll` if not auto-detected)
 - **LunarG Vulkan SDK 1.3+** (optional — only required when building with `--features vulkan`; sets `VULKAN_SDK` and provides `glslc.exe` + `vulkan-1.lib`)
 
 ### Vulkan GPU acceleration (`--features vulkan`)

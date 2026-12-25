@@ -2209,6 +2209,7 @@ fn fail(shared: &Arc<Shared>, key: &str, reason: &str) {
                     None,
                     Some(reason),
                 );
+                crate::bump_library_generation();
             }
         }
     }
@@ -2315,6 +2316,7 @@ fn apply_event(shared: &Arc<Shared>, store: &mut Option<Store>, event: QueueEven
                             None,
                             Some(&reason),
                         );
+                        crate::bump_library_generation();
                     }
                 }
             }
@@ -2404,6 +2406,7 @@ fn finish(
     };
     match saved {
         Ok(()) => {
+            crate::bump_library_generation();
             let mut state = shared.state.lock().expect("job state lock");
             let segments = transcript.segments.len();
             if let Some(job) = state.job_mut(&key) {
@@ -2463,6 +2466,7 @@ fn finish(
                         None,
                         None,
                     );
+                    crate::bump_library_generation();
                     let keep_audio = shared
                         .dirs
                         .db_path

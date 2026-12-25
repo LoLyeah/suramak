@@ -14,6 +14,7 @@ import android.os.Bundle
 import android.os.ParcelFileDescriptor
 import android.os.PersistableBundle
 import android.os.PowerManager
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.os.BundleCompat
 import app.suramak.spike.R
@@ -243,7 +244,7 @@ class TranscriptionJobService : JobService() {
                     val buffer = ByteArray(COPY_CHUNK)
                     var written = 0L
                     var reported = 0L
-                    while (true) {
+                    while (!stopped) {
                         val read = input.read(buffer)
                         if (read <= 0) break
                         output.write(buffer, 0, read)
@@ -252,6 +253,9 @@ class TranscriptionJobService : JobService() {
                             reported = written
                             TranscribeBridge.progress(key, written)
                         }
+                    }
+                    if (stopped) {
+                        return false
                     }
                     // The bytes must be on disk before `import_done` verifies
                     // the size: the journal is the recovery contract.
@@ -336,11 +340,11 @@ class TranscriptionJobService : JobService() {
             val signal = "$key:$percent:${status.optString("current_phase")}"
             if (signal != lastSignal) {
                 lastSignal = signal
-                lastSignalAt = System.currentTimeMillis()
+                lastSignalAt = SystemClock.elapsedRealtime()
             } else if (lastSignalAt > 0) {
                 val phase = status.optString("current_phase")
                 val limit = if (phase == "copying") COPY_STALL_MS else JOB_STALL_MS
-                val idleFor = System.currentTimeMillis() - lastSignalAt
+                val idleFor = SystemClock.elapsedRealtime() - lastSignalAt
                 if (idleFor > limit) {
                     val stalled = key ?: status.optString("current_key")
                     val reason = "the job stopped responding in %s at %d%%".format(phase, percent)

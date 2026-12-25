@@ -43,6 +43,25 @@ object ModelsBridge {
     )
 
     /**
+     * Picks the best verified installed model for a transcription job using
+     * Rust's `suramak_core::models::model_file_state` and `Settings`.
+     */
+    fun chooseForJob(context: Context, language: String): JSONObject {
+        val report = DeviceMemory.read(context)
+        val modelsDir = java.io.File(context.filesDir, "models").absolutePath
+        return call(
+            JSONObject()
+                .put("op", "choose_for_job")
+                .put("models_dir", modelsDir)
+                .put("total_ram_bytes", report.totalBytes)
+                .put("available_ram_bytes", report.availableBytes)
+                .put("low_memory", report.lowMemory)
+                .put("arm64", report.arm64)
+                .put("language", language),
+        )
+    }
+
+    /**
      * Starts the install. The reply is `{ok:false, refused:"…"}` when the phone
      * cannot run the model or the disk cannot hold it — in both cases nothing
      * has been downloaded.

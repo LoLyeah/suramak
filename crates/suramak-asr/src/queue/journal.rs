@@ -109,6 +109,7 @@ impl DurableJob {
             source: self.source.clone(),
             model: self.model.clone(),
             language: self.language.clone(),
+            detected_language: None,
             audio_path: self.audio_path.clone(),
             segments,
         }

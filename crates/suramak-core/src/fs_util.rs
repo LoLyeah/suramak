@@ -28,6 +28,15 @@ pub fn rename_with_retry(from: &std::path::Path, to: &std::path::Path) -> std::i
 }
 
 #[cfg(any(windows, test))]
+fn is_transient_windows_lock_error(err: &io::Error) -> bool {
+    if err.kind() == ErrorKind::PermissionDenied {
+        return true;
+    }
+    // ERROR_ACCESS_DENIED (5), ERROR_SHARING_VIOLATION (32), ERROR_LOCK_VIOLATION (33).
+    matches!(err.raw_os_error(), Some(5 | 32 | 33))
+}
+
+#[cfg(any(windows, test))]
 fn retry_on_permission_denied(
     delays_ms: &[u64],
     mut op: impl FnMut() -> io::Result<()>,
@@ -35,7 +44,7 @@ fn retry_on_permission_denied(
     for &delay_ms in delays_ms {
         match op() {
             Ok(()) => return Ok(()),
-            Err(err) if err.kind() == ErrorKind::PermissionDenied => {
+            Err(err) if is_transient_windows_lock_error(&err) => {
                 std::thread::sleep(Duration::from_millis(delay_ms));
             }
             Err(err) => return Err(err),
@@ -150,6 +159,23 @@ mod tests {
         .expect_err("exhausted retries should return final error");
         assert_eq!(err.kind(), ErrorKind::PermissionDenied);
         assert_eq!(attempts, 3);
+    }
+
+    #[test]
+    fn retry_recovers_from_windows_sharing_and_lock_violations() {
+        for raw_code in [32, 33] {
+            let mut attempts = 0usize;
+            let result = retry_on_permission_denied(&[1, 1, 1], || {
+                attempts += 1;
+                if attempts < 3 {
+                    Err(io::Error::from_raw_os_error(raw_code))
+                } else {
+                    Ok(())
+                }
+            });
+            assert!(result.is_ok(), "raw os error {raw_code} should be retried");
+            assert_eq!(attempts, 3);
+        }
     }
 
     #[test]

@@ -182,9 +182,10 @@ fn opening_a_populated_v1_library_upgrades_it_in_place_without_losing_text() {
     // speaker edit stamp) → v11 (M24A's watched-files ledger) → v12 (M24B's
     // notes table) → v13 (M25C's session identity) → v14 (M26A's job attempt
     // counter) → v15 (M18.1's manual speaker directory) → v16 (M28's
-    // pending_recordings table): the upgrade walks the whole chain in one open.
+    // pending_recordings table) → v17 (detected_language + soft-delete
+    // deleted_at): the upgrade walks the whole chain in one open.
     assert_eq!(
-        SCHEMA_VERSION, 16,
+        SCHEMA_VERSION, 17,
         "a new migration must be recorded here and in the store's history — \
          this line is the one place that notices a forgotten bump"
     );

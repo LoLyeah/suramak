@@ -89,7 +89,7 @@ pub fn stage_check(cancel: &CancelToken) -> Result<(), AsrError> {
 ///    `{temp}/suramak_*.pcm32` and mapped by [`decode::decode_to_pcm16k_mono_cancellable`].
 ///
 /// Neither branch holds a full-file sample buffer in this process.
-fn prepare_samples(
+pub(crate) fn prepare_samples(
     input: &Path,
     prepared: Option<PcmSlice>,
     cancel: &CancelToken,
@@ -108,8 +108,6 @@ fn prepare_samples(
         cancel.is_cancelled()
     }) {
         Ok(samples) => samples,
-        // A cancel mid-decode is the job's terminal `Cancelled`, not a decode
-        // failure the queue would report as an error.
         Err(SuramakError::Cancelled) => return Err(AsrError::Cancelled),
         Err(err) => return Err(err.into()),
     };
@@ -122,6 +120,7 @@ fn transcript_for(
     input: &Path,
     model_id: String,
     lang: &LangMode,
+    detected_language: Option<String>,
     segments: Vec<Segment>,
 ) -> Transcript {
     let raw_title = input
@@ -136,14 +135,16 @@ fn transcript_for(
         LangMode::Auto => None,
         LangMode::Fixed(code) => Some(code.clone()),
     };
-    Transcript::new(
+    let mut transcript = Transcript::new(
         title.clone(),
         Source::File { name: title },
         model_id,
         language,
         Some(input.to_path_buf()),
         segments,
-    )
+    );
+    transcript.detected_language = detected_language;
+    transcript
 }
 
 /// M22A: the checkpoint stream handed to a pipeline run.
@@ -186,12 +187,42 @@ pub fn transcribe_file(
     cancel: &CancelToken,
     checkpoint: Option<CheckpointRun<'_>>,
     mut on_stage: impl FnMut(JobStage),
-    mut on_progress: impl FnMut(u8),
+    on_progress: impl FnMut(u8),
 ) -> Result<PipelineOutcome, AsrError> {
     on_stage(JobStage::Decoding);
     let samples = prepare_samples(input, prepared, cancel)?;
     on_stage(JobStage::Transcribing);
+    transcribe_samples(
+        ctx,
+        input,
+        model_path,
+        &samples,
+        lang,
+        initial_prompt,
+        n_threads,
+        plan,
+        cancel,
+        checkpoint,
+        on_progress,
+    )
+}
 
+/// Runs whisper on an already-prepared [`PcmSlice`] so worker GPU→CPU or
+/// Parakeet→Whisper fallbacks reuse the decoded audio without re-decoding.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn transcribe_samples(
+    ctx: &WhisperContext,
+    input: &Path,
+    model_path: &Path,
+    samples: &PcmSlice,
+    lang: &LangMode,
+    initial_prompt: Option<&str>,
+    n_threads: i32,
+    plan: &crate::engine::EngineDecision,
+    cancel: &CancelToken,
+    checkpoint: Option<CheckpointRun<'_>>,
+    mut on_progress: impl FnMut(u8),
+) -> Result<PipelineOutcome, AsrError> {
     let mut noop = |_: Segment| {};
     let (committed, from_ms, next_idx, stream): (Vec<Segment>, i64, u32, &mut dyn FnMut(Segment)) =
         match checkpoint {
@@ -205,35 +236,26 @@ pub fn transcribe_file(
         };
     let model_id = model_id_from_path(model_path);
 
-    // Everything is already committed (the crash landed after the last segment):
-    // there is no tail to feed the engine, and loading it would be pure waste.
-    // 16 samples/ms at 16 kHz; saturate so a corrupt 32-bit bound cannot wrap.
     let start_sample = usize::try_from(from_ms.max(0))
         .unwrap_or(usize::MAX)
         .saturating_mul(16);
     if from_ms > 0 && start_sample >= samples.len() {
         on_progress(100);
         return Ok(PipelineOutcome {
-            transcript: transcript_for(input, model_id, lang, committed),
+            transcript: transcript_for(input, model_id, lang, None, committed),
             words: Vec::new(),
             engine_used: plan.engine,
             warnings: plan.warning.iter().cloned().collect(),
         });
     }
 
-    // A prompt is a start-of-file hint. Repeating it on a mid-file resume invites
-    // the model to re-emit committed words, which is exactly the duplication the
-    // checkpoint contract forbids.
     let prompt = if from_ms > 0 { None } else { initial_prompt };
 
-    // M26C: a slice longer than the 15-minute window target is decoded as
-    // silence-aligned macro-windows; at or below it, the single call below is
-    // untouched (the byte-identical guarantee).
     if crate::macro_pipeline::applies(samples.len()) {
         let outcome = crate::macro_pipeline::transcribe_macro(
             ctx,
             model_path,
-            &samples,
+            samples,
             lang,
             prompt,
             n_threads,
@@ -255,7 +277,7 @@ pub fn transcribe_file(
             "a macro-window transcript must have a contiguous idx sequence"
         );
         return Ok(PipelineOutcome {
-            transcript: transcript_for(input, model_id, lang, segments),
+            transcript: transcript_for(input, model_id, lang, None, segments),
             words: outcome.words,
             engine_used: outcome.engine_used,
             warnings: outcome.warnings,
@@ -265,7 +287,7 @@ pub fn transcribe_file(
     let outcome = whisper::transcribe(
         ctx,
         model_path,
-        &samples,
+        samples,
         lang,
         prompt,
         n_threads,
@@ -287,7 +309,7 @@ pub fn transcribe_file(
         "a resumed transcript must have a contiguous idx sequence"
     );
     Ok(PipelineOutcome {
-        transcript: transcript_for(input, model_id, lang, segments),
+        transcript: transcript_for(input, model_id, lang, outcome.detected_language, segments),
         words: outcome.words,
         engine_used: outcome.engine_used,
         warnings: outcome.warnings,
@@ -326,7 +348,49 @@ pub fn transcribe_file_parakeet(
     let audio_ms = samples.len() as i64 * 1000 / 16_000;
     let (segments, words) = crate::parakeet::segments_and_words_from_result(&result, audio_ms);
     Ok(PipelineOutcome {
-        transcript: transcript_for(input, crate::parakeet::MODEL_ID.to_string(), lang, segments),
+        transcript: transcript_for(
+            input,
+            crate::parakeet::MODEL_ID.to_string(),
+            lang,
+            None,
+            segments,
+        ),
+        words,
+        engine_used: EngineId::Parakeet,
+        warnings,
+    })
+}
+
+/// Runs Parakeet on an already-prepared [`PcmSlice`] so worker fallbacks never
+/// re-decode the input file.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn transcribe_samples_parakeet(
+    recognizer: &mut crate::parakeet::ParakeetRecognizer,
+    input: &Path,
+    samples: &PcmSlice,
+    lang: &LangMode,
+    plan: &crate::engine::EngineDecision,
+    cancel: &CancelToken,
+    mut on_progress: impl FnMut(u8),
+) -> Result<PipelineOutcome, AsrError> {
+    let mut warnings = Vec::new();
+    if let Some(warning) = &plan.warning {
+        warnings.push(warning.clone());
+    }
+    on_progress(50);
+    let result = recognizer.transcribe(samples.as_slice(), 16_000)?;
+    stage_check(cancel)?;
+    on_progress(100);
+    let audio_ms = samples.len() as i64 * 1000 / 16_000;
+    let (segments, words) = crate::parakeet::segments_and_words_from_result(&result, audio_ms);
+    Ok(PipelineOutcome {
+        transcript: transcript_for(
+            input,
+            crate::parakeet::MODEL_ID.to_string(),
+            lang,
+            None,
+            segments,
+        ),
         words,
         engine_used: EngineId::Parakeet,
         warnings,
@@ -361,13 +425,17 @@ pub fn transcribe_file_speech_transcriber(
         warnings.push(warning.clone());
     }
     on_stage(JobStage::Decoding);
-    let samples = prepare_samples(input, prepared, cancel)?;
+    stage_check(cancel)?;
+    // SpeechTranscriber reads `input` directly: probe header duration in < 1 ms
+    // instead of decoding and FFT-resampling the entire audio file into `.pcm32`.
+    let probed_ms = prepared
+        .as_ref()
+        .map(|s| s.len() as i64 * 1000 / 16_000)
+        .or_else(|| decode::probe_duration_ms(input).map(|ms| ms as i64));
     on_stage(JobStage::Transcribing);
     on_progress(50);
     let code = match lang {
         LangMode::Fixed(code) => code.clone(),
-        // Routing never selects this engine for auto-detect (an Indonesian clip
-        // could otherwise reach it); this is the honest refusal if it ever did.
         LangMode::Auto => {
             return Err(AsrError::SpeechTranscriber(
                 "SpeechTranscriber needs a forced language (auto-detect stays whisper)".to_string(),
@@ -378,16 +446,30 @@ pub fn transcribe_file_speech_transcriber(
     let results = engine.transcribe(input)?;
     stage_check(cancel)?;
     on_progress(100);
-    let audio_ms = samples.len() as i64 * 1000 / 16_000;
+    let audio_ms = probed_ms.unwrap_or_else(|| {
+        results
+            .iter()
+            .filter_map(|r| {
+                r.spans
+                    .iter()
+                    .map(|s| s.end_s)
+                    .reduce(f64::max)
+                    .or_else(|| r.range_s.map(|(start, dur)| start + dur))
+            })
+            .filter(|secs| secs.is_finite() && *secs > 0.0)
+            .map(|secs| (secs * 1000.0).round() as i64)
+            .max()
+            .unwrap_or(0)
+    });
     let segments = crate::speech_transcriber::segments_from_results(&results, audio_ms);
     Ok(PipelineOutcome {
         transcript: transcript_for(
             input,
             crate::speech_transcriber::MODEL_ID.to_string(),
             lang,
+            None,
             segments,
         ),
-        // SpeechTranscriber exposes no per-token timing here.
         words: Vec::new(),
         engine_used: EngineId::SpeechTranscriber,
         warnings,

@@ -210,7 +210,10 @@ pub enum Platform {
 /// Linux/Android follow their per-platform packaging. This is the *product*
 /// fact, not whether a developer build happens to link a prebuilt copy.
 pub const fn ships_sherpa_dylibs(platform: Platform) -> bool {
-    matches!(platform, Platform::MacOs | Platform::Windows)
+    matches!(
+        platform,
+        Platform::MacOs | Platform::Windows | Platform::Linux
+    )
 }
 
 /// The running binary's platform.
@@ -275,7 +278,7 @@ pub fn availability(platform: Platform, linked: bool, models: &ModelCheck) -> Av
     if !ships_sherpa_dylibs(platform) {
         return Availability::Unavailable {
             reason: format!(
-                "the speech libraries are bundled in the macOS and Windows apps today; \
+                "the speech libraries are bundled in the macOS, Windows, and Linux apps today; \
                  {platform:?} follows when its packaging ships them"
             ),
         };
@@ -1517,7 +1520,7 @@ mod tests {
     #[test]
     fn every_platform_without_the_dylibs_reports_unavailable_and_names_why() {
         let ready = ModelCheck::Ready;
-        for platform in [Platform::MacOs, Platform::Windows] {
+        for platform in [Platform::MacOs, Platform::Windows, Platform::Linux] {
             assert_eq!(
                 availability(platform, true, &ready),
                 Availability::Ready,
@@ -1526,15 +1529,17 @@ mod tests {
         }
         // A platform whose packaging does not ship the dylibs is a designed
         // unavailable state — never a silently absent control.
-        for platform in [Platform::Linux, Platform::Android] {
-            let state = availability(platform, true, &ready);
-            assert!(!state.is_ready(), "{platform:?} must be unavailable");
-            assert!(
-                state.reason().unwrap().contains("macOS and Windows apps"),
-                "{platform:?}: {:?}",
-                state.reason()
-            );
-        }
+        let platform = Platform::Android;
+        let state = availability(platform, true, &ready);
+        assert!(!state.is_ready(), "{platform:?} must be unavailable");
+        assert!(
+            state
+                .reason()
+                .unwrap()
+                .contains("macOS, Windows, and Linux apps"),
+            "{platform:?}: {:?}",
+            state.reason()
+        );
         // A build that never linked sherpa says so first.
         assert!(availability(Platform::MacOs, false, &ready)
             .reason()

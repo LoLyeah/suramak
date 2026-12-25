@@ -176,7 +176,7 @@ pub const WAVEFORM_BARS: usize = 28;
 /// - **v16** — M28, additive only: `pending_recordings` for "record first,
 ///   transcribe later" takes (single or multi-part WAVs saved before
 ///   transcription runs).
-pub const SCHEMA_VERSION: i64 = 16;
+pub const SCHEMA_VERSION: i64 = 17;
 
 /// Lifecycle state for a saved, untranscribed recording (`pending_recordings`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -617,6 +617,7 @@ impl Store {
             std::fs::create_dir_all(parent)?;
         }
         let conn = Connection::open(path)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
         let store = Self { conn };
         store.init()?;
         Ok(store)
@@ -625,6 +626,7 @@ impl Store {
     /// Opens an in-memory database (for tests).
     pub fn open_in_memory() -> Result<Self, SuramakError> {
         let conn = Connection::open_in_memory()?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
         let store = Self { conn };
         store.init()?;
         Ok(store)
@@ -659,7 +661,10 @@ impl Store {
                  -- pre-v13 row (an ordinary single transcript).
                  session_id  TEXT,
                  part_index  INTEGER,
-                 part_count  INTEGER
+                 part_count  INTEGER,
+                 -- Schema v17: detected language on Auto runs + soft-delete undo timestamp.
+                 detected_language TEXT,
+                 deleted_at        TEXT
              );
              CREATE TABLE IF NOT EXISTS segments (
                  transcript_id TEXT    NOT NULL REFERENCES transcripts(id) ON DELETE CASCADE,
@@ -1007,6 +1012,9 @@ impl Store {
         if version < 16 {
             self.upgrade_to_v16()?;
         }
+        if version < 17 {
+            self.upgrade_to_v17()?;
+        }
         Ok(())
     }
 
@@ -1102,7 +1110,7 @@ impl Store {
         tx.execute(
             "INSERT INTO meta(key, value) VALUES ('schema_version', ?1)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![SCHEMA_VERSION.to_string()],
+            params!["4"],
         )?;
         tx.commit()?;
         Ok(())
@@ -1143,7 +1151,7 @@ impl Store {
         tx.execute(
             "INSERT INTO meta(key, value) VALUES ('schema_version', ?1)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![SCHEMA_VERSION.to_string()],
+            params!["5"],
         )?;
         tx.commit()?;
         Ok(())
@@ -1170,7 +1178,7 @@ impl Store {
         tx.execute(
             "INSERT INTO meta(key, value) VALUES ('schema_version', ?1)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![SCHEMA_VERSION.to_string()],
+            params!["6"],
         )?;
         tx.commit()?;
         Ok(())
@@ -1230,7 +1238,7 @@ impl Store {
         tx.execute(
             "INSERT INTO meta(key, value) VALUES ('schema_version', ?1)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![SCHEMA_VERSION.to_string()],
+            params!["7"],
         )?;
         tx.commit()?;
         Ok(())
@@ -1263,7 +1271,7 @@ impl Store {
         tx.execute(
             "INSERT INTO meta(key, value) VALUES ('schema_version', ?1)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![SCHEMA_VERSION.to_string()],
+            params!["8"],
         )?;
         tx.commit()?;
         Ok(())
@@ -1283,7 +1291,7 @@ impl Store {
         tx.execute(
             "INSERT INTO meta(key, value) VALUES ('schema_version', ?1)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![SCHEMA_VERSION.to_string()],
+            params!["9"],
         )?;
         tx.commit()?;
         Ok(())
@@ -1307,7 +1315,7 @@ impl Store {
         tx.execute(
             "INSERT INTO meta(key, value) VALUES ('schema_version', ?1)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![SCHEMA_VERSION.to_string()],
+            params!["10"],
         )?;
         tx.commit()?;
         Ok(())
@@ -1331,7 +1339,7 @@ impl Store {
         tx.execute(
             "INSERT INTO meta(key, value) VALUES ('schema_version', ?1)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![SCHEMA_VERSION.to_string()],
+            params!["11"],
         )?;
         tx.commit()?;
         Ok(())
@@ -1356,7 +1364,7 @@ impl Store {
         tx.execute(
             "INSERT INTO meta(key, value) VALUES ('schema_version', ?1)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![SCHEMA_VERSION.to_string()],
+            params!["12"],
         )?;
         tx.commit()?;
         Ok(())
@@ -1440,7 +1448,7 @@ impl Store {
         tx.execute(
             "INSERT INTO meta(key, value) VALUES ('schema_version', ?1)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![SCHEMA_VERSION.to_string()],
+            params!["14"],
         )?;
         tx.commit()?;
         Ok(())
@@ -1471,7 +1479,7 @@ impl Store {
         tx.execute(
             "INSERT INTO meta(key, value) VALUES ('schema_version', ?1)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![SCHEMA_VERSION.to_string()],
+            params!["15"],
         )?;
         tx.commit()?;
         Ok(())
@@ -1501,7 +1509,30 @@ impl Store {
         tx.execute(
             "INSERT INTO meta(key, value) VALUES ('schema_version', ?1)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![SCHEMA_VERSION.to_string()],
+            params!["16"],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// v16 → v17, one transaction, additive only: `transcripts.detected_language`
+    /// (auto-detected language persisted alongside the user hint) and
+    /// `transcripts.deleted_at` (soft-delete undo marker).
+    fn upgrade_to_v17(&self) -> Result<(), SuramakError> {
+        let tx = self.conn.unchecked_transaction()?;
+        if !Self::column_exists(&tx, "transcripts", "detected_language")? {
+            tx.execute_batch("ALTER TABLE transcripts ADD COLUMN detected_language TEXT")?;
+        }
+        if !Self::column_exists(&tx, "transcripts", "deleted_at")? {
+            tx.execute_batch("ALTER TABLE transcripts ADD COLUMN deleted_at TEXT")?;
+        }
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS transcripts_deleted_at ON transcripts(deleted_at);",
+        )?;
+        tx.execute(
+            "INSERT INTO meta(key, value) VALUES ('schema_version', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params!["17"],
         )?;
         tx.commit()?;
         Ok(())
@@ -3535,8 +3566,8 @@ impl Store {
         // commit each statement independently).
         let tx = self.conn.unchecked_transaction()?;
         tx.execute(
-            "INSERT INTO transcripts(id, title, created_at, updated_at, source_json, model, language, audio_path)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO transcripts(id, title, created_at, updated_at, source_json, model, language, detected_language, audio_path)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 t.id.to_string(),
                 t.title,
@@ -3545,6 +3576,7 @@ impl Store {
                 source_json,
                 t.model,
                 t.language,
+                t.detected_language,
                 audio_path,
             ],
         )?;
@@ -5897,7 +5929,7 @@ impl Store {
     /// Returns a transcript by id (with all segments).
     pub fn get_transcript(&self, id: Uuid) -> Result<Transcript, SuramakError> {
         let row = self.conn.query_row(
-            "SELECT id, title, created_at, updated_at, source_json, model, language, audio_path
+            "SELECT id, title, created_at, updated_at, source_json, model, language, detected_language, audio_path
              FROM transcripts WHERE id = ?1",
             params![id.to_string()],
             |row| {
@@ -5910,6 +5942,7 @@ impl Store {
                     row.get::<_, String>(5)?,
                     row.get::<_, Option<String>>(6)?,
                     row.get::<_, Option<String>>(7)?,
+                    row.get::<_, Option<String>>(8)?,
                 ))
             },
         );
@@ -5927,6 +5960,7 @@ impl Store {
                 source_json,
                 model,
                 language,
+                detected_language,
                 audio_path,
             )) => {
                 let segments = self.load_segments(
@@ -5950,6 +5984,7 @@ impl Store {
                     source: serde_json::from_str(&source_json)?,
                     model,
                     language,
+                    detected_language,
                     audio_path: audio_path.map(std::path::PathBuf::from),
                     segments,
                 })
@@ -5974,11 +6009,11 @@ impl Store {
             .map_err(SuramakError::Sqlite)
     }
 
-    /// Returns all transcripts (header only, no segments) ordered newest first.
+    /// Returns all active (non-soft-deleted) transcripts (header only, no segments) ordered newest first.
     pub fn list_transcripts(&self) -> Result<Vec<Transcript>, SuramakError> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, title, created_at, updated_at, source_json, model, language, audio_path
-             FROM transcripts ORDER BY created_at DESC",
+            "SELECT id, title, created_at, updated_at, source_json, model, language, detected_language, audio_path
+             FROM transcripts WHERE deleted_at IS NULL ORDER BY created_at DESC",
         )?;
         let rows = stmt.query_map([], |row| {
             Ok((
@@ -5990,13 +6025,23 @@ impl Store {
                 row.get::<_, String>(5)?,
                 row.get::<_, Option<String>>(6)?,
                 row.get::<_, Option<String>>(7)?,
+                row.get::<_, Option<String>>(8)?,
             ))
         })?;
 
         let mut result = Vec::new();
         for row in rows {
-            let (id_str, title, created_at, updated_at, source_json, model, language, audio_path) =
-                row.map_err(SuramakError::Sqlite)?;
+            let (
+                id_str,
+                title,
+                created_at,
+                updated_at,
+                source_json,
+                model,
+                language,
+                detected_language,
+                audio_path,
+            ) = row.map_err(SuramakError::Sqlite)?;
             let id = Uuid::parse_str(&id_str)
                 .map_err(|_| SuramakError::TranscriptNotFound(id_str.clone()))?;
             result.push(Transcript {
@@ -6011,11 +6056,198 @@ impl Store {
                 source: serde_json::from_str(&source_json)?,
                 model,
                 language,
+                detected_language,
                 audio_path: audio_path.map(std::path::PathBuf::from),
                 segments: Vec::new(),
             });
         }
         Ok(result)
+    }
+
+    /// Counts active (non-soft-deleted) transcripts via a single `SELECT COUNT(*)`.
+    pub fn transcript_count(&self) -> Result<usize, SuramakError> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM transcripts WHERE deleted_at IS NULL",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(usize::try_from(count).unwrap_or(0))
+    }
+
+    /// Counts pending (`pending`, `queued`, `failed`) recordings via a single `SELECT COUNT(*)`.
+    pub fn pending_recording_count(&self) -> Result<usize, SuramakError> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM pending_recordings WHERE status IN ('pending', 'queued', 'failed')",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(usize::try_from(count).unwrap_or(0))
+    }
+
+    /// Renames a transcript title atomically and refreshes its FTS title index entry.
+    pub fn rename_transcript(&self, id: Uuid, new_title: &str) -> Result<(), SuramakError> {
+        let trimmed = new_title.trim();
+        let tx = self.conn.unchecked_transaction()?;
+        let changed = tx.execute(
+            "UPDATE transcripts SET title = ?1, updated_at = ?2 WHERE id = ?3",
+            params![trimmed, Utc::now().to_rfc3339(), id.to_string()],
+        )?;
+        if changed == 0 {
+            return Err(SuramakError::TranscriptNotFound(id.to_string()));
+        }
+        Self::put_search_doc(
+            &tx,
+            &Self::title_doc_key(id),
+            HitKind::Title,
+            Some(&id.to_string()),
+            None,
+            trimmed,
+            None,
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Soft-deletes a transcript for undoable removal: stamps `deleted_at` and
+    /// removes it from search indexes while retaining all rows for [`Self::restore_transcript`].
+    pub fn soft_delete_transcript(&self, id: Uuid) -> Result<(), SuramakError> {
+        self.conn
+            .execute_batch("SAVEPOINT soft_delete_transcript")?;
+        let outcome = (|| -> Result<usize, SuramakError> {
+            let changed = self.conn.execute(
+                "UPDATE transcripts SET deleted_at = ?1 WHERE id = ?2 AND deleted_at IS NULL",
+                params![Utc::now().to_rfc3339(), id.to_string()],
+            )?;
+            if changed > 0 {
+                Self::delete_docs_for_transcript(&self.conn, id)?;
+                Self::delete_all_segment_fts(&self.conn, id)?;
+            }
+            Ok(changed)
+        })();
+        match outcome {
+            Ok(0) => {
+                let _ = self.conn.execute_batch(
+                    "ROLLBACK TO soft_delete_transcript; RELEASE soft_delete_transcript",
+                );
+                Err(SuramakError::TranscriptNotFound(id.to_string()))
+            }
+            Ok(_) => {
+                self.conn.execute_batch("RELEASE soft_delete_transcript")?;
+                Ok(())
+            }
+            Err(err) => {
+                let _ = self.conn.execute_batch(
+                    "ROLLBACK TO soft_delete_transcript; RELEASE soft_delete_transcript",
+                );
+                Err(err)
+            }
+        }
+    }
+
+    /// Restores a previously soft-deleted transcript and rebuilds its search index entries.
+    pub fn restore_transcript(&self, id: Uuid) -> Result<(), SuramakError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let changed = tx.execute(
+            "UPDATE transcripts SET deleted_at = NULL WHERE id = ?1 AND deleted_at IS NOT NULL",
+            params![id.to_string()],
+        )?;
+        if changed == 0 {
+            return Err(SuramakError::TranscriptNotFound(id.to_string()));
+        }
+        let title: String = tx.query_row(
+            "SELECT title FROM transcripts WHERE id = ?1",
+            params![id.to_string()],
+            |row| row.get(0),
+        )?;
+        Self::put_search_doc(
+            &tx,
+            &Self::title_doc_key(id),
+            HitKind::Title,
+            Some(&id.to_string()),
+            None,
+            &title,
+            None,
+        )?;
+        let segs: Vec<(u32, String, Option<String>)> = {
+            let mut stmt = tx.prepare(
+                "SELECT idx, text, source_text FROM segments WHERE transcript_id = ?1 ORDER BY idx",
+            )?;
+            let rows = stmt.query_map(params![id.to_string()], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        let id_str = id.to_string();
+        for (idx, text, source_text) in segs {
+            Self::put_search_doc(
+                &tx,
+                &Self::segment_doc_key(id, idx),
+                HitKind::Segment,
+                Some(&id_str),
+                Some(idx),
+                &text,
+                source_text.as_deref(),
+            )?;
+            Self::put_segment_fts(&tx, id, idx, None, &text)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Permanently deletes all soft-deleted transcripts; returns how many rows were purged.
+    pub fn purge_soft_deleted(&self) -> Result<usize, SuramakError> {
+        let ids: Vec<String> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT id FROM transcripts WHERE deleted_at IS NOT NULL")?;
+            let rows = stmt.query_map([], |row| row.get(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        let mut purged = 0usize;
+        for raw in ids {
+            if let Ok(id) = Uuid::parse_str(&raw) {
+                self.delete_transcript(id)?;
+                purged += 1;
+            }
+        }
+        Ok(purged)
+    }
+
+    /// Remaps `recordings/...` and `audio/...` paths after restoring a portable backup
+    /// into a different `data_dir` on another machine; returns how many rows updated.
+    pub fn remap_audio_paths(&self, new_data_dir: &Path) -> Result<usize, SuramakError> {
+        let rows: Vec<(String, String)> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT id, audio_path FROM transcripts WHERE audio_path IS NOT NULL")?;
+            let mapped = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            mapped.collect::<Result<Vec<_>, _>>()?
+        };
+        let tx = self.conn.unchecked_transaction()?;
+        let mut updated = 0usize;
+        for (id, raw_path) in rows {
+            let normalized = raw_path.replace('\\', "/");
+            let remapped = ["/recordings/", "/audio/"].iter().find_map(|marker| {
+                normalized.rfind(marker).and_then(|pos| {
+                    let rel = &normalized[pos + 1..];
+                    let candidate = new_data_dir.join(rel);
+                    candidate
+                        .is_file()
+                        .then(|| candidate.to_string_lossy().into_owned())
+                })
+            });
+            if let Some(new_path) = remapped {
+                if new_path != raw_path {
+                    tx.execute(
+                        "UPDATE transcripts SET audio_path = ?1 WHERE id = ?2",
+                        params![new_path, id],
+                    )?;
+                    updated += 1;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(updated)
     }
 
     // ---- M25C: session identity -------------------------------------------
@@ -9635,7 +9867,7 @@ mod tests {
         }
         let store = Store::open(&path).expect("v12 upgrades");
         assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
-        assert_eq!(SCHEMA_VERSION, 16);
+        assert_eq!(SCHEMA_VERSION, 17);
         // The existing row is untouched and still has no session.
         let old = store.get_transcript(id).unwrap();
         assert_eq!(old.title, "old meeting");
@@ -9980,8 +10212,8 @@ mod tests {
                 .unwrap();
         }
 
-        let store = Store::open(&path).expect("v15 upgrades cleanly to v16");
-        assert_eq!(store.schema_version().unwrap(), 16);
+        let store = Store::open(&path).expect("v15 upgrades cleanly to v17");
+        assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
         assert!(store.list_pending_recordings().unwrap().is_empty());
 
         let rec_id = Uuid::new_v4();

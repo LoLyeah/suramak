@@ -27,7 +27,7 @@ pub mod source;
 pub mod transport;
 
 pub use cache::{WaveformCache, DEFAULT_CACHE_BUDGET_BYTES};
-pub use engine::{pick_output_rate, Engine, EngineError, RateRange, Status};
+pub use engine::{pick_output_rate, Engine, EngineError, RateRange, Status, MAX_SPEED, MIN_SPEED};
 pub use peaks::{PeakPyramid, Peaks, DEFAULT_BUCKETS as PEAKS_BUCKETS, PYRAMID_LEVELS};
 pub use segments::{format_mmss, segment_index_at};
 pub use source::{resolve_playback_source, transcript_duration_ms, PlaybackSource};

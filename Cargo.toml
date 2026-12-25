@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/suramak-core", "crates/suramak-asr", "crates/suramak-glass", "crates/suramak-taps", "crates/suramak-playback", "crates/suramak-ui", "crates/suramak-cli", "crates/suramak-android", "crates/suramak-android-spike"]
+members = ["crates/suramak-core", "crates/suramak-asr", "crates/suramak-glass", "crates/suramak-taps", "crates/suramak-playback", "crates/suramak-ui", "crates/suramak-cli", "crates/suramak-android", "crates/suramak-android-spike", "xtask"]
 resolver = "2"
 
 [workspace.package]
@@ -9,6 +9,12 @@ version = "0.12.1"
 
 [profile.release]
 lto = false
+
+[profile.release-dist]
+inherits = "release"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
 
 # Dependencies are ~2/3 of target/debug's size on the dev VPS. Line tables keep
 # file:line in backtraces (drop variables/types); workspace crates keep full
@@ -33,7 +39,7 @@ sha2 = "0.10"
 # M5: `isomp4` decodes mp4/mov/m4v; `mkv` decodes matroska/webm containers (AAC
 # inside mkv). `mkv` was already pulled in by symphonia's default features; it is
 # listed explicitly so the intended reader set is pinned, not implied.
-symphonia = { version = "0.5.4", features = ["aac", "flac", "isomp4", "mkv", "mp3", "vorbis", "wav"] }
+symphonia = { version = "0.5.4", features = ["aac", "aiff", "alac", "caf", "flac", "isomp4", "mkv", "mp3", "vorbis", "wav"] }
 # M10C: the Opus decoder symphonia 0.5 ships no first-party crate for (webm/opus,
 # mkv-opus and raw Ogg-Opus voice notes). The adapter targets symphonia 0.5 — stay
 # on the 0.2.x line (0.3.x targets symphonia 0.6). Default feature `bundled`
@@ -48,6 +54,7 @@ hound = "3.5"
 # bytes go on the wire base64'd, per the OpenAI-compatible shape). Already in
 # the lock via reqwest's transitive graph; pinned here directly.
 base64 = "0.22"
+bytemuck = "1"
 # M14B2: the SPSC ring between the RT audio callback and its consumer thread
 # (audit SUR-HIGH-03). Pinned: the callback's guarantees (wait-free push, exact
 # capacity, no allocation after construction) are the API contract we rely on.

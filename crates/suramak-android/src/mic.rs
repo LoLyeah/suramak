@@ -1794,6 +1794,7 @@ fn save_deferred_recording(
     store
         .insert_pending_recording(&rec)
         .map_err(|err| format!("could not store saved recording: {err}"))?;
+    crate::bump_library_generation();
     Ok(id)
 }
 

@@ -58,6 +58,25 @@ pub const AUTO_CHECK_INTERVAL_SECS: i64 = 86_400;
 /// Schema version understood by this client.
 pub const MANIFEST_SCHEMA_V1: u32 = 1;
 
+/// Maximum manifest payload size (1 MiB) and signature size (4 KiB).
+const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
+const MAX_SIG_BYTES: u64 = 4096;
+
+fn read_bounded(mut reader: impl Read, limit: u64, label: &str) -> Result<Vec<u8>, UpdateError> {
+    let mut buf = Vec::new();
+    reader
+        .by_ref()
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|err| UpdateError::Network(err.to_string()))?;
+    if (buf.len() as u64) > limit {
+        return Err(UpdateError::InvalidManifest(format!(
+            "{label} exceeds maximum allowed size of {limit} bytes"
+        )));
+    }
+    Ok(buf)
+}
+
 /// One downloadable Windows release artifact.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateAsset {
@@ -357,23 +376,23 @@ pub fn check_for_android_update(
         .build()
         .map_err(|err| UpdateError::Network(err.to_string()))?;
 
-    let payload = client
+    let resp = client
         .get(ANDROID_MANIFEST_URL)
         .send()
         .map_err(|err| UpdateError::Network(err.to_string()))?
         .error_for_status()
-        .map_err(|err| UpdateError::Network(err.to_string()))?
-        .bytes()
         .map_err(|err| UpdateError::Network(err.to_string()))?;
+    let payload = read_bounded(resp, MAX_MANIFEST_BYTES, "android update manifest")?;
 
-    let sig_b64 = client
+    let sig_resp = client
         .get(ANDROID_MANIFEST_SIG_URL)
         .send()
         .map_err(|err| UpdateError::Network(err.to_string()))?
         .error_for_status()
-        .map_err(|err| UpdateError::Network(err.to_string()))?
-        .text()
         .map_err(|err| UpdateError::Network(err.to_string()))?;
+    let sig_bytes = read_bounded(sig_resp, MAX_SIG_BYTES, "android update signature")?;
+    let sig_b64 = String::from_utf8(sig_bytes)
+        .map_err(|err| UpdateError::InvalidKeyOrSignature(err.to_string()))?;
 
     let manifest = parse_and_validate_android_manifest(&payload, &sig_b64, pubkey_b64)?;
     if is_newer(&manifest.version, current_version) {
@@ -413,23 +432,23 @@ pub fn check_for_update(
         .build()
         .map_err(|err| UpdateError::Network(err.to_string()))?;
 
-    let payload = client
+    let resp = client
         .get(WINDOWS_MANIFEST_URL)
         .send()
         .map_err(|err| UpdateError::Network(err.to_string()))?
         .error_for_status()
-        .map_err(|err| UpdateError::Network(err.to_string()))?
-        .bytes()
         .map_err(|err| UpdateError::Network(err.to_string()))?;
+    let payload = read_bounded(resp, MAX_MANIFEST_BYTES, "windows update manifest")?;
 
-    let sig_b64 = client
+    let sig_resp = client
         .get(WINDOWS_MANIFEST_SIG_URL)
         .send()
         .map_err(|err| UpdateError::Network(err.to_string()))?
         .error_for_status()
-        .map_err(|err| UpdateError::Network(err.to_string()))?
-        .text()
         .map_err(|err| UpdateError::Network(err.to_string()))?;
+    let sig_bytes = read_bounded(sig_resp, MAX_SIG_BYTES, "windows update signature")?;
+    let sig_b64 = String::from_utf8(sig_bytes)
+        .map_err(|err| UpdateError::InvalidKeyOrSignature(err.to_string()))?;
 
     let manifest = parse_and_validate_manifest(&payload, &sig_b64, pubkey_b64)?;
     if is_newer(&manifest.version, current_version) {
@@ -454,12 +473,13 @@ pub fn download_and_verify_asset(
     let part_path = dest_dir.join(format!("{filename}.part"));
 
     let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(300))
+        .connect_timeout(Duration::from_secs(15))
+        .tcp_keepalive(Duration::from_secs(20))
         .user_agent("Suramak-Updater")
         .build()
         .map_err(|err| UpdateError::Network(err.to_string()))?;
 
-    let mut resp = client
+    let resp = client
         .get(&asset.url)
         .send()
         .map_err(|err| UpdateError::Network(err.to_string()))?
@@ -470,22 +490,23 @@ pub fn download_and_verify_asset(
     let mut file =
         std::fs::File::create(&part_path).map_err(|err| UpdateError::Io(err.to_string()))?;
     let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
     let mut downloaded: u64 = 0;
 
-    loop {
-        let n = resp
-            .read(&mut buf)
-            .map_err(|err| UpdateError::Network(err.to_string()))?;
-        if n == 0 {
-            break;
+    crate::download::stream_with_idle_timeout(resp, Duration::from_secs(30), |chunk| {
+        if let Some(bytes) = chunk {
+            file.write_all(bytes)?;
+            hasher.update(bytes);
+            downloaded += bytes.len() as u64;
+            on_progress(downloaded, total);
         }
-        file.write_all(&buf[..n])
-            .map_err(|err| UpdateError::Io(err.to_string()))?;
-        hasher.update(&buf[..n]);
-        downloaded += n as u64;
-        on_progress(downloaded, total);
-    }
+        Ok(())
+    })
+    .map_err(|err| match err {
+        crate::SuramakError::Io(io_err) if io_err.kind() == std::io::ErrorKind::TimedOut => {
+            UpdateError::Network(io_err.to_string())
+        }
+        other => UpdateError::Network(other.to_string()),
+    })?;
     file.flush()
         .map_err(|err| UpdateError::Io(err.to_string()))?;
     drop(file);

@@ -126,6 +126,13 @@ impl TargetLanguage {
             TargetLanguage::Indonesian
         }
     }
+
+    /// Resolves the default target language for a [`crate::transcript::Transcript`],
+    /// preferring `detected_language` (from Whisper auto-detect) over the
+    /// configured `language` hint.
+    pub fn for_transcript(transcript: &crate::transcript::Transcript) -> Self {
+        Self::for_source(transcript.effective_language())
+    }
 }
 
 /// What one translated segment carries besides its text: the provenance the

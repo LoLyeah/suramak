@@ -56,6 +56,7 @@ pub mod words;
 pub mod worker;
 
 pub use cancel::CancelToken;
+pub use capture_stream::StreamingCaptureStats;
 pub use engine::{resolve_engine, resolve_for, EngineAvailability, EngineDecision, EngineId};
 pub use live::{
     energy_window_has_speech, LiveConfig, LiveDecodeSettings, LiveDecoder, LiveResult, LiveSession,
@@ -80,4 +81,4 @@ pub use whisper::{
     coreml_compiled, metal_compiled, system_info, vulkan_available, vulkan_compiled,
     vulkan_devices, vulkan_runtime_available, AsrError, ContextCache, VulkanDevice,
 };
-pub use worker::{Job, JobStage, Worker, WorkerEvent};
+pub use worker::{Job, JobStage, Worker, WorkerEvent, WorkerPoll};

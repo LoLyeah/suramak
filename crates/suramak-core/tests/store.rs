@@ -157,3 +157,103 @@ fn on_disk_roundtrip() {
         assert_eq!(got.segments.len(), 2);
     }
 }
+
+#[test]
+fn rename_soft_delete_restore_and_purge_roundtrip() {
+    let store = Store::open_in_memory().unwrap();
+    let mut t = make_transcript("Initial Title");
+    t.detected_language = Some("id".to_string());
+    store.insert_transcript(&t).unwrap();
+
+    assert_eq!(store.transcript_count().unwrap(), 1);
+    assert_eq!(
+        store
+            .get_transcript(t.id)
+            .unwrap()
+            .detected_language
+            .as_deref(),
+        Some("id")
+    );
+
+    store.rename_transcript(t.id, "Renamed Meeting").unwrap();
+    assert_eq!(store.get_transcript(t.id).unwrap().title, "Renamed Meeting");
+    assert_eq!(store.search("Renamed").unwrap().len(), 1);
+
+    store.soft_delete_transcript(t.id).unwrap();
+    assert_eq!(store.transcript_count().unwrap(), 0);
+    assert!(store.list_transcripts().unwrap().is_empty());
+    assert!(store.search("Renamed").unwrap().is_empty());
+
+    store.restore_transcript(t.id).unwrap();
+    assert_eq!(store.transcript_count().unwrap(), 1);
+    assert_eq!(store.search("Renamed").unwrap().len(), 1);
+
+    store.soft_delete_transcript(t.id).unwrap();
+    assert_eq!(store.purge_soft_deleted().unwrap(), 1);
+    assert!(store.get_transcript(t.id).is_err());
+}
+
+#[test]
+fn concurrent_connections_succeed_with_busy_timeout() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("concurrent.db");
+    let _seed = Store::open(&db_path).unwrap();
+
+    let p1 = db_path.clone();
+    let p2 = db_path.clone();
+    let h1 = std::thread::spawn(move || {
+        let s = Store::open(&p1).unwrap();
+        for i in 0..10 {
+            let t = make_transcript(&format!("WriterA-{i}"));
+            s.insert_transcript(&t).unwrap();
+        }
+    });
+    let h2 = std::thread::spawn(move || {
+        let s = Store::open(&p2).unwrap();
+        for i in 0..10 {
+            let t = make_transcript(&format!("WriterB-{i}"));
+            s.insert_transcript(&t).unwrap();
+        }
+    });
+    h1.join().unwrap();
+    h2.join().unwrap();
+
+    let store = Store::open(&db_path).unwrap();
+    assert_eq!(store.transcript_count().unwrap(), 20);
+}
+
+#[test]
+fn interrupted_old_schema_migrates_cleanly_to_v17() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("legacy_v3.db");
+    {
+        // Simulate a v3 database before v4..v17 existed.
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             INSERT INTO meta(key, value) VALUES ('schema_version', '3');
+             CREATE TABLE transcripts (
+                 id TEXT PRIMARY KEY, title TEXT NOT NULL, created_at TEXT NOT NULL,
+                 updated_at TEXT NOT NULL, source_json TEXT NOT NULL,
+                 model TEXT NOT NULL, language TEXT, audio_path TEXT
+             );
+             CREATE TABLE segments (
+                 transcript_id TEXT NOT NULL, idx INTEGER NOT NULL,
+                 start_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL,
+                 text TEXT NOT NULL, source_text TEXT, derived TEXT NOT NULL DEFAULT '',
+                 PRIMARY KEY (transcript_id, idx)
+             );",
+        )
+        .unwrap();
+    }
+    let store = Store::open(&db_path).unwrap();
+    assert_eq!(
+        store.schema_version().unwrap(),
+        suramak_core::store::SCHEMA_VERSION
+    );
+    let mut t = make_transcript("Post-Migration");
+    t.detected_language = Some("en".to_string());
+    store.insert_transcript(&t).unwrap();
+    assert_eq!(store.transcript_count().unwrap(), 1);
+    assert_eq!(store.pending_recording_count().unwrap(), 0);
+}

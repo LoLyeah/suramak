@@ -48,6 +48,10 @@ use crate::capture::RollingRms;
 /// `mix::mix` measures `N / (rate * D) ≈ 1.0`.
 pub(crate) const LOOPBACK_GAP_GRACE: Duration = Duration::from_millis(60);
 
+/// Upper bound on zero-fill per single gap call (5 s) so waking from laptop
+/// sleep never attempts to allocate hundreds of megabytes of silence.
+const MAX_SINGLE_GAP_SECS: u64 = 5;
+
 /// Pure sample-continuity tracker for capture streams that stop delivering
 /// packets during silence (Windows WASAPI loopback).
 ///
@@ -80,6 +84,21 @@ impl LoopbackGapFiller {
         (elapsed.as_secs_f64() * f64::from(self.sample_rate)).round() as u64
     }
 
+    fn clamp_gap(&self, raw_pad: u64) -> u64 {
+        let max_pad = u64::from(self.sample_rate).saturating_mul(MAX_SINGLE_GAP_SECS);
+        if raw_pad > max_pad {
+            tracing::warn!(
+                requested_frames = raw_pad,
+                capped_frames = max_pad,
+                sample_rate = self.sample_rate,
+                "loopback capture saw a large clock discontinuity (sleep/resume); capping silence fill"
+            );
+            max_pad
+        } else {
+            raw_pad
+        }
+    }
+
     /// Zero frames to insert while the ring is idle at `elapsed` (after the
     /// grace margin so normal callback jitter never doubles up with delayed
     /// packets).
@@ -88,9 +107,10 @@ impl LoopbackGapFiller {
             return 0;
         };
         let target_frames = self.frames_for(target_time);
-        let pad = target_frames.saturating_sub(self.delivered_frames);
-        if pad > 0 {
-            self.delivered_frames += pad;
+        let raw_pad = target_frames.saturating_sub(self.delivered_frames);
+        let pad = self.clamp_gap(raw_pad);
+        if raw_pad > 0 {
+            self.delivered_frames = target_frames;
             self.in_gap = true;
         }
         pad as usize
@@ -106,22 +126,23 @@ impl LoopbackGapFiller {
         let target_at_start = self.frames_for(batch_start);
         let grace_frames = self.frames_for(self.grace);
         let deficit = target_at_start.saturating_sub(self.delivered_frames);
-        let pad = if self.in_gap || deficit > grace_frames {
-            deficit
+        let (pad, advance_pad) = if self.in_gap || deficit > grace_frames {
+            (self.clamp_gap(deficit), deficit)
         } else {
-            0
+            (0, 0)
         };
-        self.delivered_frames += pad + batch_frames as u64;
+        self.delivered_frames += advance_pad + batch_frames as u64;
         self.in_gap = false;
         pad as usize
     }
 
     /// Zero frames to insert on session stop at `elapsed` so the final buffer
-    /// matches `round(sample_rate * elapsed)`.
+    /// matches `round(sample_rate * elapsed)` (capped on sleep discontinuity).
     pub(crate) fn finish_pad_frames(&mut self, elapsed: Duration) -> usize {
         let target = self.frames_for(elapsed);
-        let pad = target.saturating_sub(self.delivered_frames);
-        self.delivered_frames += pad;
+        let raw_pad = target.saturating_sub(self.delivered_frames);
+        let pad = self.clamp_gap(raw_pad);
+        self.delivered_frames = target;
         pad as usize
     }
 }
@@ -282,13 +303,30 @@ impl RtProducer {
     ) -> usize {
         let mut frames = MonoFrames::new(block, channels);
         let total = frames.len();
-        let mut dropped = 0usize;
-        for (index, mono) in frames.by_ref().enumerate() {
-            if self.ring.push(mono).is_err() {
-                dropped = total - index;
-                break;
+        if total == 0 {
+            return 0;
+        }
+        let writable = self.ring.slots().min(total);
+        if writable > 0 {
+            if let Ok(mut chunk) = self.ring.write_chunk_uninit(writable) {
+                let (first, second) = chunk.as_mut_slices();
+                for slot in first.iter_mut() {
+                    if let Some(mono) = frames.next() {
+                        slot.write(mono);
+                    }
+                }
+                for slot in second.iter_mut() {
+                    if let Some(mono) = frames.next() {
+                        slot.write(mono);
+                    }
+                }
+                // SAFETY: `writable <= total`, so both slices were completely initialized.
+                unsafe {
+                    chunk.commit_all();
+                }
             }
         }
+        let dropped = total.saturating_sub(writable);
         if dropped > 0 {
             self.dropped.fetch_add(dropped as u64, Ordering::Relaxed);
         }
@@ -369,9 +407,7 @@ impl CaptureConsumer {
             let new_len = buffer.len() + count;
             buffer.resize(new_len, 0.0);
         }
-        for _ in 0..count {
-            self.rolling.push(0.0);
-        }
+        self.rolling.push_zeros(count);
         self.rms_bits
             .store(self.rolling.value().to_bits(), Ordering::Relaxed);
     }
@@ -944,5 +980,19 @@ mod tests {
         );
         // The resumed signal at 16.040 s (769_920) .. 16.050 s must stay aligned.
         assert!((buffer[769_920] - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn loopback_gap_filler_caps_huge_sleep_gap_to_prevent_oom() {
+        const RATE: u32 = 48_000;
+        let mut filler = LoopbackGapFiller::new(RATE);
+        assert_eq!(filler.on_audio_frames(Duration::from_millis(10), 480), 0);
+        // Simulate a 2-hour system sleep jump (7_200 s). Without the cap this would
+        // allocate ~1.38 GB of zeros; with MAX_SINGLE_GAP_SECS = 5 it caps cleanly.
+        let pad = filler.on_audio_frames(Duration::from_secs(7_200), 480);
+        assert_eq!(pad, (5 * RATE) as usize);
+        // Subsequent steady callbacks do not retroactively backfill the skipped sleep.
+        let next_pad = filler.on_audio_frames(Duration::from_millis(7_200_010), 480);
+        assert_eq!(next_pad, 0);
     }
 }

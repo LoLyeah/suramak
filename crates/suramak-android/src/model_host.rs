@@ -125,6 +125,7 @@ impl ModelHost {
         let reply = match op {
             "memory" => self.memory(&value),
             "plan" => self.plan(&value),
+            "choose_for_job" => self.choose_for_job(&value),
             "start" => self.start(&value),
             "progress" => self.progress(),
             "cancel" => self.cancel(),
@@ -179,6 +180,83 @@ impl ModelHost {
 
     fn profile(&self) -> Option<DeviceProfile> {
         *self.inner.profile.lock().expect("profile lock")
+    }
+
+    /// Chooses the best verified installed model for a transcription job.
+    ///
+    /// Precedence:
+    /// 1. The user's explicitly configured model in `settings.toml`, if verified
+    ///    on disk and allowed by this device's RAM tier.
+    /// 2. The device tier's default model, then allowed models in tier order,
+    ///    then `["tiny", "base", "small"]` — verified via `models::model_file_state`
+    ///    (exact expected byte size, never a wrong-sized or partial file).
+    fn choose_for_job(&self, request: &Value) -> Value {
+        let models_dir = request
+            .get("models_dir")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if models_dir.is_empty() {
+            return json!({ "ok": false, "error": "no models directory was provided" });
+        }
+        let language = request
+            .get("language")
+            .and_then(Value::as_str)
+            .unwrap_or("auto");
+
+        if request.get("total_ram_bytes").is_some() {
+            let _ = self.memory(request);
+        }
+
+        let dir = Path::new(models_dir);
+        let settings_path = request
+            .get("settings_path")
+            .and_then(Value::as_str)
+            .map(std::path::PathBuf::from)
+            .or_else(|| dir.parent().map(|p| p.join("settings.toml")));
+
+        let profile = self.profile();
+        let is_verified = |id: &str| -> bool {
+            models::find_model(id)
+                .is_some_and(|info| models::model_file_state(dir, info).is_verified())
+        };
+        let is_allowed = |id: &str| -> bool {
+            profile.is_none_or(|p| device::refusal_for(p, language, id).is_none())
+        };
+
+        let mut candidates: Vec<String> = Vec::new();
+        if let Some(path) = settings_path {
+            if let Ok(settings) = suramak_core::settings::Settings::load(&path) {
+                let configured = settings.asr.model_id.trim();
+                if !configured.is_empty() && is_allowed(configured) {
+                    candidates.push(configured.to_string());
+                }
+            }
+        }
+        if let Some(p) = profile {
+            let rec = device::recommend(p, language);
+            if let Some(default_id) = rec.default_model_id {
+                if !default_id.is_empty() {
+                    candidates.push(default_id.to_string());
+                }
+            }
+            for id in rec.allowed {
+                candidates.push(id.to_string());
+            }
+        }
+        for id in ["tiny", "base", "small"] {
+            candidates.push(id.to_string());
+        }
+
+        let mut seen = std::collections::HashSet::new();
+        let chosen = candidates
+            .into_iter()
+            .filter(|id| seen.insert(id.clone()))
+            .find(|id| is_verified(id) && is_allowed(id));
+
+        json!({
+            "ok": true,
+            "model": chosen,
+        })
     }
 
     fn plan(&self, request: &Value) -> Value {
@@ -268,8 +346,14 @@ impl ModelHost {
             models::remove_model_files(Path::new(models_dir), info);
         }
         // The free-space preflight runs here, before the worker exists, so a
-        // refusal leaves no `.part` and no thread behind.
-        if let Err(err) = download::check_space(Path::new(models_dir), info.size_bytes) {
+        // refusal leaves no `.part` and no thread behind. Subtract any existing
+        // `.part` bytes so a resumed download isn't double-counted against free space.
+        let part_bytes =
+            std::fs::metadata(Path::new(models_dir).join(format!("{}.part", info.hf_file)))
+                .map(|m| m.len())
+                .unwrap_or(0);
+        let remaining_bytes = info.size_bytes.saturating_sub(part_bytes);
+        if let Err(err) = download::check_space(Path::new(models_dir), remaining_bytes) {
             let reason = err.to_string();
             self.record_refusal(model_id, info.size_bytes, &reason);
             return json!({ "ok": false, "refused": reason });
@@ -625,5 +709,52 @@ mod tests {
         let reply = request(&host, json!({ "op": "cancel" }));
         assert_eq!(reply["ok"], true);
         assert_eq!(reply["cancel_requested"], false);
+    }
+
+    #[test]
+    fn choose_for_job_respects_user_choice_and_rejects_wrong_size_files() {
+        let host = ModelHost::new();
+        probe(&host, 7.4, "en");
+        let root = scratch("choose-job");
+        let models_dir = root.join("models");
+        std::fs::create_dir_all(&models_dir).unwrap();
+
+        // A truncated/corrupt ggml-small.bin must NOT be selected.
+        std::fs::write(models_dir.join("ggml-small.bin"), b"corrupt").unwrap();
+        let none = request(
+            &host,
+            json!({
+                "op": "choose_for_job",
+                "models_dir": models_dir.to_string_lossy(),
+                "language": "en",
+            }),
+        );
+        assert_eq!(none["ok"], true);
+        assert!(none["model"].is_null(), "wrong-sized file must be ignored");
+
+        // Create sparse exact-size files for tiny and base; configure tiny explicitly.
+        let tiny = models::find_model("tiny").unwrap();
+        let base = models::find_model("base").unwrap();
+        let f_tiny = std::fs::File::create(models_dir.join(tiny.hf_file)).unwrap();
+        f_tiny.set_len(tiny.size_bytes).unwrap();
+        let f_base = std::fs::File::create(models_dir.join(base.hf_file)).unwrap();
+        f_base.set_len(base.size_bytes).unwrap();
+
+        let mut settings = suramak_core::settings::Settings::default();
+        settings.asr.model_id = "tiny".to_string();
+        settings.save(&root.join("settings.toml")).unwrap();
+
+        let picked = request(
+            &host,
+            json!({
+                "op": "choose_for_job",
+                "models_dir": models_dir.to_string_lossy(),
+                "language": "en",
+            }),
+        );
+        assert_eq!(picked["ok"], true);
+        assert_eq!(picked["model"], "tiny");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

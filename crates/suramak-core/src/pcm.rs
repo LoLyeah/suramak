@@ -68,27 +68,115 @@ pub fn temp_pcm_path() -> PathBuf {
     ))
 }
 
-/// Deletes every `suramak_*.pcm32` in `dir`; returns how many were removed.
+/// Picks the temp PCM directory for a decode requiring `needed` bytes, falling
+/// back from a tight system temp volume (e.g. a small Linux `/tmp` tmpfs) to
+/// `data_dir/tmp` (`0o700` on Unix) when more space is available there.
+pub fn temp_pcm_dir_for_needed(needed: u64) -> PathBuf {
+    let primary = temp_pcm_dir();
+    if let Some(avail) = crate::download::available_space_bytes(&primary) {
+        if avail >= needed {
+            return primary;
+        }
+        if let Ok(data_root) = crate::paths::data_dir() {
+            let fallback = data_root.join("tmp");
+            if let Some(fb_avail) = crate::download::available_space_bytes(&data_root) {
+                if fb_avail > avail {
+                    let _ = create_private_dir(&fallback);
+                    return fallback;
+                }
+            }
+        }
+    }
+    primary
+}
+
+fn create_private_dir(dir: &Path) -> io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+/// Parses the creator PID from a `suramak_{pid}_...` temp file name.
+fn parse_temp_pcm_pid(name: &str) -> Option<u32> {
+    let rest = name.strip_prefix(TEMP_PCM_PREFIX)?;
+    let pid_part = rest.split('_').next()?;
+    pid_part.parse::<u32>().ok()
+}
+
+/// Best-effort PID liveness check so a startup sweep never unlinks a temp
+/// `.pcm32` belonging to another still-running Suramak instance (CLI + GUI).
+fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    if pid == std::process::id() {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        // SAFETY: `kill(pid, 0)` probes process existence without sending a signal.
+        let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        if rc == 0 {
+            return true;
+        }
+        io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        const STILL_ACTIVE: u32 = 259;
+        // SAFETY: standard Win32 handle probe closed immediately when non-null.
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            return io::Error::last_os_error().raw_os_error() == Some(5);
+        }
+        let mut exit_code: u32 = 0;
+        let alive =
+            unsafe { GetExitCodeProcess(handle, &mut exit_code) != 0 } && exit_code == STILL_ACTIVE;
+        unsafe {
+            CloseHandle(handle);
+        }
+        alive
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        false
+    }
+}
+
+/// Deletes orphaned `suramak_*.pcm32` files in `dir`; returns how many were removed.
 ///
-/// Called once at process start, before any job can create a file. A kill
-/// (`SIGKILL`, Android LMKD, a power cut) leaves the temp file behind because
-/// no destructor runs; this is the only cleanup that can reach those files.
-/// Failures are ignored: a file another process still holds is not this
-/// process's to fail over.
+/// Called once at process start, before any job can create a file. Files whose
+/// encoded creator PID is another currently live process are skipped so a
+/// secondary CLI/GUI launch never removes an active peer's mapped audio.
 pub fn sweep_orphaned_temp_pcm(dir: &Path) -> usize {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return 0;
     };
+    let my_pid = std::process::id();
+    let suffix = format!(".{TEMP_PCM_EXTENSION}");
     let mut removed = 0;
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else {
             continue;
         };
-        if name.starts_with(TEMP_PCM_PREFIX)
-            && name.ends_with(&format!(".{TEMP_PCM_EXTENSION}"))
-            && std::fs::remove_file(entry.path()).is_ok()
-        {
+        if !(name.starts_with(TEMP_PCM_PREFIX) && name.ends_with(&suffix)) {
+            continue;
+        }
+        if let Some(pid) = parse_temp_pcm_pid(name) {
+            if pid != my_pid && is_pid_alive(pid) {
+                continue;
+            }
+        }
+        if std::fs::remove_file(entry.path()).is_ok() {
             removed += 1;
         }
     }
@@ -141,7 +229,7 @@ pub struct PcmSlice {
 }
 
 enum Storage {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     Mapped(Mapping),
     Buffered(Vec<f32>),
 }
@@ -163,9 +251,9 @@ impl PcmSlice {
             )));
         }
         let samples = bytes as usize / 4;
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         let storage = Storage::Mapped(Mapping::open(path, bytes as usize)?);
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         let storage = Storage::Buffered(WindowPcmReader::open(path)?.into_samples());
         Ok(Self {
             storage,
@@ -206,7 +294,7 @@ impl PcmSlice {
     /// The samples. 16 kHz mono f32 for every constructor.
     pub fn as_slice(&self) -> &[f32] {
         match &self.storage {
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Storage::Mapped(mapping) => mapping.as_f32(),
             Storage::Buffered(samples) => samples,
         }
@@ -226,11 +314,11 @@ impl PcmSlice {
         self.samples.saturating_mul(std::mem::size_of::<f32>())
     }
 
-    /// `"mmap"` on unix, `"read_exact_at"` on the windowed fallback, `"memory"`
+    /// `"mmap"` on unix and Windows, `"read_exact_at"` on the windowed fallback, `"memory"`
     /// for a buffer that owns no file. The cfg tests pin the platform choice.
     pub fn backend(&self) -> &'static str {
         match &self.storage {
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Storage::Mapped(_) => "mmap",
             Storage::Buffered(_) if self.owned_path.is_some() => "read_exact_at",
             Storage::Buffered(_) => "memory",
@@ -239,24 +327,15 @@ impl PcmSlice {
 
     /// Drops the resident pages of `start_sample..end_sample` (M26C).
     ///
-    /// A macro window is decoded once; its PCM pages do not need to stay in
-    /// the process's resident set while the next window runs. On unix this is
-    /// `madvise(MADV_DONTNEED)` over the page-aligned span — for a
-    /// `MAP_PRIVATE` read-only file mapping the kernel discards the clean
-    /// pages and re-faults them from the file if they are ever read again.
-    /// The buffered fallback owns one `Vec<f32>`, so there is nothing to drop;
-    /// the call is a no-op there and the `mmap` win remains unix-only, exactly
-    /// as [`PcmSlice::backend`] documents.
-    ///
-    /// Out-of-range bounds are clamped to the slice. The advice is a hint: a
-    /// refused `madvise` must never fail a job (the design's rule for
-    /// `POSIX_MADV_SEQUENTIAL` applies here too).
+    /// On unix this calls `madvise(MADV_DONTNEED)`; on Windows this calls
+    /// `DiscardVirtualMemory` over the page-aligned span so clean read-only
+    /// file pages can be reclaimed without keeping multi-hour audio resident.
     pub fn advise_dontneed(&self, start_sample: usize, end_sample: usize) {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         if let Storage::Mapped(mapping) = &self.storage {
             mapping.advise_dontneed(start_sample.min(self.samples), end_sample.min(self.samples));
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         let _ = (start_sample, end_sample);
     }
 }
@@ -274,9 +353,9 @@ impl std::fmt::Debug for PcmSlice {
 
 impl Drop for PcmSlice {
     fn drop(&mut self) {
-        // Unmap before removing the path (the unix storage owns the mapping;
-        // the buffered fallback owns no handle). Then the temp file goes.
-        #[cfg(unix)]
+        // Unmap before removing the path (Windows refuses to delete an open
+        // mapped file until both the view and mapping handle are closed).
+        #[cfg(any(unix, windows))]
         {
             let storage = std::mem::replace(&mut self.storage, Storage::Buffered(Vec::new()));
             drop(storage);
@@ -416,6 +495,92 @@ impl Drop for Mapping {
     }
 }
 
+#[cfg(windows)]
+struct Mapping {
+    view: windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS,
+    len: usize,
+}
+
+#[cfg(windows)]
+impl Mapping {
+    fn open(path: &Path, len: usize) -> Result<Self, SuramakError> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, MapViewOfFile, FILE_MAP_READ, PAGE_READONLY,
+        };
+
+        let file = File::open(path)?;
+        // SAFETY: valid read-only file handle; mapping is closed before returning
+        // while the mapped view retains its own kernel section reference.
+        let mapping = unsafe {
+            CreateFileMappingW(
+                file.as_raw_handle(),
+                std::ptr::null(),
+                PAGE_READONLY,
+                0,
+                0,
+                std::ptr::null(),
+            )
+        };
+        if mapping.is_null() {
+            return Err(SuramakError::Io(io::Error::last_os_error()));
+        }
+        let view = unsafe { MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, len) };
+        let map_err = if view.Value.is_null() {
+            Some(io::Error::last_os_error())
+        } else {
+            None
+        };
+        unsafe {
+            CloseHandle(mapping);
+        }
+        if let Some(err) = map_err {
+            return Err(SuramakError::Io(err));
+        }
+        Ok(Self { view, len })
+    }
+
+    fn as_f32(&self) -> &[f32] {
+        // SAFETY: MapViewOfFile returns an allocation-granularity (64 KiB) aligned
+        // read-only pointer; `len` is validated to be a multiple of 4.
+        unsafe { std::slice::from_raw_parts(self.view.Value as *const f32, self.len / 4) }
+    }
+
+    fn advise_dontneed(&self, start_sample: usize, end_sample: usize) {
+        use windows_sys::Win32::System::Memory::DiscardVirtualMemory;
+        if end_sample <= start_sample {
+            return;
+        }
+        const PAGE: usize = 4096;
+        let byte_start = start_sample.saturating_mul(4).min(self.len);
+        let byte_end = end_sample.saturating_mul(4).min(self.len);
+        let aligned_start = (byte_start / PAGE) * PAGE;
+        let aligned_end = byte_end.div_ceil(PAGE).saturating_mul(PAGE).min(self.len);
+        let len = aligned_end.saturating_sub(aligned_start);
+        if len == 0 {
+            return;
+        }
+        // SAFETY: aligned_start..aligned_start+len stays inside the live view;
+        // DiscardVirtualMemory is a best-effort residency hint on read-only file views.
+        unsafe {
+            let ptr = (self.view.Value as *mut u8).add(aligned_start).cast();
+            let _ = DiscardVirtualMemory(ptr, len);
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        use windows_sys::Win32::System::Memory::UnmapViewOfFile;
+        // SAFETY: `self.view` came directly from `MapViewOfFile`.
+        unsafe {
+            let _ = UnmapViewOfFile(self.view);
+        }
+    }
+}
+
 /// The pure-`std::fs` window reader behind the Windows fallback.
 ///
 /// It reads a `.pcm32` through one reusable [`WINDOW_BYTES`] buffer with
@@ -456,7 +621,7 @@ impl WindowPcmReader {
         &self.samples
     }
 
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     fn into_samples(self) -> Vec<f32> {
         self.samples
     }
@@ -670,17 +835,23 @@ mod tests {
     }
 
     /// The platform choice is a compile-time fact, asserted where it is
-    /// compiled: unix maps, the fallback reads windows.
-    #[cfg(unix)]
+    /// compiled: unix and Windows both select zero-copy `mmap`.
+    #[cfg(any(unix, windows))]
     #[test]
-    fn unix_selects_the_mmap_backend() {
-        let path = temp_file("backend-unix");
-        write_samples(&path, &[0.0; 4]);
+    fn platform_selects_the_mmap_backend() {
+        let path = temp_file("backend-mmap");
+        let samples: Vec<f32> = (0..4096).map(|i| (i as f32) * 0.0001).collect();
+        write_samples(&path, &samples);
         let slice = PcmSlice::open_temp(&path).expect("open temp");
         assert_eq!(slice.backend(), "mmap");
+        assert_eq!(slice.as_slice().len(), samples.len());
+        slice.advise_dontneed(0, 2048);
+        assert_eq!(slice.as_slice()[2048].to_bits(), samples[2048].to_bits());
+        drop(slice);
+        assert!(!path.exists(), "Drop must unmap and delete the temp file");
     }
 
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     #[test]
     fn the_fallback_selects_the_windowed_backend() {
         let path = temp_file("backend-window");
@@ -689,8 +860,8 @@ mod tests {
         assert_eq!(slice.backend(), "read_exact_at");
     }
 
-    /// `open_temp` maps on unix and must expose the same bits; dropping it
-    /// deletes the temp file (the RAII contract).
+    /// `open_temp` maps on unix/Windows and must expose the same bits; dropping
+    /// it deletes the temp file (the RAII contract).
     #[test]
     fn open_temp_maps_the_file_and_drop_deletes_it() {
         let path = temp_file("map");
@@ -700,9 +871,9 @@ mod tests {
         let slice = PcmSlice::open_temp(&path).expect("open temp");
         assert_eq!(slice.len(), samples.len());
         assert_eq!(slice.byte_len(), samples.len() * 4);
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         assert_eq!(slice.backend(), "mmap");
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         assert_eq!(slice.backend(), "read_exact_at");
         for (index, (read, expected)) in slice.as_slice().iter().zip(&samples).enumerate() {
             assert_eq!(read.to_bits(), expected.to_bits(), "sample {index}");

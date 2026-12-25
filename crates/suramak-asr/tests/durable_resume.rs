@@ -99,6 +99,7 @@ impl InferenceBackend for FixtureBackend {
                 source: durable.source.clone(),
                 model: durable.model.clone(),
                 language: durable.language.clone(),
+                detected_language: None,
                 audio_path: durable.audio_path.clone(),
                 segments,
             };
