@@ -46,7 +46,154 @@ const GGUF_MAGIC: &[u8; 4] = b"GGUF";
 /// Environment variable overriding the local SLM binary path.
 pub const SLM_BIN_ENV: &str = "SURAMAK_SLM_BIN";
 
-/// Candidate binary basenames checked next to the current executable and on `PATH`.
+/// Canonical id used in Model Manager and CLI (`suramak-cli models download slm-runtime`).
+pub const SLM_RUNTIME_ID: &str = "slm-runtime";
+
+/// Pinned upstream `ggml-org/llama.cpp` release tag for the optional local SLM
+/// sidecar runtime (M30.4, MIT license).
+pub const SLM_RUNTIME_VERSION: &str = "b13710";
+
+/// Archive format of a pinned [`SlmRuntimePackage`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlmRuntimeArchiveKind {
+    Zip,
+    TarGz,
+}
+
+/// A pinned upstream `llama.cpp` runtime sidecar archive for one target host (M30.4).
+///
+/// Downloaded on demand into [`crate::paths::slm_runtime_dir`] with exact byte-size
+/// and SHA-256 verification before extraction. Keeps `suramak` / `suramak-cli`
+/// `+crt-static` and `ggml`-isolated while eliminating the manual `llama-cli` hunt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SlmRuntimePackage {
+    /// Variant identifier (e.g. `"slm-runtime-win-vulkan"`, `"slm-runtime-macos-arm64"`).
+    pub id: &'static str,
+    pub display_name: &'static str,
+    pub os: &'static str,
+    pub arch: &'static str,
+    /// Whether this package is the default choice for `(os, arch)`.
+    pub is_default: bool,
+    pub version: &'static str,
+    pub license: &'static str,
+    pub archive_name: &'static str,
+    pub url: &'static str,
+    pub size_bytes: u64,
+    pub sha256: &'static str,
+    pub archive_kind: SlmRuntimeArchiveKind,
+    /// Executable filename expected after extraction (e.g. `llama-completion.exe`).
+    pub binary_name: &'static str,
+}
+
+/// Pinned upstream `ggml-org/llama.cpp` `b13710` official release binaries (MIT).
+///
+/// Every byte size and SHA-256 digest was verified directly against the
+/// `ggml-org/llama.cpp` `b13710` GitHub Release assets.
+pub const SLM_RUNTIME_PACKAGES: &[SlmRuntimePackage] = &[
+    SlmRuntimePackage {
+        id: "slm-runtime-win-vulkan",
+        display_name: "llama.cpp b13710 (Windows x64, Vulkan + CPU)",
+        os: "windows",
+        arch: "x86_64",
+        is_default: true,
+        version: SLM_RUNTIME_VERSION,
+        license: "MIT",
+        archive_name: "llama-b13710-bin-win-vulkan-x64.zip",
+        url: "https://github.com/ggml-org/llama.cpp/releases/download/b13710/llama-b13710-bin-win-vulkan-x64.zip",
+        size_bytes: 31_191_983,
+        sha256: "0fc304dd213c509effb10065311497023d1e708f69e0a7aee3a666812d4fd0e4",
+        archive_kind: SlmRuntimeArchiveKind::Zip,
+        binary_name: "llama-completion.exe",
+    },
+    SlmRuntimePackage {
+        id: "slm-runtime-win-cpu",
+        display_name: "llama.cpp b13710 (Windows x64, CPU)",
+        os: "windows",
+        arch: "x86_64",
+        is_default: false,
+        version: SLM_RUNTIME_VERSION,
+        license: "MIT",
+        archive_name: "llama-b13710-bin-win-cpu-x64.zip",
+        url: "https://github.com/ggml-org/llama.cpp/releases/download/b13710/llama-b13710-bin-win-cpu-x64.zip",
+        size_bytes: 27_791_539,
+        sha256: "bcb60afc6f5d6ef4bb534fc150429d91862a2d1596aa6a7994a03464664593b8",
+        archive_kind: SlmRuntimeArchiveKind::Zip,
+        binary_name: "llama-completion.exe",
+    },
+    SlmRuntimePackage {
+        id: "slm-runtime-macos-arm64",
+        display_name: "llama.cpp b13710 (macOS Apple Silicon, Metal)",
+        os: "macos",
+        arch: "aarch64",
+        is_default: true,
+        version: SLM_RUNTIME_VERSION,
+        license: "MIT",
+        archive_name: "llama-b13710-bin-macos-arm64.tar.gz",
+        url: "https://github.com/ggml-org/llama.cpp/releases/download/b13710/llama-b13710-bin-macos-arm64.tar.gz",
+        size_bytes: 17_924_224,
+        sha256: "b7230e12bf630c17c6a152aed77c5c9f9e2e154203013c0e54d5c1be7febb55d",
+        archive_kind: SlmRuntimeArchiveKind::TarGz,
+        binary_name: "llama-completion",
+    },
+    SlmRuntimePackage {
+        id: "slm-runtime-linux-cpu",
+        display_name: "llama.cpp b13710 (Linux x64, CPU)",
+        os: "linux",
+        arch: "x86_64",
+        is_default: true,
+        version: SLM_RUNTIME_VERSION,
+        license: "MIT",
+        archive_name: "llama-b13710-bin-ubuntu-x64.tar.gz",
+        url: "https://github.com/ggml-org/llama.cpp/releases/download/b13710/llama-b13710-bin-ubuntu-x64.tar.gz",
+        size_bytes: 24_832_713,
+        sha256: "6ba5cdcfdaba4168a839c376a87619314eaa0fa2722d8e2653572556d8387c1c",
+        archive_kind: SlmRuntimeArchiveKind::TarGz,
+        binary_name: "llama-completion",
+    },
+    SlmRuntimePackage {
+        id: "slm-runtime-linux-vulkan",
+        display_name: "llama.cpp b13710 (Linux x64, Vulkan)",
+        os: "linux",
+        arch: "x86_64",
+        is_default: false,
+        version: SLM_RUNTIME_VERSION,
+        license: "MIT",
+        archive_name: "llama-b13710-bin-ubuntu-vulkan-x64.tar.gz",
+        url: "https://github.com/ggml-org/llama.cpp/releases/download/b13710/llama-b13710-bin-ubuntu-vulkan-x64.tar.gz",
+        size_bytes: 29_525_853,
+        sha256: "1dd42dd0b69bb98b264485ddcdd2b4c800de9323a975dc24252cf1055b9cc411",
+        archive_kind: SlmRuntimeArchiveKind::TarGz,
+        binary_name: "llama-completion",
+    },
+];
+
+/// Returns the default pinned runtime package for `(os, arch)`.
+pub fn runtime_package_for(os: &str, arch: &str) -> Option<&'static SlmRuntimePackage> {
+    SLM_RUNTIME_PACKAGES
+        .iter()
+        .find(|p| p.os == os && p.arch == arch && p.is_default)
+        .or_else(|| {
+            SLM_RUNTIME_PACKAGES
+                .iter()
+                .find(|p| p.os == os && p.arch == arch)
+        })
+}
+
+/// Returns the default pinned runtime package for the current desktop host.
+pub fn current_host_runtime_package() -> Option<&'static SlmRuntimePackage> {
+    runtime_package_for(std::env::consts::OS, std::env::consts::ARCH)
+}
+
+/// Resolves `"slm-runtime"` (current host default) or an explicit variant id.
+pub fn runtime_package_by_id(id: &str) -> Option<&'static SlmRuntimePackage> {
+    if id == SLM_RUNTIME_ID {
+        return current_host_runtime_package();
+    }
+    SLM_RUNTIME_PACKAGES.iter().find(|p| p.id == id)
+}
+
+/// Candidate binary basenames checked in the managed runtime dir, next to the
+/// current executable, and on `PATH`.
 #[cfg(windows)]
 const RUNTIME_BIN_NAMES: &[&str] = &["suramak-slm.exe", "llama-completion.exe", "llama-cli.exe"];
 
@@ -57,19 +204,51 @@ const RUNTIME_BIN_NAMES: &[&str] = &["suramak-slm", "llama-completion", "llama-c
 ///
 /// Search order:
 /// 1. `SURAMAK_SLM_BIN` environment variable (if set and points to an existing file).
-/// 2. Sibling of the current executable (`suramak-slm`, `llama-completion`, `llama-cli`).
-/// 3. `PATH` lookup for the same candidate names.
+/// 2. Managed runtime directory (`<data_dir>/runtime/slm/`, M30.4).
+/// 3. Sibling of the current executable (`suramak-slm`, `llama-completion`, `llama-cli`).
+/// 4. `PATH` lookup for the same candidate names.
 pub fn discover_runtime_binary() -> Option<PathBuf> {
     let env_bin = std::env::var_os(SLM_BIN_ENV);
+    let managed_dir = crate::paths::slm_runtime_dir().ok();
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf));
     let path_var = std::env::var_os("PATH");
-    discover_runtime_binary_in(env_bin.as_deref(), exe_dir.as_deref(), path_var.as_deref())
+    discover_runtime_binary_in(
+        env_bin.as_deref(),
+        managed_dir.as_deref(),
+        exe_dir.as_deref(),
+        path_var.as_deref(),
+    )
+}
+
+/// Returns the installed managed runtime binary inside `managed_dir`, if present.
+pub fn managed_runtime_binary(managed_dir: &Path) -> Option<PathBuf> {
+    for name in RUNTIME_BIN_NAMES {
+        let candidate = managed_dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    // Also tolerate a single nested release subdirectory (e.g. `llama-b13710/`).
+    let entries = std::fs::read_dir(managed_dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            for name in RUNTIME_BIN_NAMES {
+                let candidate = path.join(name);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn discover_runtime_binary_in(
     env_bin: Option<&std::ffi::OsStr>,
+    managed_dir: Option<&Path>,
     exe_dir: Option<&Path>,
     path_var: Option<&std::ffi::OsStr>,
 ) -> Option<PathBuf> {
@@ -77,6 +256,12 @@ fn discover_runtime_binary_in(
         let candidate = PathBuf::from(raw);
         if candidate.is_file() {
             return Some(candidate);
+        }
+    }
+
+    if let Some(dir) = managed_dir {
+        if let Some(found) = managed_runtime_binary(dir) {
+            return Some(found);
         }
     }
 
@@ -101,6 +286,327 @@ fn discover_runtime_binary_in(
     }
 
     None
+}
+
+/// Downloads, SHA-256-verifies, and atomically installs a pinned local SLM
+/// runtime sidecar package into `dest_dir` (typically [`crate::paths::slm_runtime_dir`]).
+///
+/// Returning `false` from `on_progress` cancels the download cleanly (leaving
+/// `.part` for resume and never touching an existing installation).
+pub fn install_slm_runtime_with_progress(
+    pkg: &SlmRuntimePackage,
+    dest_dir: &Path,
+    on_progress: &mut dyn FnMut(u64, Option<u64>) -> bool,
+) -> Result<PathBuf, SuramakError> {
+    install_slm_runtime_from_url_with_progress(pkg, pkg.url, dest_dir, on_progress)
+}
+
+/// Same as [`install_slm_runtime_with_progress`] with an explicit URL (enables
+/// hermetic local-server verification tests).
+pub fn install_slm_runtime_from_url_with_progress(
+    pkg: &SlmRuntimePackage,
+    url: &str,
+    dest_dir: &Path,
+    on_progress: &mut dyn FnMut(u64, Option<u64>) -> bool,
+) -> Result<PathBuf, SuramakError> {
+    let parent = dest_dir.parent().unwrap_or(dest_dir);
+    std::fs::create_dir_all(parent)?;
+
+    // Archive + extracted binaries (~4× archive headroom to avoid partial fills).
+    let headroom = pkg.size_bytes.saturating_mul(4);
+    crate::download::check_space(parent, headroom)?;
+
+    let archive_path = parent.join(format!(".{}.download", pkg.archive_name));
+    if archive_path.is_file() {
+        let _ = std::fs::remove_file(&archive_path);
+    }
+
+    let total = Some(pkg.size_bytes);
+    crate::download::download_with_progress_checked(url, &archive_path, pkg.sha256, |done| {
+        on_progress(done, total)
+    })?;
+
+    // Re-verify both exact byte length and SHA-256 on disk before extraction so
+    // a corrupt or truncated archive can never touch `dest_dir`.
+    if let Err(err) = crate::download::check_size(&archive_path, pkg.size_bytes)
+        .and_then(|()| crate::download::verify_sha256(&archive_path, pkg.sha256))
+    {
+        let _ = std::fs::remove_file(&archive_path);
+        return Err(err);
+    }
+
+    let staging = parent.join(format!(".slm-runtime-staging-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&staging);
+    std::fs::create_dir_all(&staging)?;
+
+    let extract_res = extract_runtime_archive(&archive_path, pkg.archive_kind, &staging);
+    let _ = std::fs::remove_file(&archive_path);
+    if let Err(err) = extract_res {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(err);
+    }
+
+    let staged_bin = staging.join(pkg.binary_name);
+    if !staged_bin.is_file() {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(SuramakError::Zip(format!(
+            "downloaded runtime archive '{}' is missing required binary '{}'",
+            pkg.archive_name, pkg.binary_name
+        )));
+    }
+
+    // Atomic directory swap (backup old dir on Windows/Unix so a failed rename
+    // never loses a working install).
+    let backup = parent.join(format!(".slm-runtime-old-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&backup);
+    let had_existing = dest_dir.exists();
+    if had_existing {
+        std::fs::rename(dest_dir, &backup)?;
+    }
+    if let Err(err) = std::fs::rename(&staging, dest_dir) {
+        if had_existing {
+            let _ = std::fs::rename(&backup, dest_dir);
+        }
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(err.into());
+    }
+    if had_existing {
+        let _ = std::fs::remove_dir_all(&backup);
+    }
+
+    Ok(dest_dir.join(pkg.binary_name))
+}
+
+/// Removes the managed local SLM runtime directory (and any leftover `.part`
+/// archive next to it). Returns `true` if anything was deleted.
+pub fn remove_slm_runtime(dest_dir: &Path) -> Result<bool, SuramakError> {
+    let mut removed = false;
+    if dest_dir.exists() {
+        std::fs::remove_dir_all(dest_dir)?;
+        removed = true;
+    }
+    if let Some(parent) = dest_dir.parent() {
+        for pkg in SLM_RUNTIME_PACKAGES {
+            let dl = parent.join(format!(".{}.download", pkg.archive_name));
+            let part = crate::download::part_path(&dl);
+            for path in [dl, part] {
+                if path.is_file() {
+                    let _ = std::fs::remove_file(&path);
+                    removed = true;
+                }
+            }
+        }
+    }
+    Ok(removed)
+}
+
+/// Validates a relative archive entry path (rejects absolute paths, drive
+/// prefixes, and `..` traversal) and optionally strips a single leading
+/// top-level release folder (e.g. `llama-b13710/`).
+fn sanitize_archive_rel_path(
+    raw: &Path,
+    strip_prefix: Option<&str>,
+) -> Result<Option<PathBuf>, SuramakError> {
+    use std::path::Component;
+
+    let mut clean = Vec::new();
+    for component in raw.components() {
+        match component {
+            Component::Normal(part) => clean.push(part.to_os_string()),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(SuramakError::Zip(format!(
+                    "unsafe path in runtime archive: {}",
+                    raw.display()
+                )));
+            }
+        }
+    }
+    if clean.is_empty() {
+        return Ok(None);
+    }
+    if let Some(prefix) = strip_prefix {
+        if clean.first().and_then(|s| s.to_str()) == Some(prefix) {
+            clean.remove(0);
+        }
+    }
+    if clean.is_empty() {
+        return Ok(None);
+    }
+    let mut out = PathBuf::new();
+    for part in clean {
+        out.push(part);
+    }
+    Ok(Some(out))
+}
+
+/// Detects whether every entry in `paths` shares one single leading directory
+/// component (like `llama-b13710/...` in upstream `.tar.gz` releases).
+fn common_top_dir(paths: &[PathBuf]) -> Option<String> {
+    use std::path::Component;
+    let mut candidate: Option<String> = None;
+    let mut saw_nested = false;
+    for path in paths {
+        let parts: Vec<String> = path
+            .components()
+            .filter_map(|c| match c {
+                Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+                _ => None,
+            })
+            .collect();
+        if parts.is_empty() {
+            continue;
+        }
+        if parts.len() == 1 {
+            // A root-level file (not a directory prefix) means archive is flat.
+            if let Some(ref existing) = candidate {
+                if existing != &parts[0] {
+                    return None;
+                }
+            } else {
+                candidate = Some(parts[0].clone());
+            }
+        } else {
+            saw_nested = true;
+            match &candidate {
+                Some(existing) if existing == &parts[0] => {}
+                None => candidate = Some(parts[0].clone()),
+                _ => return None,
+            }
+        }
+    }
+    if saw_nested {
+        candidate
+    } else {
+        None
+    }
+}
+
+/// Extracts a verified `.zip` or `.tar.gz` runtime archive into `staging_dir`
+/// with path-traversal protection and Unix executable/symlink preservation.
+pub(crate) fn extract_runtime_archive(
+    archive_path: &Path,
+    kind: SlmRuntimeArchiveKind,
+    staging_dir: &Path,
+) -> Result<(), SuramakError> {
+    match kind {
+        SlmRuntimeArchiveKind::Zip => extract_runtime_zip(archive_path, staging_dir),
+        SlmRuntimeArchiveKind::TarGz => extract_runtime_targz(archive_path, staging_dir),
+    }
+}
+
+fn extract_runtime_zip(archive_path: &Path, staging_dir: &Path) -> Result<(), SuramakError> {
+    let file = std::fs::File::open(archive_path)?;
+    let mut archive = zip::ZipArchive::new(file)
+        .map_err(|err| SuramakError::Zip(format!("invalid runtime zip archive: {err}")))?;
+
+    let mut raw_paths = Vec::with_capacity(archive.len());
+    for i in 0..archive.len() {
+        let entry = archive
+            .by_index(i)
+            .map_err(|err| SuramakError::Zip(err.to_string()))?;
+        raw_paths.push(PathBuf::from(entry.name()));
+    }
+    let strip = common_top_dir(&raw_paths);
+
+    for i in 0..archive.len() {
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|err| SuramakError::Zip(err.to_string()))?;
+        let Some(rel) = sanitize_archive_rel_path(Path::new(entry.name()), strip.as_deref())?
+        else {
+            continue;
+        };
+        let out_path = staging_dir.join(&rel);
+        if entry.is_dir() {
+            std::fs::create_dir_all(&out_path)?;
+            continue;
+        }
+        if let Some(parent) = out_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut out = std::fs::File::create(&out_path)?;
+        std::io::copy(&mut entry, &mut out)?;
+        #[cfg(unix)]
+        if let Some(mode) = entry.unix_mode() {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&out_path, std::fs::Permissions::from_mode(mode));
+        }
+    }
+    Ok(())
+}
+
+fn extract_runtime_targz(archive_path: &Path, staging_dir: &Path) -> Result<(), SuramakError> {
+    // First pass: collect entry paths to detect single top-level directory and
+    // reject unsafe paths before writing a single byte.
+    let raw_paths = {
+        let file = std::fs::File::open(archive_path)?;
+        let gz = flate2::read::GzDecoder::new(file);
+        let mut tar = tar::Archive::new(gz);
+        let mut paths = Vec::new();
+        for entry in tar
+            .entries()
+            .map_err(|err| SuramakError::Zip(format!("invalid runtime tar.gz archive: {err}")))?
+        {
+            let entry = entry.map_err(|err| SuramakError::Zip(err.to_string()))?;
+            let path = entry
+                .path()
+                .map_err(|err| SuramakError::Zip(err.to_string()))?
+                .into_owned();
+            // Reject traversal upfront.
+            let _ = sanitize_archive_rel_path(&path, None)?;
+            paths.push(path);
+        }
+        paths
+    };
+    let strip = common_top_dir(&raw_paths);
+
+    let file = std::fs::File::open(archive_path)?;
+    let gz = flate2::read::GzDecoder::new(file);
+    let mut tar = tar::Archive::new(gz);
+    for entry in tar
+        .entries()
+        .map_err(|err| SuramakError::Zip(format!("invalid runtime tar.gz archive: {err}")))?
+    {
+        let mut entry = entry.map_err(|err| SuramakError::Zip(err.to_string()))?;
+        let raw_path = entry
+            .path()
+            .map_err(|err| SuramakError::Zip(err.to_string()))?
+            .into_owned();
+        let Some(rel) = sanitize_archive_rel_path(&raw_path, strip.as_deref())? else {
+            continue;
+        };
+        let out_path = staging_dir.join(&rel);
+        let entry_type = entry.header().entry_type();
+        if entry_type.is_dir() {
+            std::fs::create_dir_all(&out_path)?;
+        } else if entry_type.is_file() {
+            if let Some(parent) = out_path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let mut out = std::fs::File::create(&out_path)?;
+            std::io::copy(&mut entry, &mut out)?;
+            #[cfg(unix)]
+            if let Ok(mode) = entry.header().mode() {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&out_path, std::fs::Permissions::from_mode(mode));
+            }
+        } else if entry_type.is_symlink() {
+            if let Ok(Some(target)) = entry.link_name() {
+                // Reject symlinks escaping `staging_dir`.
+                let _ = sanitize_archive_rel_path(&target, None)?;
+                #[cfg(unix)]
+                {
+                    if let Some(parent) = out_path.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    let _ = std::fs::remove_file(&out_path);
+                    std::os::unix::fs::symlink(&target, &out_path)?;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Strips `<think>...</think>` reasoning blocks (case-insensitive) emitted by
@@ -134,6 +640,19 @@ pub fn strip_thinking_blocks(raw: &str) -> String {
     }
 
     out.trim().to_string()
+}
+
+/// Cleans raw stdout from `llama-completion` / `llama-cli` subprocesses:
+/// removes `<think>...</think>` blocks and strips trailing end-of-generation
+/// markers (`[end of text]`, `<|im_end|>`, `<|eot_id|>`).
+pub fn clean_slm_output(raw: &str) -> String {
+    let mut cleaned = strip_thinking_blocks(raw);
+    for suffix in ["[end of text]", "<|im_end|>", "<|eot_id|>"] {
+        while let Some(stripped) = cleaned.strip_suffix(suffix) {
+            cleaned = stripped.trim().to_string();
+        }
+    }
+    cleaned
 }
 
 /// Verifies that the host has enough RAM to load `model` safely without paging.
@@ -272,6 +791,29 @@ impl SlmProcessExecutor for SubprocessSlmExecutor {
         }
         let bin = self.resolve_binary()?;
 
+        // Write system & user prompts to RAII-cleaned temp UTF-8 files so long
+        // meeting transcripts never hit Windows's 32 KB CreateProcessW argv limit
+        // and JSON quotes never risk OS/CRT argv-parsing surprises.
+        struct TempPromptFile(PathBuf);
+        impl Drop for TempPromptFile {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        static PROMPT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = PROMPT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let pid = std::process::id();
+        let sys_path = std::env::temp_dir().join(format!("suramak-slm-sys-{pid}-{seq}.txt"));
+        let usr_path = std::env::temp_dir().join(format!("suramak-slm-usr-{pid}-{seq}.txt"));
+        std::fs::write(&sys_path, invocation.system.as_bytes()).map_err(|err| {
+            SuramakError::Polish(format!("failed to write SLM system prompt file: {err}"))
+        })?;
+        let _sys_guard = TempPromptFile(sys_path.clone());
+        std::fs::write(&usr_path, invocation.user.as_bytes()).map_err(|err| {
+            SuramakError::Polish(format!("failed to write SLM prompt file: {err}"))
+        })?;
+        let _usr_guard = TempPromptFile(usr_path.clone());
+
         let mut cmd = Command::new(&bin);
         cmd.arg("--model")
             .arg(invocation.model_path)
@@ -284,10 +826,11 @@ impl SlmProcessExecutor for SubprocessSlmExecutor {
             .arg("--temp")
             .arg("0")
             .arg("--no-display-prompt")
-            .arg("--system-prompt")
-            .arg(invocation.system)
-            .arg("--prompt")
-            .arg(invocation.user)
+            .arg("--single-turn")
+            .arg("--system-prompt-file")
+            .arg(&sys_path)
+            .arg("--file")
+            .arg(&usr_path)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -375,7 +918,7 @@ impl SlmProcessExecutor for SubprocessSlmExecutor {
             return Err(SuramakError::Polish(reason));
         }
 
-        Ok(strip_thinking_blocks(&stdout))
+        Ok(clean_slm_output(&stdout))
     }
 }
 
@@ -857,6 +1400,15 @@ mod tests {
     }
 
     #[test]
+    fn clean_slm_output_strips_thinking_and_end_of_text_markers() {
+        assert_eq!(
+            clean_slm_output("<think>plan</think>{\"ok\":true} [end of text]\n"),
+            "{\"ok\":true}"
+        );
+        assert_eq!(clean_slm_output("{\"ok\":true}<|im_end|>"), "{\"ok\":true}");
+    }
+
+    #[test]
     fn strip_thinking_blocks_handles_closed_multiple_case_and_unclosed() {
         assert_eq!(
             strip_thinking_blocks("<think>step 1\nstep 2</think>\n{\"ok\":true}"),
@@ -1115,22 +1667,208 @@ mod tests {
     }
 
     #[test]
-    fn discover_runtime_binary_prefers_env_then_sibling() {
+    fn discover_runtime_binary_prefers_env_then_managed_then_sibling() {
         let dir = temp_slm_dir("discover");
+        let managed = dir.join("managed");
+        let sibling = dir.join("sibling");
+        std::fs::create_dir_all(&managed).unwrap();
+        std::fs::create_dir_all(&sibling).unwrap();
+
         let env_file = dir.join("custom-slm.bin");
-        let sib_file = dir.join(RUNTIME_BIN_NAMES[0]);
+        let managed_file = managed.join(RUNTIME_BIN_NAMES[1]);
+        let sib_file = sibling.join(RUNTIME_BIN_NAMES[0]);
         std::fs::write(&env_file, b"x").unwrap();
+        std::fs::write(&managed_file, b"m").unwrap();
         std::fs::write(&sib_file, b"y").unwrap();
 
         assert_eq!(
-            discover_runtime_binary_in(Some(env_file.as_os_str()), Some(&dir), None),
+            discover_runtime_binary_in(
+                Some(env_file.as_os_str()),
+                Some(&managed),
+                Some(&sibling),
+                None
+            ),
             Some(env_file.clone())
         );
         assert_eq!(
-            discover_runtime_binary_in(None, Some(&dir), None),
+            discover_runtime_binary_in(None, Some(&managed), Some(&sibling), None),
+            Some(managed_file)
+        );
+        assert_eq!(
+            discover_runtime_binary_in(None, None, Some(&sibling), None),
             Some(sib_file)
         );
-        assert_eq!(discover_runtime_binary_in(None, None, None), None);
+        assert_eq!(discover_runtime_binary_in(None, None, None, None), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pinned_runtime_packages_cover_all_three_desktop_platforms_with_valid_pins() {
+        for (os, arch) in [
+            ("windows", "x86_64"),
+            ("macos", "aarch64"),
+            ("linux", "x86_64"),
+        ] {
+            let pkg = runtime_package_for(os, arch)
+                .unwrap_or_else(|| panic!("missing default runtime package for {os}/{arch}"));
+            assert_eq!(pkg.license, "MIT");
+            assert_eq!(pkg.sha256.len(), 64);
+            assert!(pkg.sha256.chars().all(|c| c.is_ascii_hexdigit()));
+            assert!(pkg.size_bytes > 10_000_000);
+            assert!(pkg
+                .url
+                .starts_with("https://github.com/ggml-org/llama.cpp/releases/download/"));
+        }
+        assert!(runtime_package_by_id(SLM_RUNTIME_ID).is_some());
+    }
+
+    #[test]
+    fn extract_runtime_archive_supports_zip_targz_and_rejects_path_traversal() {
+        use sha2::{Digest, Sha256};
+
+        let dir = temp_slm_dir("archives");
+
+        // 1. Build a flat .zip containing `llama-completion.exe` + a helper dll.
+        let zip_path = dir.join("good.zip");
+        {
+            let file = std::fs::File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("llama-completion.exe", opts).unwrap();
+            zw.write_all(b"fake-bin").unwrap();
+            zw.start_file("ggml.dll", opts).unwrap();
+            zw.write_all(b"fake-dll").unwrap();
+            zw.finish().unwrap();
+        }
+        let zip_out = dir.join("zip-out");
+        std::fs::create_dir_all(&zip_out).unwrap();
+        extract_runtime_archive(&zip_path, SlmRuntimeArchiveKind::Zip, &zip_out).unwrap();
+        assert_eq!(
+            std::fs::read(zip_out.join("llama-completion.exe")).unwrap(),
+            b"fake-bin"
+        );
+        assert_eq!(
+            std::fs::read(zip_out.join("ggml.dll")).unwrap(),
+            b"fake-dll"
+        );
+
+        // 2. Build a single-prefix .tar.gz (`llama-b13710/llama-completion`).
+        let tgz_path = dir.join("good.tar.gz");
+        {
+            let file = std::fs::File::create(&tgz_path).unwrap();
+            let gz = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+            let mut tb = tar::Builder::new(gz);
+            let payload = b"fake-unix-bin";
+            let mut header = tar::Header::new_gnu();
+            header.set_size(payload.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            tb.append_data(&mut header, "llama-b13710/llama-completion", &payload[..])
+                .unwrap();
+            tb.into_inner().unwrap().finish().unwrap();
+        }
+        let tgz_out = dir.join("tgz-out");
+        std::fs::create_dir_all(&tgz_out).unwrap();
+        extract_runtime_archive(&tgz_path, SlmRuntimeArchiveKind::TarGz, &tgz_out).unwrap();
+        assert_eq!(
+            std::fs::read(tgz_out.join("llama-completion")).unwrap(),
+            b"fake-unix-bin"
+        );
+
+        // 3. Zip-slip traversal (`../escape.txt`) must be refused.
+        let bad_zip = dir.join("bad.zip");
+        {
+            let file = std::fs::File::create(&bad_zip).unwrap();
+            let mut zw = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("../escape.txt", opts).unwrap();
+            zw.write_all(b"evil").unwrap();
+            zw.finish().unwrap();
+        }
+        let bad_out = dir.join("bad-out");
+        std::fs::create_dir_all(&bad_out).unwrap();
+        let err = extract_runtime_archive(&bad_zip, SlmRuntimeArchiveKind::Zip, &bad_out)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("unsafe path"),
+            "expected traversal error: {err}"
+        );
+        assert!(!dir.join("escape.txt").exists());
+
+        // 4. End-to-end local HTTP download: corrupt sha256 fails cleanly, valid sha256 installs.
+        let zip_bytes = std::fs::read(&zip_path).unwrap();
+        let good_sha = format!("{:x}", Sha256::digest(&zip_bytes));
+        let serve_once = |body: Vec<u8>| -> String {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            std::thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut req_buf = [0u8; 1024];
+                    let _ = stream.read(&mut req_buf);
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(&body);
+                    let _ = stream.flush();
+                }
+            });
+            format!("http://{addr}/runtime.zip")
+        };
+
+        let runtime_dir = dir.join("install-root").join("slm");
+        let corrupt_pkg = SlmRuntimePackage {
+            id: "test-corrupt",
+            display_name: "test",
+            os: "windows",
+            arch: "x86_64",
+            is_default: true,
+            version: "test",
+            license: "MIT",
+            archive_name: "test.zip",
+            url: "",
+            size_bytes: zip_bytes.len() as u64,
+            sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+            archive_kind: SlmRuntimeArchiveKind::Zip,
+            binary_name: "llama-completion.exe",
+        };
+        let url_bad = serve_once(zip_bytes.clone());
+        assert!(
+            install_slm_runtime_from_url_with_progress(
+                &corrupt_pkg,
+                &url_bad,
+                &runtime_dir,
+                &mut |_, _| true
+            )
+            .is_err(),
+            "corrupt checksum must be rejected"
+        );
+        assert!(
+            !runtime_dir.exists(),
+            "failed verification must not create runtime_dir"
+        );
+
+        let good_sha_static: &'static str = Box::leak(good_sha.into_boxed_str());
+        let good_pkg = SlmRuntimePackage {
+            sha256: good_sha_static,
+            ..corrupt_pkg
+        };
+        let url_ok = serve_once(zip_bytes);
+        let installed = install_slm_runtime_from_url_with_progress(
+            &good_pkg,
+            &url_ok,
+            &runtime_dir,
+            &mut |_, _| true,
+        )
+        .unwrap();
+        assert_eq!(installed, runtime_dir.join("llama-completion.exe"));
+        assert!(installed.is_file());
+        assert!(remove_slm_runtime(&runtime_dir).unwrap());
+        assert!(!runtime_dir.exists());
+        assert!(!remove_slm_runtime(&runtime_dir).unwrap());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

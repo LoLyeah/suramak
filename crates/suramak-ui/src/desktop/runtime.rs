@@ -803,6 +803,10 @@ impl Runtime {
     fn sync_slm_state(&self, state: &mut AppState) {
         state.slm_rows = self.slm_rows();
         state.slm_runtime_available = discover_runtime_binary().is_some();
+        state.slm_runtime_managed = paths::slm_runtime_dir()
+            .ok()
+            .and_then(|dir| suramak_core::local_slm::managed_runtime_binary(&dir))
+            .is_some();
         state.slm_load_state = self.current_slm_load_state();
         state.set_polish_gate(self.polish_gate_reason());
         state.translation_gate_reason = self.translation_gate_reason();
@@ -1978,6 +1982,19 @@ impl Runtime {
                     self.start_library_backup(include_audio, dest, state);
                 }
                 Effect::DownloadSlmModel { id } => self.start_slm_download(&id, state),
+                Effect::DownloadSlmRuntime => self.start_slm_runtime_download(state),
+                Effect::DeleteSlmRuntime => {
+                    self.unload_local_slm();
+                    match paths::slm_runtime_dir()
+                        .and_then(|dir| suramak_core::local_slm::remove_slm_runtime(&dir))
+                    {
+                        Ok(_) => state.set_status("Removed local SLM runtime", false),
+                        Err(err) => {
+                            state.set_status(format!("could not remove local runtime: {err}"), true)
+                        }
+                    }
+                    self.sync_slm_state(state);
+                }
                 Effect::CancelSlmDownload => {
                     if let Some(job) = self.slm_download.as_ref() {
                         job.cancel.store(true, Ordering::Relaxed);
@@ -2817,6 +2834,94 @@ impl Runtime {
     /// Returns whether a new provisional revision was **published** (M9b): a
     /// line arrived, which is a discrete change the frame loop repaints for
     /// even though the recording's own cadence is the throttled meter one.
+    /// M30.4: starts a background SHA-256-verified download for the pinned
+    /// optional upstream `llama.cpp` local SLM runtime sidecar.
+    fn start_slm_runtime_download(&mut self, state: &mut AppState) {
+        if self.slm_download.is_some() {
+            state.set_status("a local download is already running", true);
+            return;
+        }
+        let Some(pkg) = suramak_core::local_slm::current_host_runtime_package() else {
+            state.set_status(
+                "no pinned local SLM runtime package is available for this platform",
+                true,
+            );
+            return;
+        };
+        let runtime_dir = match paths::slm_runtime_dir() {
+            Ok(dir) => dir,
+            Err(err) => {
+                state.set_status(format!("cannot resolve runtime dir: {err}"), true);
+                return;
+            }
+        };
+        let id = suramak_core::local_slm::SLM_RUNTIME_ID;
+        let progress = Arc::new(Mutex::new(DownloadProgress {
+            bytes_done: 0,
+            bytes_total: pkg.size_bytes,
+            files_done: 0,
+            files_total: 1,
+            file: Some(pkg.archive_name.to_string()),
+        }));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let result: Arc<Mutex<Option<Result<(), String>>>> = Arc::new(Mutex::new(None));
+
+        let thread_progress = Arc::clone(&progress);
+        let thread_cancel = Arc::clone(&cancel);
+        let thread_result = Arc::clone(&result);
+        let ctx = self.ctx.clone();
+        let spawned = thread::Builder::new()
+            .name("suramak-slm-runtime-dl".to_string())
+            .spawn(move || {
+                let mut on_progress = |done: u64, total: Option<u64>| {
+                    if let Ok(mut guard) = thread_progress.lock() {
+                        guard.bytes_done = done;
+                        if let Some(t) = total {
+                            guard.bytes_total = t;
+                        }
+                    }
+                    ctx.request_repaint();
+                    !thread_cancel.load(Ordering::Relaxed)
+                };
+                let outcome = suramak_core::local_slm::install_slm_runtime_with_progress(
+                    pkg,
+                    &runtime_dir,
+                    &mut on_progress,
+                )
+                .map(|_| ())
+                .map_err(|err| err.to_string());
+                if let Ok(mut guard) = thread_result.lock() {
+                    *guard = Some(outcome);
+                }
+                ctx.request_repaint();
+            });
+        match spawned {
+            Ok(_handle) => {
+                self.slm_download = Some(DownloadJob {
+                    id: id.to_string(),
+                    progress,
+                    cancel,
+                    result,
+                });
+                state.slm_download = Some(model_manager::DownloadState::Running {
+                    id: id.to_string(),
+                    bytes_done: 0,
+                    bytes_total: pkg.size_bytes,
+                    files_done: 0,
+                    files_total: 1,
+                    file: Some(pkg.archive_name.to_string()),
+                    cancelling: false,
+                });
+            }
+            Err(err) => {
+                state.slm_download = Some(model_manager::DownloadState::Failed {
+                    id: id.to_string(),
+                    message: format!("cannot start runtime download thread: {err}"),
+                });
+            }
+        }
+    }
+
     /// M17.2: starts a background resumable download for a pinned local SLM.
     fn start_slm_download(&mut self, id: &str, state: &mut AppState) {
         if self.slm_download.is_some() {
@@ -2940,7 +3045,12 @@ impl Runtime {
                     self.slm_download = None;
                     state.slm_download =
                         Some(model_manager::DownloadState::Done { id: id.clone() });
-                    state.set_status(format!("Downloaded local model {id}"), false);
+                    let msg = if id == suramak_core::local_slm::SLM_RUNTIME_ID {
+                        "Installed local SLM runtime".to_string()
+                    } else {
+                        format!("Downloaded local model {id}")
+                    };
+                    state.set_status(msg, false);
                     self.sync_slm_state(state);
                     changed = true;
                 }

@@ -149,7 +149,8 @@ fn print_local_polish() {
     match suramak_core::local_slm::discover_runtime_binary() {
         Some(bin) => println!("  runtime:    found at {}", bin.display()),
         None => println!(
-            "  runtime:    not installed — set SURAMAK_SLM_BIN or place llama-cli/suramak-slm next to suramak"
+            "  runtime:    not installed — run `suramak-cli models download slm-runtime` \
+             (or set SURAMAK_SLM_BIN / place suramak-slm next to suramak)"
         ),
     }
 }

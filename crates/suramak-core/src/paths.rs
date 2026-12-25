@@ -87,6 +87,14 @@ pub fn slm_models_dir() -> Result<PathBuf, SuramakError> {
     Ok(models_dir()?.join("slm"))
 }
 
+/// Returns the managed local SLM runtime directory (`data_dir/runtime/slm/`, M30.4).
+///
+/// Stores the optional, SHA-256-verified upstream `llama.cpp` sidecar binary and
+/// its co-located shared libraries isolated from `suramak`/`suramak-cli`.
+pub fn slm_runtime_dir() -> Result<PathBuf, SuramakError> {
+    Ok(data_dir()?.join("runtime").join("slm"))
+}
+
 /// Returns the audio recordings directory (`data_dir/audio/`).
 pub fn audio_dir() -> Result<PathBuf, SuramakError> {
     Ok(data_dir()?.join("audio"))

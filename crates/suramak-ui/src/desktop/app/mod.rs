@@ -1387,6 +1387,9 @@ pub struct AppState {
     pub slm_load_state: LocalSlmLoadState,
     /// M17.2: whether a local SLM runtime binary was discovered on this host.
     pub slm_runtime_available: bool,
+    /// M30.4: whether the local SLM runtime lives inside Suramak's managed
+    /// `<data_dir>/runtime/slm/` directory (and can be removed in-app).
+    pub slm_runtime_managed: bool,
     /// M17.2: resolved polish gate refusal reason (`None` when ready; synced
     /// with `polish_configured = polish_gate_reason.is_none()`).
     pub polish_gate_reason: Option<String>,
@@ -1693,6 +1696,10 @@ pub enum Effect {
     ExportLibraryBackup { include_audio: bool, dest: PathBuf },
     /// M17.2: download a pinned local SLM GGUF model in the background.
     DownloadSlmModel { id: String },
+    /// M30.4: download and SHA-256 verify the pinned optional local SLM runtime.
+    DownloadSlmRuntime,
+    /// M30.4: remove the managed local SLM runtime directory.
+    DeleteSlmRuntime,
     /// M17.2: cancel the in-flight local SLM download (preserves `.part`).
     CancelSlmDownload,
     /// M17.2: delete a downloaded local SLM GGUF (and any `.part`).
@@ -1812,6 +1819,7 @@ impl AppState {
             slm_download: None,
             slm_load_state: LocalSlmLoadState::Unloaded,
             slm_runtime_available: false,
+            slm_runtime_managed: false,
             polish_gate_reason: Some(polish::POLISH_SETUP_NOTE.to_string()),
             polish_warnings: Vec::new(),
             update_status: crate::updates::UpdateUiStatus::default(),

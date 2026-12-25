@@ -1438,8 +1438,8 @@ fn polish_section(
                     if slm_runtime_available {
                         "Local runtime binary found (isolated subprocess — offline, zero remote fallback)"
                     } else {
-                        "Local runtime binary not found — set SURAMAK_SLM_BIN or place suramak-slm \
-                         next to the app (never falls back to a remote endpoint)"
+                        "Local runtime not installed — download it in Models or set SURAMAK_SLM_BIN \
+                         (never falls back to a remote endpoint)"
                     },
                     tokens,
                     !slm_runtime_available,

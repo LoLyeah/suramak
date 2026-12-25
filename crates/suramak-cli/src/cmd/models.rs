@@ -135,10 +135,41 @@ fn list() -> Result<()> {
             slm.role
         );
     }
+    // M30.4: Optional pinned local SLM runtime sidecar (MIT, llama.cpp).
+    println!();
+    println!("Local Polish runtime (optional, MIT, isolated subprocess):");
+    if let Ok(rt_dir) = paths::slm_runtime_dir() {
+        println!("  runtime dir: {}", rt_dir.display());
+    }
+    if let Some(pkg) = suramak_core::local_slm::current_host_runtime_package() {
+        let installed = suramak_core::local_slm::discover_runtime_binary();
+        let state = match &installed {
+            Some(_) => "yes",
+            None => "-",
+        };
+        println!(
+            "  {:<18} {:>10} {:>10} {:<10} {:<10} {}",
+            suramak_core::local_slm::SLM_RUNTIME_ID,
+            human_size(pkg.size_bytes),
+            "-",
+            pkg.license,
+            state,
+            pkg.display_name
+        );
+        if let Some(path) = installed {
+            println!("  active binary: {}", path.display());
+        }
+    }
     Ok(())
 }
 
 fn download_model(id: &str, with_encoder: bool) -> Result<()> {
+    if let Some(pkg) = suramak_core::local_slm::runtime_package_by_id(id) {
+        if with_encoder {
+            println!("{id}: `--encoder` applies to whisper models only (ignored)");
+        }
+        return download_slm_runtime(pkg);
+    }
     if models::find_parakeet(id).is_some() {
         if with_encoder {
             println!("{id}: `--encoder` applies to whisper models only (ignored)");
@@ -254,6 +285,48 @@ fn download_parakeet() -> Result<()> {
     Ok(())
 }
 
+/// Downloads and verifies the pinned optional local SLM runtime sidecar (M30.4).
+fn download_slm_runtime(pkg: &'static suramak_core::local_slm::SlmRuntimePackage) -> Result<()> {
+    paths::ensure_dirs()?;
+    let runtime_dir = paths::slm_runtime_dir()?;
+    println!(
+        "downloading {} ({}, {}, {})",
+        pkg.id,
+        human_size(pkg.size_bytes),
+        pkg.version,
+        pkg.license
+    );
+    println!("  from {}", pkg.url);
+    println!("  to   {}", runtime_dir.display());
+    let bin = suramak_core::local_slm::install_slm_runtime_with_progress(
+        pkg,
+        &runtime_dir,
+        &mut |_, _| true,
+    )?;
+    println!(
+        "{} installed, sha256 {}… verified: {}",
+        pkg.id,
+        &pkg.sha256[..12],
+        bin.display()
+    );
+    Ok(())
+}
+
+/// Removes the managed local SLM runtime directory (M30.4).
+fn remove_slm_runtime() -> Result<()> {
+    let runtime_dir = paths::slm_runtime_dir()?;
+    if suramak_core::local_slm::remove_slm_runtime(&runtime_dir)? {
+        println!("removed {}", runtime_dir.display());
+    } else {
+        println!(
+            "{} is not installed ({})",
+            suramak_core::local_slm::SLM_RUNTIME_ID,
+            runtime_dir.display()
+        );
+    }
+    Ok(())
+}
+
 /// Downloads a pinned optional local SLM GGUF into `slm_models_dir()` (M17.2).
 fn download_slm(slm: &'static models::SlmModelInfo) -> Result<()> {
     paths::ensure_dirs()?;
@@ -344,6 +417,9 @@ fn download_encoder(info: &'static models::ModelInfo, models_dir: &Path) -> Resu
 }
 
 fn remove(id: &str) -> Result<()> {
+    if suramak_core::local_slm::runtime_package_by_id(id).is_some() {
+        return remove_slm_runtime();
+    }
     if models::find_parakeet(id).is_some() {
         return remove_parakeet();
     }
@@ -435,8 +511,9 @@ fn find_model(id: &str) -> Result<&'static models::ModelInfo> {
         .join(", ");
     models::find_model(id).ok_or_else(|| {
         anyhow::anyhow!(
-            "unknown model '{id}' (whisper: {}; local SLM: {slm_ids})",
-            model_ids()
+            "unknown model '{id}' (whisper: {}; local SLM: {slm_ids}; runtime: {})",
+            model_ids(),
+            suramak_core::local_slm::SLM_RUNTIME_ID
         )
     })
 }

@@ -485,8 +485,23 @@ fn slm_models_section(
             .font(FontId::new(16.0, crate::theme::sans_semibold()))
             .color(tokens.ink),
     );
+    let slm_download = state.slm_download.clone();
+    let any_downloading = slm_download.as_ref().is_some_and(DownloadState::is_running);
+    let runtime_pkg = suramak_core::local_slm::current_host_runtime_package();
+    let runtime_downloading = slm_download.as_ref().and_then(DownloadState::active_id)
+        == Some(suramak_core::local_slm::SLM_RUNTIME_ID);
+    let runtime_cancelling = runtime_downloading
+        && slm_download
+            .as_ref()
+            .is_some_and(DownloadState::is_cancelling);
+
     let runtime_note = if state.slm_runtime_available {
         "Local runtime ready — runs offline in an isolated subprocess (zero remote fallback)."
+    } else if let Some(pkg) = runtime_pkg {
+        // Shown right above the one-click download button below.
+        let _ = pkg;
+        "Local runtime not installed yet — download the verified llama.cpp helper below to run \
+         local Polish models offline (zero remote fallback)."
     } else {
         "Local runtime binary not detected — set SURAMAK_SLM_BIN or place suramak-slm next to the \
          app to run downloaded models offline."
@@ -504,11 +519,85 @@ fn slm_models_section(
         tokens,
         matches!(state.slm_load_state, LocalSlmLoadState::Failed(_)),
     );
+    ui.add_space(4.0);
+
+    if let Some(pkg) = runtime_pkg {
+        ui.horizontal_wrapped(|ui| {
+            if runtime_downloading {
+                if let Some(DownloadState::Running {
+                    bytes_done,
+                    bytes_total,
+                    ..
+                }) = &slm_download
+                {
+                    let pct = if *bytes_total > 0 {
+                        ((*bytes_done as f64 / *bytes_total as f64) * 100.0).min(100.0)
+                    } else {
+                        0.0
+                    };
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Downloading runtime ({pct:.0}% · {} / {})…",
+                            human_size(*bytes_done),
+                            human_size(*bytes_total),
+                        ))
+                        .font(FontId::new(11.5, FontFamily::Proportional))
+                        .color(tokens.ink_soft),
+                    );
+                }
+                let cancel_btn = controls::button(
+                    ui,
+                    tokens,
+                    motion,
+                    "slm-runtime-cancel",
+                    if runtime_cancelling {
+                        "Cancelling…"
+                    } else {
+                        "Cancel"
+                    },
+                    Tier::Secondary,
+                    !runtime_cancelling,
+                );
+                if cancel_btn.clicked() {
+                    effects.push(Effect::CancelSlmDownload);
+                }
+            } else if !state.slm_runtime_available {
+                let label = format!(
+                    "Download runtime ({} · {})",
+                    human_size(pkg.size_bytes),
+                    pkg.license
+                );
+                let dl_btn = controls::button(
+                    ui,
+                    tokens,
+                    motion,
+                    "slm-runtime-download",
+                    &label,
+                    Tier::Secondary,
+                    !any_downloading,
+                );
+                if dl_btn.clicked() {
+                    effects.push(Effect::DownloadSlmRuntime);
+                }
+            } else if state.slm_runtime_managed {
+                let rm_btn = controls::button(
+                    ui,
+                    tokens,
+                    motion,
+                    "slm-runtime-delete",
+                    "Remove runtime",
+                    Tier::Secondary,
+                    !any_downloading,
+                );
+                if rm_btn.clicked() {
+                    effects.push(Effect::DeleteSlmRuntime);
+                }
+            }
+        });
+    }
     ui.add_space(6.0);
 
     let slm_rows: Vec<SlmRowState> = state.slm_rows.clone();
-    let slm_download = state.slm_download.clone();
-    let any_downloading = slm_download.as_ref().is_some_and(DownloadState::is_running);
 
     if slm_rows.is_empty() {
         pane_caption(ui, "No pinned local Polish models loaded.", tokens, false);

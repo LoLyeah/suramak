@@ -529,7 +529,7 @@ pub fn download_files_with_progress(
 
 /// The pinned size check — a cheap pre-filter ahead of the sha256 (and the clear
 /// error for a truncated file).
-fn check_size(path: &Path, expected: u64) -> Result<(), SuramakError> {
+pub(crate) fn check_size(path: &Path, expected: u64) -> Result<(), SuramakError> {
     let actual = std::fs::metadata(path)?.len();
     if actual != expected {
         return Err(SuramakError::Download(format!(
