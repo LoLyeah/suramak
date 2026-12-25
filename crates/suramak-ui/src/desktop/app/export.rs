@@ -120,6 +120,7 @@ impl AppState {
             source: editor.transcript.source.clone(),
             model: editor.transcript.model.clone(),
             language: editor.transcript.language.clone(),
+            detected_language: editor.transcript.detected_language.clone(),
             audio_path: editor.transcript.audio_path.clone(),
             ..editor.transcript
         };

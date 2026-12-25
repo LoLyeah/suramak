@@ -183,14 +183,41 @@ fn rename_soft_delete_restore_and_purge_roundtrip() {
     assert_eq!(store.transcript_count().unwrap(), 0);
     assert!(store.list_transcripts().unwrap().is_empty());
     assert!(store.search("Renamed").unwrap().is_empty());
+    // Another connection opening now must not see a damaged index and rebuild
+    // it with the deleted text.
+    assert!(store.search_index_consistent().unwrap());
+    assert!(store.segment_index_consistent().unwrap());
 
     store.restore_transcript(t.id).unwrap();
     assert_eq!(store.transcript_count().unwrap(), 1);
     assert_eq!(store.search("Renamed").unwrap().len(), 1);
+    assert_eq!(store.search("Hello").unwrap().len(), 1);
+    assert!(store.search_index_consistent().unwrap());
+    assert!(store.segment_index_consistent().unwrap());
 
     store.soft_delete_transcript(t.id).unwrap();
     assert_eq!(store.purge_soft_deleted().unwrap(), 1);
     assert!(store.get_transcript(t.id).is_err());
+}
+
+#[test]
+fn a_located_audio_file_is_remembered_across_opens() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("library.db");
+    let moved = dir.path().join("dipindah").join("rapat é.wav");
+    let t = make_transcript("Moved");
+    {
+        let store = Store::open(&db_path).unwrap();
+        store.insert_transcript(&t).unwrap();
+        store.set_audio_path(t.id, &moved).unwrap();
+    }
+    let store = Store::open(&db_path).unwrap();
+    let got = store.get_transcript(t.id).unwrap();
+    assert_eq!(got.audio_path.as_deref(), Some(moved.as_path()));
+    assert_eq!(got.segments, t.segments);
+    // An unknown id is an error, not a silent no-op.
+    let stranger = make_transcript("Never stored");
+    assert!(store.set_audio_path(stranger.id, &moved).is_err());
 }
 
 #[test]

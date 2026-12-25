@@ -458,9 +458,6 @@ pub fn ui(
                 match slot {
                     ListSlot::Live(index) => {
                         let item = &state.library.items[index];
-                        if state.toasts.is_deferred(DeleteTarget::Transcript(item.id)) {
-                            continue;
-                        }
                         let at = super::local_time(item.created_at);
                         if day != Some(at.date_naive()) {
                             day = Some(at.date_naive());
@@ -475,11 +472,7 @@ pub fn ui(
                             id,
                             title: &item.title,
                             meta: &row_meta(item),
-                            badge: item
-                                .language
-                                .as_deref()
-                                .map(str::trim)
-                                .filter(|language| !language.is_empty()),
+                            badge: item.effective_language().map(str::trim),
                             selected: state.library.selected == Some(index)
                                 && state.route == super::Route::Editor,
                             arrival,
@@ -1320,11 +1313,11 @@ fn saved_recording_row(
                             command: suramak_playback::Command::Stop,
                         });
                     }
-                    state.defer_delete(
+                    effects.extend(state.defer_delete(
                         DeleteTarget::Recording(id),
                         &format!("“{}”", recording.title),
                         Instant::now(),
-                    );
+                    ));
                 }
             });
         });
@@ -1367,7 +1360,7 @@ mod tests {
             Vec::new(),
         );
         let target = DeleteTarget::Transcript(item.id);
-        state.on_library_loaded(vec![item], None);
+        state.on_library_loaded(vec![item.clone()], None);
         let painted = |state: &mut AppState| {
             let ctx = egui::Context::default();
             crate::theme::install_fonts(&ctx);
@@ -1396,12 +1389,17 @@ mod tests {
             found
         };
         assert!(painted(&mut state));
-        state.defer_delete(target, "Standup", Instant::now());
+        let _ = state.defer_delete(target, "Standup", Instant::now());
         assert!(
             !painted(&mut state),
             "hidden while the delete can be undone"
         );
-        state.undo_delete(target);
+        let _ = state.undo_delete(target);
+        assert!(matches!(
+            state.on_transcript_restored(Ok(())).as_slice(),
+            [Effect::RefreshLibrary]
+        ));
+        state.on_library_loaded(vec![item], None);
         assert!(painted(&mut state), "back where it was");
     }
 }

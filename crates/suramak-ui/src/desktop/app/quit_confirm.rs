@@ -116,8 +116,18 @@ pub fn ui(
                 QuitPromptKind::Recording => (
                     "Still recording".to_string(),
                     vec![
-                        "A recording is in progress — choose what happens to it before quitting."
-                            .to_string(),
+                        // Files added meanwhile start when it ends, so a quit
+                        // drops them whatever happens to the recording.
+                        match state.queued_on_quit() {
+                            0 => "A recording is in progress — choose what happens to it before \
+                                  quitting."
+                                .to_string(),
+                            waiting => format!(
+                                "Quitting also drops {} that {} not started yet.",
+                                super::count_noun(waiting, "file"),
+                                if waiting == 1 { "has" } else { "have" }
+                            ),
+                        },
                         "Stop & Save keeps the audio and transcribes it on the next launch."
                             .to_string(),
                     ],
@@ -369,6 +379,14 @@ mod tests {
             );
         }
         assert!(matches!(state.record, RecordState::Recording(_)));
+
+        // Files that wait for the recording are lost with it, so it says so.
+        state.deferred_imports = vec!["a.wav".into(), "b.wav".into()];
+        let output = run(&mut state, &mut effects, 0.1);
+        assert!(output.shapes.iter().any(|clipped| {
+            matches!(&clipped.shape, egui::Shape::Text(text)
+                if text.galley.text() == "Quitting also drops 2 files that have not started yet.")
+        }));
     }
 
     /// M16.1: the queue confirm is the same card with its own copy and two

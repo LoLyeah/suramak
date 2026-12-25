@@ -9,6 +9,22 @@ All notable changes to Suramak. Format: [Keep a Changelog](https://keepachangelo
 - **Pinned optional Local Polish runtime installer (M30.4):** Added SHA-256-verified upstream `llama.cpp` `b13710` (MIT) sidecar packages for Windows (`x86_64`, Vulkan+CPU / CPU), macOS (`aarch64`, Metal), and Linux (`x86_64`, CPU / Vulkan) with traversal-safe `.zip`/`.tar.gz` extraction into `<data_dir>/runtime/slm/` (`suramak-core::local_slm`, `paths::slm_runtime_dir`), keeping `suramak`/`suramak-cli` `+crt-static` and `ggml`-isolated. Exposed one-click **Download runtime / Remove runtime** in Desktop **Models → Local Polish** and `suramak-cli models download|remove slm-runtime`, hardened `SubprocessSlmExecutor` (`--single-turn`, UTF-8 prompt files, `[end of text]` cleanup), and published the formal 24-segment EN↔ID translation gate report (`docs/reports/M30d-local-polish-translation-gate.md`, keeping `translation_gate_passed = false` after catching CJK leakage on 3B and a `"never sends"` negation inversion on 4B).
 - **VAD-paced provisional live partials (M29.5):** Added `LiveVadMode` (`Off`, zero-dependency 512-sample frame-RMS `Energy`, and opt-in `vad-chunking` `Silero` reusing `suramak_asr::vad::window_has_speech` with automatic energy fallback), `LiveConfig::vad_paced()`, and separate `silent_windows_skipped()` accounting in `suramak-asr::live`. Desktop live recording (`Runtime::start_live`) now skips silent windows before hitting Whisper while keeping 1.5 s pre-roll overlap for the next spoken window and leaving the authoritative full-file Stop pass untouched.
 - **M29.4 macro-window re-gate report (`docs/reports/M29d-macro-windows-gate.md`):** Re-evaluated `macro_pipeline` under an asymmetric WER gate (`macro <= single + 0.5 pt`) across `tiny`, `small`, and `turbo-q5-0` on EN and ID 31–121 min clips (`Windows 11`, Vulkan GPU) and verified flat Whisper working set (`≤ +2.2 MB` across 31 → 121 min) alongside a `turbo-q5-0` C1 mid-sentence overlap drop (`+36.42 pt` EN WER) and Indonesian loop/parity misses. `MACRO_WINDOWS_ENABLED` remains `false` (honest HOLD/STOP).
+- **Rename, relocate, change speed (desktop):** Click a transcript's title to rename it. **Locate file…** now remembers where moved audio went. The player plays at 0.75× to 2× (voices get higher or lower with the speed).
+- **Find in the transcript, waiting files, toasts (desktop):** `Ctrl/⌘ F` finds text inside the open transcript. Files added during a recording or before the first model arrives wait and start by themselves. Finished and deleted items are announced in a small message with **Open** or **Undo**.
+- **Detected language is kept (schema v17):** An automatic run stores the language Whisper heard. The editor and the library show it, and translation and notes start from it.
+- **`cargo xtask`:** `doctor` checks the build tools, `check-versions` compares the desktop and Android versions, and `manifest` writes release update manifests from the same types the app reads.
+
+### Changed
+- **Desktop redesign:** The transcript starts right under a slim header, with one player along the bottom and Export and Notes as side sheets. Home, Models, Settings and the first start were rebuilt around one clear next step each, in plain words. Small windows, Reduce Motion, keyboard use and screen-reader labels are covered by tests.
+- **Failures say what to do:** A full disk, a refused file, a damaged file or a missing model each get their own explanation and a button that helps.
+- **Deletes can be undone for 10 seconds:** A deleted transcript leaves the list and search at once, and the disk when the time is up.
+- **Lighter on long work:** Editor frames stay well under 2 ms at 3,000 segments. A resumed download only needs space for what is still missing.
+- **Android jobs use the model you chose:** Background transcription takes the model from Settings when it is fully installed and fits the phone's memory, and the library refreshes when something changed instead of checking every second.
+
+### Fixed
+- **Quitting loses less:** Edits, names and settings are written before the app asks whether to quit, and the question also counts files that wait for a recording or a model.
+- **A crashed transcription engine recovers:** The file it stopped on is reported and the next one gets a fresh engine, so **Try again** works without restarting the app.
+- **Sleep during a recording:** Waking the computer no longer fills the whole gap with silence in memory (at most 5 seconds).
 
 ## [0.12.1] - 2026-12-25
 

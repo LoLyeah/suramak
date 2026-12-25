@@ -1198,6 +1198,9 @@ impl App {
                 let mut effects = shell.app.flush_all_edits();
                 effects.extend(shell.app.commit_deferred_deletes());
                 effects.extend(shell.app.flush_settings());
+                // Only the recording prompt gets here with files still waiting:
+                // it named them, and the log keeps which ones.
+                shell.app.abandon_queue();
                 effects
             })
             .unwrap_or_default();
@@ -1269,6 +1272,9 @@ impl App {
                         status.files_total,
                         status.file.as_deref(),
                     );
+                    if status.verifying {
+                        shell.app.model_manager.on_verifying();
+                    }
                     Vec::new()
                 }
                 (Some(result), Some(shell)) => shell.app.on_download_done(&status.id, result),
@@ -1631,17 +1637,12 @@ impl App {
     fn handle_quit_request(&mut self, event_loop: &ActiveEventLoop, source: QuitSource) {
         // Write everything first, on this thread: the prompt below only ever
         // reports work that really could not be saved.
-        let deletes_and_edits = self
+        let edits = self
             .shell
             .as_mut()
-            .map(|shell| {
-                let mut effects = shell.app.flush_all_edits();
-                effects.extend(shell.app.commit_deferred_deletes());
-                effects.extend(shell.app.flush_settings());
-                effects
-            })
+            .map(|shell| shell.app.save_before_quit_prompt())
             .unwrap_or_default();
-        self.apply(deletes_and_edits);
+        self.apply(edits);
         if let (Some(shell), Some(runtime)) = (self.shell.as_mut(), self.runtime.as_mut()) {
             if runtime.recording_save_running() {
                 match runtime.finish_recording_save_for_quit(&mut shell.app) {

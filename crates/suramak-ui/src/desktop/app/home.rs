@@ -13,7 +13,6 @@ use crate::app::controls::{self, Tier};
 use crate::motion::{self, Motion};
 use crate::theme::Tokens;
 
-use super::toast::DeleteTarget;
 use super::views::{paint_card, pane_title, PANE_PAD_X, PILL_CLEARANCE};
 use super::{error_card, fields, AppState, Effect, Job};
 
@@ -313,15 +312,9 @@ fn continue_card(
     state: &mut AppState,
     effects: &mut Vec<Effect>,
 ) {
-    let Some(index) = state
-        .library
-        .items
-        .iter()
-        .position(|item| !state.toasts.is_deferred(DeleteTarget::Transcript(item.id)))
-    else {
+    let Some(item) = state.library.items.first() else {
         return;
     };
-    let item = &state.library.items[index];
     let at = super::local_time(item.created_at);
     let day = super::library::day_label(at.date_naive(), chrono::Local::now().date_naive());
     ui.label(
@@ -377,7 +370,7 @@ fn continue_card(
         tokens.ink_soft,
     );
     if response.clicked() {
-        effects.extend(state.select_library(index));
+        effects.extend(state.select_library(0));
     }
 }
 

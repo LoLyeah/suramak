@@ -721,6 +721,8 @@ pub struct Editor {
     /// a fresh job. `current` only holds segments that are still aligned to
     /// their text; a stale or absent segment falls back to segment seeking.
     pub words: WordAlignment,
+    /// The transcript's name while it is being changed.
+    pub title_draft: Option<editor::TitleDraft>,
 }
 
 impl Editor {
@@ -742,6 +744,7 @@ impl Editor {
             translation_last_edit: None,
             translation_save_error: None,
             words: WordAlignment::default(),
+            title_draft: None,
         }
     }
 
@@ -1401,9 +1404,8 @@ pub struct AppState {
     settings_due: Option<Instant>,
     /// Files that wait for the first speech model to finish downloading.
     waiting_for_model: Vec<PathBuf>,
+    /// How fast transcripts play, until the app closes.
     pub playback_speed: f32,
-    /// Whether the playback engine can change speed; it hides the control.
-    pub can_set_speed: bool,
     /// M24B: the citation-verified notes sheet (shared with the phone).
     pub notes: crate::notes_sheet::NotesSheet,
     /// M25C: the open editor's session (session id, part count, transcribed
@@ -1580,8 +1582,16 @@ pub enum Effect {
     /// M14e: cancel the running model download (the transfer stops at its next
     /// chunk; the partial bytes stay for a resumed retry).
     CancelDownload,
-    /// Delete a transcript from the library (its segments cascade in the store).
+    /// Take a transcript out of the library and search; Undo can bring it back.
+    SoftDeleteTranscript { id: Uuid },
+    /// Undo a [`Effect::SoftDeleteTranscript`].
+    RestoreTranscript { id: Uuid },
+    /// Remove a transcript for good (its segments cascade in the store).
     DeleteTranscript { id: Uuid },
+    /// Keep a transcript's new name.
+    RenameTranscript { id: Uuid, title: String },
+    /// Keep where a transcript's audio is now.
+    SetAudioPath { id: Uuid, path: PathBuf },
     /// Write `settings.model_id = id`.
     SetDefaultModel { id: String },
     /// Enumerate input devices for the Audio sources checkbox list.
@@ -1670,6 +1680,8 @@ pub enum Effect {
         source: Option<PathBuf>,
         command: PlaybackCommand,
     },
+    /// Change how fast the open audio plays, now and after the next Play.
+    SetPlaybackSpeed { speed: f32 },
     /// Compute the open transcript's waveform envelope off the UI thread
     /// (M9b): the runtime decodes `path` once and answers through
     /// [`Runtime::peaks_status`]; the result lands on [`AppState::on_peaks_loaded`]
@@ -1885,7 +1897,6 @@ impl AppState {
             settings_due: None,
             waiting_for_model: Vec::new(),
             playback_speed: 1.0,
-            can_set_speed: false,
             notes: crate::notes_sheet::NotesSheet::new(),
             editor_session: None,
             waveform_zoom: (0.0, 1.0),
@@ -2396,9 +2407,10 @@ impl AppState {
         self.queue.waiting_items()
     }
 
-    /// M16.1: how many files quitting would drop (0 = no queue confirm).
+    /// M16.1: how many files quitting would drop (0 = no queue confirm): the
+    /// queue, plus files promised a start after the recording or the model.
     pub fn queued_on_quit(&self) -> usize {
-        self.queue.waiting_count()
+        self.queue.waiting_count() + self.deferred_imports.len() + self.waiting_for_model.len()
     }
 
     /// M16.1: drops every item that has not started and returns their names —
@@ -2409,6 +2421,12 @@ impl AppState {
             .drop_waiting()
             .iter()
             .map(QueueItem::name)
+            .chain(
+                self.deferred_imports
+                    .drain(..)
+                    .chain(self.waiting_for_model.drain(..))
+                    .map(|path| file_label(&path)),
+            )
             .collect();
         if !dropped.is_empty() {
             // The confirm already made the loss visible; the log keeps the
@@ -3572,9 +3590,8 @@ impl AppState {
                 effects.extend(self.start_next_from_queue(true));
                 effects
             }
-            // SEAM: `WorkerEvent::Died` (Lane B) lands here too: job_failed()
-            // keeps the queue and offers Retry, and the bridge restarts the
-            // worker on the next job.
+            // A worker that died reports its job here too; the bridge starts a
+            // new one for the next job, so the queue and "Try again" go on.
             WorkerEvent::Error { message, .. } => self.job_failed(message),
             // M9e (P2-2): the worker stopped the job at a stage boundary. The
             // job is gone (partial results were discarded by the pipeline).
@@ -3787,22 +3804,26 @@ impl AppState {
         self.editor_session = info;
     }
 
-    /// Deletes the open transcript: it leaves the screen now, and the library
-    /// once the Undo window has passed.
+    /// Deletes the open transcript: it leaves the screen and the library now,
+    /// and the disk once the Undo window has passed.
     pub fn delete_open_transcript(&mut self) -> Vec<Effect> {
         let Some(editor) = &self.editor else {
             return Vec::new();
         };
         let id = editor.transcript.id;
         let label = format!("“{}”", editor.transcript.title);
-        let effects = self.back_home();
-        self.defer_delete(toast::DeleteTarget::Transcript(id), &label, Instant::now());
+        let mut effects = self.back_home();
+        effects.extend(self.defer_delete(
+            toast::DeleteTarget::Transcript(id),
+            &label,
+            Instant::now(),
+        ));
         effects
     }
 
-    /// Delete executed → status + library refresh; the editor closes and the
-    /// route goes Home when the transcript it was showing is the one that was
-    /// deleted. Errors surface through the status line and change nothing.
+    /// Delete executed → library refresh; the editor closes and the route goes
+    /// Home when the transcript it was showing is the one that was deleted.
+    /// After an error the transcript stays hidden; the next start tries again.
     pub fn on_transcript_deleted(&mut self, id: Uuid, result: Result<(), String>) -> Vec<Effect> {
         // M15.7: an open search may still list rows of the deleted transcript;
         // re-running it drops them instead of leaving a dead result.
@@ -3829,9 +3850,14 @@ impl AppState {
                 effects
             }
             Err(err) => {
-                self.set_status(format!("The transcript could not be deleted: {err}"), true);
-                // Its row was hidden; it is still there.
-                vec![Effect::RefreshLibrary]
+                self.set_status(
+                    format!(
+                        "The transcript is hidden but not removed yet: {err}. Suramak tries again \
+                         at the next start."
+                    ),
+                    true,
+                );
+                Vec::new()
             }
         }
     }
@@ -4463,7 +4489,7 @@ impl AppState {
     /// effects the open produced (M9b: the waveform peaks job).
     fn open_editor(&mut self, transcript: Transcript) -> Vec<Effect> {
         let id = transcript.id;
-        let target = TargetLanguage::for_source(transcript.language.as_deref());
+        let target = TargetLanguage::for_transcript(&transcript);
         // M15.8: a run that belongs to the transcript being replaced is
         // cancelled at its next batch boundary; its late result is ignored
         // (the state below resets to Idle), so it can never land on the new one.
@@ -4577,14 +4603,33 @@ pub fn resolve_model_path(settings_model_id: &str, models_dir: &Path) -> Result<
     ))
 }
 
+/// A file name for a transcript title. A title is a source file name or
+/// anything the user typed, so only something that looks like a file ending is
+/// dropped ("v1.2 final" keeps its dot) and no character may leave the folder.
+fn title_stem(title: &str) -> String {
+    let title = title.trim();
+    let base = match title.rsplit_once('.') {
+        Some((base, ending))
+            if (2..=4).contains(&ending.len())
+                && ending.bytes().all(|byte| byte.is_ascii_alphanumeric())
+                && ending.bytes().any(|byte| byte.is_ascii_alphabetic()) =>
+        {
+            base
+        }
+        _ => title,
+    };
+    let stem = recording_file_stem(base.trim_matches(['.', ' ']));
+    if stem.is_empty() {
+        "transcript".to_string()
+    } else {
+        stem
+    }
+}
+
 /// Default export destination for a transcript title and format
 /// (`en.wav` + `md` → `$HOME/en.md`).
 pub fn default_dest(title: &str, format: ExportFormat) -> String {
-    let stem = Path::new(title)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("transcript");
+    let stem = title_stem(title);
     let dir = home_dir().unwrap_or_else(|| PathBuf::from("."));
     dir.join(format!("{stem}.{}", format.extension()))
         .to_string_lossy()
@@ -4594,12 +4639,7 @@ pub fn default_dest(title: &str, format: ExportFormat) -> String {
 /// Default PNG destination for a desktop quote card (`~/Pictures/Suramak/<stem>-quote.png`,
 /// falling back to `<data_dir>/quotes/<stem>-quote.png`, M18.2).
 pub fn default_quote_card_dest(title: &str) -> PathBuf {
-    let stem = Path::new(title)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .map(recording_file_stem)
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "transcript".to_string());
+    let stem = title_stem(title);
     let dir = home_dir()
         .map(|home| home.join("Pictures").join("Suramak"))
         .or_else(|| {
@@ -5377,6 +5417,24 @@ mod tests {
     }
 
     #[test]
+    fn a_typed_title_becomes_a_safe_file_name() {
+        for (title, stem) in [
+            ("en.wav", "en"),
+            ("Rapat v1.2 final", "Rapat v1.2 final"),
+            ("Rapat 24/12: anggaran", "Rapat 24-12- anggaran"),
+            (
+                "Recording 2026-10-13 14:05:33",
+                "Recording 2026-10-13 14-05-33",
+            ),
+            ("Q&A dr. Budi", "Q&A dr. Budi"),
+            ("..", "transcript"),
+            ("", "transcript"),
+        ] {
+            assert_eq!(title_stem(title), stem, "{title:?}");
+        }
+    }
+
+    #[test]
     fn recording_failure_is_shown_and_recoverable() {
         let mut state = recording_state();
         state.start_recording(Instant::now(), "2026-10-13 14:05:33");
@@ -5859,12 +5917,20 @@ mod tests {
         state.on_library_loaded(vec![open], None);
         assert_eq!(state.route, Route::Editor);
 
-        // Deleting goes Home at once; the store is asked when Undo has passed.
-        assert!(!state
-            .delete_open_transcript()
+        // Deleting goes Home at once and only marks the row; the rest waits
+        // until Undo has passed.
+        let effects = state.delete_open_transcript();
+        assert!(
+            effects.iter().any(
+                |effect| matches!(effect, Effect::SoftDeleteTranscript { id: gone } if *gone == id)
+            ),
+            "{effects:?}"
+        );
+        assert!(!effects
             .iter()
             .any(|effect| matches!(effect, Effect::DeleteTranscript { .. })));
         assert_eq!(state.route, Route::Home);
+        assert!(state.library.items.is_empty(), "gone from the list at once");
         let effects = state.tick(Instant::now() + toast::UNDO_WINDOW + Duration::from_secs(1));
         assert!(
             effects.iter().any(
@@ -5907,10 +5973,7 @@ mod tests {
         state.on_transcript_loaded(open.clone());
 
         let effects = state.on_transcript_deleted(open.id, Err("database is locked".to_string()));
-        assert!(
-            matches!(effects.as_slice(), [Effect::RefreshLibrary]),
-            "its row comes back: {effects:?}"
-        );
+        assert!(effects.is_empty(), "{effects:?}");
         assert_eq!(state.route, Route::Editor, "no navigation on failure");
         assert!(state.editor.is_some());
         let status = state.status.as_ref().unwrap();
@@ -7504,6 +7567,30 @@ mod tests {
             state.queue.waiting_items().is_empty(),
             "quitting drops the queued files"
         );
+    }
+
+    /// Files promised a later start are lost by a quit like queued ones, so
+    /// they are part of the question.
+    #[test]
+    fn quitting_counts_the_files_that_wait_for_a_recording_or_a_model() {
+        let mut state = AppState::new();
+        state.deferred_imports = vec![PathBuf::from("/a/after-recording.wav")];
+        state.waiting_for_model = vec![PathBuf::from("/a/after-download.wav")];
+        assert_eq!(
+            state.request_quit(QuitSource::WindowClose),
+            QuitAction::ShowQueueConfirm
+        );
+        assert_eq!(
+            state.quit_prompt.as_ref().unwrap().kind,
+            QuitPromptKind::Queue { dropped: 2 }
+        );
+        assert_eq!(state.answer_quit(QuitAnswer::Keep), Some(QuitOutcome::Stay));
+        assert_eq!(state.queued_on_quit(), 2, "staying keeps them");
+        assert_eq!(
+            state.abandon_queue(),
+            ["after-recording.wav", "after-download.wav"]
+        );
+        assert_eq!(state.queued_on_quit(), 0);
     }
 
     #[test]

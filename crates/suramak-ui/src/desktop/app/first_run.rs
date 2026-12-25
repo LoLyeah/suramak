@@ -352,19 +352,20 @@ fn download_line(ui: &mut egui::Ui, tokens: &Tokens, state: &AppState) {
         DownloadState::Running {
             bytes_done,
             bytes_total,
+            verifying,
             ..
         } => {
             let percent = state.model_manager.download.percent().unwrap_or(0);
-            note(
-                ui,
-                tokens,
-                &format!(
+            let line = if *verifying {
+                "Checking the speech model…".to_owned()
+            } else {
+                format!(
                     "Downloading the speech model: {percent}% ({} of {})",
                     human_size(*bytes_done),
                     human_size(*bytes_total)
-                ),
-                false,
-            );
+                )
+            };
+            note(ui, tokens, &line, false);
             super::views::progress_bar(ui, tokens, f32::from(percent) / 100.0);
             if waiting > 0 {
                 note(

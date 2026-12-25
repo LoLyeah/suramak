@@ -26,6 +26,81 @@ const NAV_SLOT: f32 = 84.0;
 /// The timecode column of the polish review.
 const GUTTER_WIDTH: f32 = 72.0;
 
+/// The widest the name field gets.
+const TITLE_FIELD: f32 = 420.0;
+
+/// A transcript's name while it is being changed in the header.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TitleDraft {
+    pub text: String,
+    /// The field has taken the keyboard (it asks once, when it opens).
+    pub focused: bool,
+}
+
+impl AppState {
+    /// Turns the title into a field.
+    pub fn begin_title_rename(&mut self) {
+        if let Some(editor) = self.editor.as_mut() {
+            editor.title_draft = Some(TitleDraft {
+                text: editor.transcript.title.clone(),
+                focused: false,
+            });
+        }
+    }
+
+    pub fn cancel_title_rename(&mut self) {
+        if let Some(editor) = self.editor.as_mut() {
+            editor.title_draft = None;
+        }
+    }
+
+    /// Saves the typed name. An empty or unchanged one keeps the old name.
+    pub fn commit_title_rename(&mut self) -> Vec<Effect> {
+        let Some(editor) = self.editor.as_mut() else {
+            return Vec::new();
+        };
+        let Some(draft) = editor.title_draft.take() else {
+            return Vec::new();
+        };
+        let title = draft.text.trim();
+        if title.is_empty() || title == editor.transcript.title {
+            return Vec::new();
+        }
+        vec![Effect::RenameTranscript {
+            id: editor.transcript.id,
+            title: title.to_owned(),
+        }]
+    }
+
+    /// The library kept the new name, or refused it.
+    pub fn on_transcript_renamed(
+        &mut self,
+        id: uuid::Uuid,
+        title: String,
+        result: Result<(), String>,
+    ) {
+        if let Err(err) = result {
+            self.set_status(format!("The new name was not saved: {err}"), true);
+            return;
+        }
+        self.search.invalidate();
+        if let Some(row) = self.library.items.iter_mut().find(|item| item.id == id) {
+            row.title.clone_from(&title);
+        }
+        if let Some(editor) = self
+            .editor
+            .as_mut()
+            .filter(|editor| editor.transcript.id == id)
+        {
+            if self.export.follows_default {
+                self.export.dest = super::default_dest(&title, self.export.format);
+            }
+            self.export.preview = None;
+            editor.transcript.title = title;
+        }
+    }
+}
+
 pub fn ui(
     ui: &mut egui::Ui,
     tokens: &Tokens,
@@ -180,8 +255,14 @@ fn header_bar(
     };
     let left = nav.right() + 4.0;
     let room = (cluster_left - 12.0 - left).max(40.0);
-    // SEAM: `Store::rename_transcript(id, title)`. The title becomes a field on
-    // click once the store can keep a new name.
+    if editor.title_draft.is_some() {
+        let slot = Rect::from_min_size(
+            pos2(left, bar.center().y - fields::HEIGHT / 2.0),
+            vec2(room.min(TITLE_FIELD), fields::HEIGHT),
+        );
+        title_field(ui, tokens, state, effects, slot);
+        return export_rect;
+    }
     let title = super::elided_galley(
         ui.painter(),
         &editor.transcript.title,
@@ -190,19 +271,38 @@ fn header_bar(
         room,
     );
     let title_rect = Rect::from_min_size(pos2(left, bar.top() + 3.0), title.size());
-    let elided = title.elided;
     ui.painter().galley(title_rect.min, title, tokens.ink);
-    let hover = ui.interact(
+    let name = ui.interact(
         title_rect,
         egui::Id::new("editor-title"),
-        egui::Sense::hover(),
+        egui::Sense::click(),
     );
-    hover.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &editor.transcript.title)
+    name.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Button,
+            true,
+            format!("{}, rename", editor.transcript.title),
+        )
     });
-    if elided {
-        hover.on_hover_text(&editor.transcript.title);
+    if name.hovered() {
+        ui.painter().hline(
+            title_rect.x_range(),
+            title_rect.bottom(),
+            Stroke::new(tokens.stroke.hairline, tokens.ink_soft),
+        );
     }
+    if name.has_focus() {
+        ui.painter().rect_stroke(
+            title_rect.expand(2.0),
+            egui::CornerRadius::same(tokens.radius.control),
+            Stroke::new(tokens.stroke.focus, tokens.accent),
+            egui::StrokeKind::Outside,
+        );
+    }
+    let rename = name
+        .on_hover_cursor(egui::CursorIcon::Text)
+        .on_hover_text(format!("{}. Click to rename.", editor.transcript.title))
+        .clicked();
     let (line, error) = match &state.status {
         Some(status) => (status.text.clone(), status.error),
         None => (meta_line(&editor.transcript), false),
@@ -224,7 +324,53 @@ fn header_bar(
         )
         .on_hover_text(line);
     }
+    if rename {
+        state.begin_title_rename();
+    }
     export_rect
+}
+
+/// The name field: Enter or a click elsewhere saves, Escape cancels.
+fn title_field(
+    ui: &mut egui::Ui,
+    tokens: &Tokens,
+    state: &mut AppState,
+    effects: &mut Vec<Effect>,
+    slot: Rect,
+) {
+    let Some(draft) = state
+        .editor
+        .as_mut()
+        .and_then(|editor| editor.title_draft.as_mut())
+    else {
+        return;
+    };
+    let response = ui
+        .scope_builder(
+            egui::UiBuilder::new()
+                .id_salt("editor-title-slot")
+                .max_rect(slot),
+            |ui| {
+                fields::field(
+                    ui,
+                    tokens,
+                    "editor-title-field",
+                    &mut draft.text,
+                    Field::new("Transcript name. Enter saves, Escape cancels", slot.width())
+                        .hint("Transcript name"),
+                )
+            },
+        )
+        .inner;
+    if !std::mem::replace(&mut draft.focused, true) {
+        response.request_focus();
+    }
+    // Escape also takes the focus away, so it is read first.
+    if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+        state.cancel_title_rename();
+    } else if response.lost_focus() {
+        effects.extend(state.commit_title_rename());
+    }
 }
 
 /// "24 Dec 2025, 14:05 · 1:02:14 · Indonesian · Balanced".
@@ -235,13 +381,7 @@ fn meta_line(transcript: &suramak_core::transcript::Transcript) -> String {
     if let Some(last) = transcript.segments.last() {
         parts.push(suramak_core::time::fmt_plain(last.end_ms));
     }
-    // SEAM: `Transcript::detected_language`. With it an automatic choice names
-    // the language it settled on instead of staying silent.
-    if let Some(language) = transcript
-        .language
-        .as_deref()
-        .filter(|code| !code.is_empty())
-    {
+    if let Some(language) = transcript.effective_language() {
         parts.push(language_name(language));
     }
     parts.push(super::model_manager::display_name(&transcript.model));
@@ -303,6 +443,9 @@ fn more_menu(ui: &mut egui::Ui, tokens: &Tokens, state: &mut AppState, effects: 
     let find_key = keymap::shown(egui::Key::F, false);
     if menu::item(ui, tokens, "Find…", &find_key, true) {
         state.open_find();
+    }
+    if menu::item(ui, tokens, "Rename…", "", true) {
+        state.begin_title_rename();
     }
     if menu::item(ui, tokens, "Notes…", "", true) {
         effects.extend(state.toggle_notes());
@@ -1002,6 +1145,131 @@ mod tests {
             }],
         ));
         state
+    }
+
+    /// Click the title, type, press Enter: the typed name reaches the library,
+    /// and the header, the list and the export name follow its answer.
+    #[test]
+    fn the_title_is_renamed_in_place() {
+        let mut state = demo_state("rename");
+        let open = state.editor.as_ref().unwrap().transcript.clone();
+        state.on_library_loaded(vec![open.clone()], None);
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        let tokens = crate::theme::tokens(crate::theme::AppTheme::Light);
+        let motion = Motion::new(true);
+        let mut time = 0.0;
+        let mut frame = |state: &mut AppState, events: Vec<egui::Event>| {
+            time += 0.1;
+            let mut effects = Vec::new();
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 600.0))),
+                    time: Some(time),
+                    events,
+                    focused: true,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |panel| {
+                            ui(panel, &tokens, &motion, state, &mut effects);
+                        });
+                },
+            );
+            effects
+        };
+        let key = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(&mut state, Vec::new());
+        frame(&mut state, Vec::new());
+        // The title sits right of "Home", in the header's upper line.
+        let at = pos2(PAD_X + NAV_SLOT + 8.0, 12.0);
+        let press = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(&mut state, vec![egui::Event::PointerMoved(at), press(true)]);
+        frame(&mut state, vec![press(false)]);
+        assert!(
+            state.editor.as_ref().unwrap().title_draft.is_some(),
+            "a click opens the field"
+        );
+        frame(&mut state, Vec::new());
+        frame(&mut state, vec![egui::Event::Text(" Senin".to_owned())]);
+        let effects = frame(&mut state, vec![key(egui::Key::Enter)]);
+        let renamed = effects.iter().find_map(|effect| match effect {
+            Effect::RenameTranscript { id, title } => Some((*id, title.clone())),
+            _ => None,
+        });
+        let title = "a11y.wav Senin".to_owned();
+        assert_eq!(renamed, Some((open.id, title.clone())));
+        assert_eq!(state.editor.as_ref().unwrap().title_draft, None);
+
+        state.on_transcript_renamed(open.id, title.clone(), Ok(()));
+        assert_eq!(state.editor.as_ref().unwrap().transcript.title, title);
+        assert_eq!(state.library.items[0].title, title);
+        assert!(state.export.dest.contains("Senin"), "{}", state.export.dest);
+
+        // Escape keeps the name.
+        state.begin_title_rename();
+        frame(&mut state, Vec::new());
+        frame(&mut state, vec![egui::Event::Text("x".to_owned())]);
+        assert!(frame(&mut state, vec![key(egui::Key::Escape)]).is_empty());
+        assert_eq!(state.editor.as_ref().unwrap().title_draft, None);
+        assert_eq!(state.editor.as_ref().unwrap().transcript.title, title);
+    }
+
+    #[test]
+    fn a_name_is_never_empty_and_leaving_saves_it() {
+        let mut state = demo_state("rename-flush");
+        state.begin_title_rename();
+        state
+            .editor
+            .as_mut()
+            .unwrap()
+            .title_draft
+            .as_mut()
+            .unwrap()
+            .text = "  ".to_owned();
+        assert!(state.commit_title_rename().is_empty());
+        state.begin_title_rename();
+        state
+            .editor
+            .as_mut()
+            .unwrap()
+            .title_draft
+            .as_mut()
+            .unwrap()
+            .text = " Rapat  ".to_owned();
+        assert!(matches!(
+            state.flush_all_edits().as_slice(),
+            [Effect::RenameTranscript { title, .. }] if title == "Rapat"
+        ));
+        // A refused name leaves the old one in place and says why.
+        let id = state.editor.as_ref().unwrap().transcript.id;
+        state.on_transcript_renamed(id, "Rapat".to_owned(), Err("locked".to_owned()));
+        assert_eq!(state.editor.as_ref().unwrap().transcript.title, "a11y.wav");
+        assert!(state.status.as_ref().is_some_and(|status| status.error));
+    }
+
+    /// An automatic choice names the language it settled on.
+    #[test]
+    fn the_facts_name_the_detected_language() {
+        let state = demo_state("language");
+        let mut transcript = state.editor.unwrap().transcript;
+        transcript.language = None;
+        assert!(!meta_line(&transcript).contains("Indonesian"));
+        transcript.detected_language = Some("id".to_owned());
+        assert!(meta_line(&transcript).contains("Indonesian"));
     }
 
     /// M9b a11y floor: a full editor frame with accesskit enabled must expose

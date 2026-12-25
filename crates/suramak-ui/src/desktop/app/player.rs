@@ -34,8 +34,7 @@ pub struct PlayerLayout {
     pub transport: Rect,
     pub back: Rect,
     pub forward: Rect,
-    /// `None` while the playback engine cannot change speed.
-    pub speed: Option<Rect>,
+    pub speed: Rect,
     /// The speaker lane, one thin strip above the waveform.
     pub lane: Rect,
     pub waveform: Rect,
@@ -43,7 +42,7 @@ pub struct PlayerLayout {
 }
 
 /// Lays the player out along the bottom of `pane`.
-pub fn layout(pane: Rect, has_speed: bool) -> PlayerLayout {
+pub fn layout(pane: Rect) -> PlayerLayout {
     let band = Rect::from_min_max(pos2(pane.left(), pane.bottom() - HEIGHT), pane.max);
     let slot = |left: f32, width: f32, height: f32| {
         Rect::from_min_size(
@@ -58,9 +57,9 @@ pub fn layout(pane: Rect, has_speed: bool) -> PlayerLayout {
     );
     let back = slot(transport.right() + GAP, SKIP_WIDTH, 28.0);
     let forward = slot(back.right() + 2.0, SKIP_WIDTH, 28.0);
-    let speed = has_speed.then(|| slot(forward.right() + GAP, SPEED_WIDTH, 28.0));
+    let speed = slot(forward.right() + GAP, SPEED_WIDTH, 28.0);
     let readout = slot(band.right() - PAD_X - READOUT_WIDTH, READOUT_WIDTH, 18.0);
-    let wave_left = speed.unwrap_or(forward).right() + 14.0;
+    let wave_left = speed.right() + 14.0;
     let wave_right = (readout.left() - 10.0).max(wave_left + 40.0);
     let lane = Rect::from_min_size(
         pos2(wave_left, band.top() + 6.0),
@@ -103,17 +102,19 @@ impl AppState {
         self.seek_playback(to)
     }
 
-    /// Points the open transcript at another copy of its audio.
-    ///
-    // SEAM: `Store::set_audio_path(id, path)`. Until the store has it, the new
-    // location lasts until the transcript is opened again.
+    /// Points the open transcript at another copy of its audio, for good.
     pub fn locate_audio(&mut self, path: std::path::PathBuf) -> Vec<Effect> {
         let Some(editor) = self.editor.as_mut() else {
             return Vec::new();
         };
-        editor.transcript.audio_path = Some(path);
+        editor.transcript.audio_path = Some(path.clone());
+        let mut effects = vec![Effect::SetAudioPath {
+            id: editor.transcript.id,
+            path,
+        }];
         self.reset_playback();
-        self.begin_peaks()
+        effects.extend(self.begin_peaks());
+        effects
     }
 }
 
@@ -144,7 +145,7 @@ pub fn ui(
         missing_audio(ui, tokens, motion, state, effects, pane, &hint);
         return;
     }
-    let deck = layout(pane, state.can_set_speed);
+    let deck = layout(pane);
     let painter = ui.painter().clone();
     painter.rect_filled(deck.band, CornerRadius::ZERO, tokens.panel);
     painter.hline(
@@ -186,31 +187,28 @@ pub fn ui(
             }
         });
     }
-    if let Some(slot) = deck.speed {
-        ui.scope_builder(egui::UiBuilder::new().max_rect(slot), |ui| {
-            let button = controls::button_sized(
-                ui,
-                tokens,
-                motion,
-                "deck-speed",
-                &speed_label(state.playback_speed),
-                Tier::Tertiary,
-                can_play,
-                slot.size(),
-            )
-            .on_hover_text("Playback speed");
-            menu::under(&button, tokens, 120.0, |ui| {
-                for speed in SPEEDS {
-                    let on = (state.playback_speed - speed).abs() < 0.01;
-                    if menu::toggle(ui, tokens, &speed_label(speed), on) {
-                        state.playback_speed = speed;
-                        // SEAM: `Command::SetSpeed(speed)` once the playback
-                        // engine has it; `can_set_speed` turns this menu on.
-                    }
+    ui.scope_builder(egui::UiBuilder::new().max_rect(deck.speed), |ui| {
+        let button = controls::button_sized(
+            ui,
+            tokens,
+            motion,
+            "deck-speed",
+            &speed_label(state.playback_speed),
+            Tier::Tertiary,
+            can_play,
+            deck.speed.size(),
+        )
+        .on_hover_text("Playback speed");
+        menu::under(&button, tokens, 120.0, |ui| {
+            for speed in SPEEDS {
+                let on = (state.playback_speed - speed).abs() < 0.01;
+                if menu::toggle(ui, tokens, &speed_label(speed), on) {
+                    state.playback_speed = speed;
+                    effects.push(Effect::SetPlaybackSpeed { speed });
                 }
-            });
+            }
         });
-    }
+    });
 
     scrub_strip(ui, tokens, motion, state, effects, &deck);
 
@@ -673,14 +671,19 @@ mod tests {
 
     #[test]
     fn the_player_fits_the_smallest_window_and_never_overlaps_itself() {
-        for (width, speed) in [(1000.0, true), (1000.0, false), (580.0, true)] {
+        for width in [1000.0, 580.0] {
             let pane = Rect::from_min_size(pos2(240.0, 12.0), vec2(width, 588.0));
-            let deck = layout(pane, speed);
+            let deck = layout(pane);
             assert_eq!(deck.band.height(), HEIGHT);
             assert_eq!(deck.band.bottom(), pane.bottom());
-            let mut row = vec![deck.transport, deck.back, deck.forward];
-            row.extend(deck.speed);
-            row.extend([deck.waveform, deck.readout]);
+            let row = [
+                deck.transport,
+                deck.back,
+                deck.forward,
+                deck.speed,
+                deck.waveform,
+                deck.readout,
+            ];
             for pair in row.windows(2) {
                 assert!(pair[0].right() <= pair[1].left(), "{width}: {pair:?}");
             }
@@ -694,6 +697,14 @@ mod tests {
             );
             assert_eq!(deck.lane.height(), speakers::LANE_H);
             assert!(deck.lane.bottom() <= deck.waveform.top());
+        }
+    }
+
+    /// The engine clamps silently; every offered speed must be a real one.
+    #[test]
+    fn the_engine_can_play_every_offered_speed() {
+        for speed in SPEEDS {
+            assert!((suramak_playback::MIN_SPEED..=suramak_playback::MAX_SPEED).contains(&speed));
         }
     }
 

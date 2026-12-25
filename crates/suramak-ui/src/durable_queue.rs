@@ -13,9 +13,54 @@
 use std::path::Path;
 
 use suramak_asr::{
-    open_durable_queue, InferenceBackend, JobOptions, PendingResume, Prefetcher, QueueDriver,
+    open_durable_queue, InferenceBackend, Job, JobOptions, PendingResume, Prefetcher, QueueDriver,
+    Worker, WorkerEvent, WorkerPoll,
 };
 use suramak_core::SuramakError;
+
+/// A backend that can be asked whether it died, and started afresh.
+pub trait Restart: InferenceBackend {
+    fn start() -> Self;
+    /// Whether it can never run another job. Only asked between jobs, so no
+    /// event of a running job can be missed.
+    fn stopped(&self) -> bool;
+}
+
+impl Restart for Worker {
+    fn start() -> Self {
+        Worker::spawn()
+    }
+
+    fn stopped(&self) -> bool {
+        // The channel closes a moment before the thread counts as finished.
+        !self.is_alive() || matches!(self.poll_event(), WorkerPoll::Disconnected)
+    }
+}
+
+/// A backend that is replaced when it died. The job it died on has already
+/// failed with its own message; the next one gets a fresh worker, so "Try
+/// again" and the rest of the queue work without restarting the app.
+pub struct Restarting<B>(B);
+
+impl<B: Restart> Restarting<B> {
+    pub fn start() -> Self {
+        Self(B::start())
+    }
+}
+
+impl<B: Restart> InferenceBackend for Restarting<B> {
+    fn submit(&mut self, job: Job) -> Result<(), String> {
+        if self.0.stopped() {
+            tracing::warn!("the transcription worker had stopped; starting a new one");
+            self.0 = B::start();
+        }
+        self.0.submit(job)
+    }
+
+    fn try_recv(&mut self) -> Option<WorkerEvent> {
+        self.0.try_recv()
+    }
+}
 
 /// A driver whose journal is the app's library, plus the resume report.
 pub struct DurableQueue<B: InferenceBackend, P: Prefetcher> {
@@ -46,5 +91,82 @@ impl<B: InferenceBackend, P: Prefetcher> DurableQueue<B, P> {
     /// Splits the host value into the bridge thread's pieces.
     pub fn into_parts(self) -> (QueueDriver<B, P>, Vec<PendingResume>) {
         (self.driver, self.resumed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    /// Dies on its first job, like a worker whose thread panicked.
+    struct Mortal {
+        dead: bool,
+        event: Option<WorkerEvent>,
+    }
+
+    impl InferenceBackend for Mortal {
+        fn submit(&mut self, job: Job) -> Result<(), String> {
+            if self.dead {
+                return Err("the worker has stopped".to_owned());
+            }
+            self.dead = true;
+            self.event = Some(WorkerEvent::Error {
+                job_id: job.id,
+                message: "stopped unexpectedly".to_owned(),
+            });
+            Ok(())
+        }
+
+        fn try_recv(&mut self) -> Option<WorkerEvent> {
+            self.event.take()
+        }
+    }
+
+    impl Restart for Mortal {
+        fn start() -> Self {
+            Self {
+                dead: false,
+                event: None,
+            }
+        }
+
+        fn stopped(&self) -> bool {
+            self.dead
+        }
+    }
+
+    fn job(id: u64) -> Job {
+        Job {
+            id,
+            input: PathBuf::from("a.wav"),
+            model_path: PathBuf::from("ggml-tiny.bin"),
+            lang: suramak_core::settings::LangMode::Auto,
+            initial_prompt: None,
+            engine: suramak_core::settings::EngineSetting::Auto,
+            fast_engine: false,
+            cancel: suramak_asr::CancelToken::new(),
+            samples: None,
+            durable: None,
+        }
+    }
+
+    #[test]
+    fn the_job_after_a_dead_worker_runs_on_a_new_one() {
+        let mut backend = Restarting::<Mortal>::start();
+        for id in [1, 2, 3] {
+            backend.submit(job(id)).expect("a live worker takes it");
+            assert!(
+                matches!(backend.try_recv(), Some(WorkerEvent::Error { job_id, .. }) if job_id == id),
+                "the failure of job {id} is reported once"
+            );
+            assert!(backend.try_recv().is_none());
+        }
+    }
+
+    #[test]
+    fn a_healthy_worker_is_not_replaced() {
+        let worker = Worker::start();
+        assert!(!worker.stopped());
     }
 }

@@ -398,11 +398,11 @@ pub fn people_directory_panel(
         state.people_rename = Some(start);
     }
     if let Some((id, name)) = delete {
-        state.defer_delete(
+        effects.extend(state.defer_delete(
             DeleteTarget::Person(id),
             &format!("“{name}”"),
             std::time::Instant::now(),
-        );
+        ));
     }
     if let Some(name) = create_name {
         effects.extend(state.create_person(name, None, None));

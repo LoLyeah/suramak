@@ -31,15 +31,9 @@ pub enum Standing {
 
 impl Standing {
     pub fn of(row: &ModelRow, download: &DownloadState) -> Self {
-        if let DownloadState::Running {
-            id,
-            bytes_done,
-            bytes_total,
-            ..
-        } = download
-        {
+        if let DownloadState::Running { id, verifying, .. } = download {
             if id == row.id {
-                return if *bytes_total > 0 && bytes_done >= bytes_total {
+                return if *verifying {
                     Standing::Verifying
                 } else {
                     Standing::Downloading(download.percent().unwrap_or(0))
@@ -579,7 +573,7 @@ mod tests {
         }
     }
 
-    fn running(done: u64) -> DownloadState {
+    fn running(done: u64, verifying: bool) -> DownloadState {
         DownloadState::Running {
             id: "small".to_owned(),
             bytes_done: done,
@@ -587,6 +581,7 @@ mod tests {
             files_done: 0,
             files_total: 1,
             file: None,
+            verifying,
             cancelling: false,
         }
     }
@@ -605,8 +600,8 @@ mod tests {
         );
         assert_eq!(label(&row(InstallState::Installed, true), &idle), "In use");
         let missing = row(InstallState::Missing, false);
-        assert_eq!(label(&missing, &running(42)), "Downloading 42%");
-        assert_eq!(label(&missing, &running(100)), "Verifying…");
+        assert_eq!(label(&missing, &running(42, false)), "Downloading 42%");
+        assert_eq!(label(&missing, &running(100, true)), "Verifying…");
     }
 
     /// Nothing overlaps and nothing leaves the window at the narrow size.

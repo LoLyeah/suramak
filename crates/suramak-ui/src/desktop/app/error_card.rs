@@ -2,6 +2,7 @@
 //! buttons that help.
 
 use egui::{pos2, vec2, Align2, CornerRadius, Stroke};
+use suramak_core::error::{classify_job_error, JobErrorKind};
 
 use super::controls::{self, Tier};
 use crate::motion::Motion;
@@ -29,6 +30,8 @@ pub struct Explained {
 
 /// Turns an engine's message into something a person can act on. A message
 /// nobody anticipated keeps its own words, minus any terminal command.
+///
+/// The app's own wording is matched first, then the engine's error kind.
 pub fn explain(message: &str) -> Explained {
     let lower = message.to_lowercase();
     let has = |needles: &[&str]| needles.iter().any(|needle| lower.contains(needle));
@@ -37,13 +40,7 @@ pub fn explain(message: &str) -> Explained {
         "model file not found",
         "model is not installed",
     ]) {
-        return Explained {
-            title: "No speech model installed",
-            why: "Suramak needs a speech model to transcribe. Download one in Models, then try \
-                  this file again."
-                .to_owned(),
-            fix: Fix::OpenModels,
-        };
+        return no_model();
     }
     if has(&[
         "failed to load whisper model",
@@ -69,20 +66,56 @@ pub fn explain(message: &str) -> Explained {
             fix: Fix::ChooseFile,
         };
     }
-    if has(&["unsupported", "no audio", "probe", "unrecognized", "decode"]) {
-        return Explained {
-            title: "This file could not be read",
-            why: format!(
-                "It may be damaged, or it has no sound Suramak understands. {}",
-                without_commands(message)
-            ),
+    match classify_job_error(message) {
+        JobErrorKind::NoModel => no_model(),
+        JobErrorKind::DiskFull => Explained {
+            title: "The disk is full",
+            why: "Suramak needs free space to prepare the sound. Free some up, then try again."
+                .to_owned(),
+            fix: Fix::Retry,
+        },
+        JobErrorKind::PermissionDenied => Explained {
+            title: "Suramak may not open this file",
+            why: "Your system refused access. Close other apps that use the file, or copy it to \
+                  a folder of your own and choose the copy."
+                .to_owned(),
             fix: Fix::ChooseFile,
-        };
+        },
+        JobErrorKind::UnsupportedFormat | JobErrorKind::DamagedAudio => unreadable(message),
+        JobErrorKind::Cancelled => Explained {
+            title: "Transcription cancelled",
+            why: "Nothing was saved from this run.".to_owned(),
+            fix: Fix::Retry,
+        },
+        JobErrorKind::Other if has(&["no audio", "probe", "unrecognized", "decode"]) => {
+            unreadable(message)
+        }
+        JobErrorKind::Other => Explained {
+            title: "Transcription stopped",
+            why: without_commands(message),
+            fix: Fix::Retry,
+        },
     }
+}
+
+fn no_model() -> Explained {
     Explained {
-        title: "Transcription stopped",
-        why: without_commands(message),
-        fix: Fix::Retry,
+        title: "No speech model installed",
+        why: "Suramak needs a speech model to transcribe. Download one in Models, then try this \
+              file again."
+            .to_owned(),
+        fix: Fix::OpenModels,
+    }
+}
+
+fn unreadable(message: &str) -> Explained {
+    Explained {
+        title: "This file could not be read",
+        why: format!(
+            "It may be damaged, or it has no sound Suramak understands. {}",
+            without_commands(message)
+        ),
+        fix: Fix::ChooseFile,
     }
 }
 
@@ -195,5 +228,39 @@ mod tests {
         );
         assert_eq!(fix("file not found: talk.m4a"), Fix::ChooseFile);
         assert_eq!(fix("whisper inference failed: -6"), Fix::Retry);
+    }
+
+    /// The engine's own errors, exactly as they arrive from the worker.
+    #[test]
+    fn the_engines_errors_become_plain_words() {
+        use suramak_core::SuramakError;
+        let title = |error: SuramakError| explain(&error.to_string()).title;
+        assert_eq!(
+            title(SuramakError::ModelNotFound("tiny".to_owned())),
+            "No speech model installed"
+        );
+        assert_eq!(
+            title(SuramakError::TempDiskFull {
+                dir: "C:\\Temp".into(),
+                needed: 900,
+                available: 1,
+            }),
+            "The disk is full"
+        );
+        assert_eq!(
+            title(SuramakError::Truncated {
+                name: "a.m4a".to_owned(),
+                detail: "ended early".to_owned(),
+            }),
+            "This file could not be read"
+        );
+        assert_eq!(
+            explain("Access is denied. (os error 5)").title,
+            "Suramak may not open this file"
+        );
+        let full = explain(
+            "temp_disk_full: need 900 bytes for the decoded audio in C:\\Temp but only 1 are free",
+        );
+        assert!(!full.why.contains("temp_disk_full"), "{}", full.why);
     }
 }

@@ -5,12 +5,10 @@
 //! takes the screen.
 //!
 //! Deletes are **deferred**: the row disappears at once, but nothing is removed
-//! until [`UNDO_WINDOW`] has passed. Undo is therefore exact — the database row
-//! and the audio were never touched — and a crash inside the window keeps the
-//! user's data.
-//!
-//! SEAM: when `Store::soft_delete_*` / `restore_*` land, `commit_effect` and
-//! `undo_delete` are the two places that switch over.
+//! until [`UNDO_WINDOW`] has passed, so Undo is exact. A transcript is marked
+//! deleted in the library meanwhile, which also takes it out of search; if the
+//! app dies inside the window, the next start finishes the delete. Recordings
+//! and people wait here, in memory, and come back after a crash.
 
 use std::time::{Duration, Instant};
 
@@ -135,9 +133,10 @@ impl AppState {
     }
 
     /// Hides `target` now and removes it once the undo window closes.
-    pub fn defer_delete(&mut self, target: DeleteTarget, label: &str, now: Instant) {
+    #[must_use]
+    pub fn defer_delete(&mut self, target: DeleteTarget, label: &str, now: Instant) -> Vec<Effect> {
         if self.toasts.is_deferred(target) {
-            return;
+            return Vec::new();
         }
         self.toasts.deferred.push((target, now + UNDO_WINDOW));
         self.toasts.push(
@@ -146,6 +145,46 @@ impl AppState {
             false,
             Some(ToastAction::Undo(target)),
         );
+        match target {
+            DeleteTarget::Transcript(id) => {
+                self.drop_library_row(id);
+                vec![Effect::SoftDeleteTranscript { id }]
+            }
+            DeleteTarget::Recording(_) | DeleteTarget::Person(_) => Vec::new(),
+        }
+    }
+
+    /// The library marked a transcript as deleted, or refused to.
+    pub fn on_transcript_soft_deleted(
+        &mut self,
+        id: Uuid,
+        result: Result<(), String>,
+    ) -> Vec<Effect> {
+        self.search.invalidate();
+        match result {
+            Ok(()) => {
+                // A refresh may have run between the click and the write.
+                self.drop_library_row(id);
+                Vec::new()
+            }
+            Err(err) => {
+                self.forget_delete(DeleteTarget::Transcript(id));
+                self.set_status(format!("The transcript could not be deleted: {err}"), true);
+                vec![Effect::RefreshLibrary]
+            }
+        }
+    }
+
+    /// Undo reached the library.
+    pub fn on_transcript_restored(&mut self, result: Result<(), String>) -> Vec<Effect> {
+        self.search.invalidate();
+        if let Err(err) = result {
+            self.set_status(
+                format!("The transcript could not be brought back: {err}"),
+                true,
+            );
+        }
+        vec![Effect::RefreshLibrary]
     }
 
     fn drop_library_row(&mut self, id: Uuid) {
@@ -161,7 +200,16 @@ impl AppState {
     }
 
     /// Cancels a deferred delete. Nothing was removed yet, so nothing is lost.
-    pub fn undo_delete(&mut self, target: DeleteTarget) {
+    #[must_use]
+    pub fn undo_delete(&mut self, target: DeleteTarget) -> Vec<Effect> {
+        self.forget_delete(target);
+        match target {
+            DeleteTarget::Transcript(id) => vec![Effect::RestoreTranscript { id }],
+            DeleteTarget::Recording(_) | DeleteTarget::Person(_) => Vec::new(),
+        }
+    }
+
+    fn forget_delete(&mut self, target: DeleteTarget) {
         self.toasts
             .deferred
             .retain(|(waiting, _)| *waiting != target);
@@ -185,13 +233,9 @@ impl AppState {
         for target in committed {
             // Its row has been hidden since the click; it must not reappear
             // while the store works.
-            match target {
-                DeleteTarget::Transcript(id) => self.drop_library_row(id),
-                DeleteTarget::Recording(id) => {
-                    self.pending_recordings
-                        .retain(|recording| recording.id != id);
-                }
-                DeleteTarget::Person(_) => {}
+            if let DeleteTarget::Recording(id) = target {
+                self.pending_recordings
+                    .retain(|recording| recording.id != id);
             }
             effects.push(commit_effect(target));
         }
@@ -211,10 +255,7 @@ impl AppState {
     pub(super) fn run_toast_action(&mut self, action: ToastAction) -> Vec<Effect> {
         match action {
             ToastAction::Open(id) => self.open_transcript(id),
-            ToastAction::Undo(target) => {
-                self.undo_delete(target);
-                Vec::new()
-            }
+            ToastAction::Undo(target) => self.undo_delete(target),
             ToastAction::Reveal(path) => vec![Effect::RevealPending { path }],
         }
     }
@@ -350,7 +391,7 @@ mod tests {
         let mut state = AppState::new();
         let now = Instant::now();
         let target = DeleteTarget::Recording(Uuid::new_v4());
-        state.defer_delete(target, "Standup", now);
+        assert!(state.defer_delete(target, "Standup", now).is_empty());
         assert!(state.toasts.is_deferred(target), "hidden at once");
         assert!(
             state
@@ -358,7 +399,7 @@ mod tests {
                 .is_empty(),
             "nothing is removed inside the window"
         );
-        state.undo_delete(target);
+        assert!(state.undo_delete(target).is_empty());
         assert!(!state.toasts.is_deferred(target));
         assert!(
             state.tick_toasts(now + UNDO_WINDOW * 2).is_empty(),
@@ -371,9 +412,9 @@ mod tests {
         let mut state = AppState::new();
         let now = Instant::now();
         let id = Uuid::new_v4();
-        state.defer_delete(DeleteTarget::Person(id), "Budi", now);
+        let _ = state.defer_delete(DeleteTarget::Person(id), "Budi", now);
         // A second click on the same row must not queue a second delete.
-        state.defer_delete(DeleteTarget::Person(id), "Budi", now);
+        let _ = state.defer_delete(DeleteTarget::Person(id), "Budi", now);
         let effects = state.tick_toasts(now + UNDO_WINDOW);
         assert!(
             matches!(effects.as_slice(), [Effect::DeletePerson { id: gone }] if *gone == id),
@@ -387,8 +428,69 @@ mod tests {
     fn quitting_commits_a_waiting_delete() {
         let mut state = AppState::new();
         let id = Uuid::new_v4();
-        state.defer_delete(DeleteTarget::Recording(id), "Standup", Instant::now());
+        let _ = state.defer_delete(DeleteTarget::Recording(id), "Standup", Instant::now());
         let effects = state.commit_deferred_deletes();
         assert!(matches!(effects.as_slice(), [Effect::DeletePending { id: gone }] if *gone == id));
+    }
+
+    /// Asking to quit is not quitting: the user may choose to stay, and Undo
+    /// must still bring everything back.
+    #[test]
+    fn a_cancelled_quit_keeps_undo_working() {
+        use crate::app::{QuitAction, QuitAnswer, QuitOutcome, QuitSource, RecordState};
+        let mut state = AppState::new();
+        state.capture_available = true;
+        let now = Instant::now();
+        state.start_recording(now, "2026-12-25 09:00:00");
+        assert!(matches!(state.record, RecordState::Recording(_)));
+        let transcript = DeleteTarget::Transcript(Uuid::new_v4());
+        let person = DeleteTarget::Person(Uuid::new_v4());
+        let _ = state.defer_delete(transcript, "Standup", now);
+        let _ = state.defer_delete(person, "Budi", now);
+
+        let written = state.save_before_quit_prompt();
+        assert!(
+            !written.iter().any(|effect| matches!(
+                effect,
+                Effect::DeleteTranscript { .. } | Effect::DeletePerson { .. }
+            )),
+            "{written:?}"
+        );
+        assert_eq!(
+            state.request_quit(QuitSource::WindowClose),
+            QuitAction::ShowConfirm
+        );
+        assert_eq!(state.answer_quit(QuitAnswer::Keep), Some(QuitOutcome::Stay));
+
+        assert!(state.toasts.is_deferred(transcript) && state.toasts.is_deferred(person));
+        let DeleteTarget::Transcript(id) = transcript else {
+            unreachable!()
+        };
+        assert!(matches!(
+            state.undo_delete(transcript).as_slice(),
+            [Effect::RestoreTranscript { id: back }] if *back == id
+        ));
+        assert!(state.undo_delete(person).is_empty());
+        assert!(state.tick_toasts(now + UNDO_WINDOW * 2).is_empty());
+    }
+
+    #[test]
+    fn a_refused_delete_brings_the_row_back_and_never_runs_later() {
+        let mut state = AppState::new();
+        let now = Instant::now();
+        let id = Uuid::new_v4();
+        let effects = state.defer_delete(DeleteTarget::Transcript(id), "Standup", now);
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::SoftDeleteTranscript { id: gone }] if *gone == id
+        ));
+        let effects = state.on_transcript_soft_deleted(id, Err("database is locked".to_owned()));
+        assert!(matches!(effects.as_slice(), [Effect::RefreshLibrary]));
+        assert!(state.status.as_ref().is_some_and(|status| status.error));
+        assert!(
+            state.toasts.items.is_empty(),
+            "no Undo for a refused delete"
+        );
+        assert!(state.tick_toasts(now + UNDO_WINDOW * 2).is_empty());
     }
 }

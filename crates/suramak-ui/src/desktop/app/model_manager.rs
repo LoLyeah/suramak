@@ -71,6 +71,8 @@ pub enum DownloadState {
         files_total: u32,
         /// The file currently transferring (its manifest name), when known.
         file: Option<String>,
+        /// Everything arrived; the file is being checked.
+        verifying: bool,
         /// The Cancel control was pressed: the stream stops at its next chunk.
         cancelling: bool,
     },
@@ -203,6 +205,7 @@ impl ModelManager {
             files_done: 0,
             files_total: files,
             file: None,
+            verifying: false,
             cancelling: false,
         };
         self.status = None;
@@ -253,6 +256,13 @@ impl ModelManager {
             *done_files = files_done;
             *total_files = files_total.max(*total_files);
             *current = file.map(str::to_string);
+        }
+    }
+
+    /// The download arrived and its checksum is being compared.
+    pub fn on_verifying(&mut self) {
+        if let DownloadState::Running { verifying, .. } = &mut self.download {
+            *verifying = true;
         }
     }
 

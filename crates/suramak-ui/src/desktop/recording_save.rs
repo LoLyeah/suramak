@@ -6,8 +6,10 @@
 //! and try again; the samples are dropped only once a save succeeded or the user
 //! discarded them.
 //!
-//! SEAM: `append-to-disk` capture (Lane B) replaces the in-memory buffers here;
-//! `save` then only finalizes the files the recorder already wrote.
+//! SEAM: `StreamingWav` writes one source while it records. The desktop
+//! recorder keeps every source in memory, because gain, mute and drift are
+//! settled in one mix at Stop; writing during capture needs a copy per source
+//! and a way to recover them at the next start.
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;

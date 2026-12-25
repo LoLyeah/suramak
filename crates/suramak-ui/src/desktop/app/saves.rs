@@ -40,10 +40,20 @@ impl AppState {
     }
 
     /// The effects that write every pending edit: transcript text first, then
-    /// translations (a text save may renumber nothing, but it marks rows stale).
+    /// translations (a text save may renumber nothing, but it marks rows
+    /// stale), then a name that is still being typed.
     pub fn flush_all_edits(&mut self) -> Vec<Effect> {
         let mut effects = self.flush_edits();
         effects.extend(self.flush_translation_edits());
+        effects.extend(self.commit_title_rename());
+        effects
+    }
+
+    /// What is written before the app asks whether to quit. Deletes that can
+    /// still be undone stay out: the answer may be to keep working.
+    pub fn save_before_quit_prompt(&mut self) -> Vec<Effect> {
+        let mut effects = self.flush_all_edits();
+        effects.extend(self.flush_settings());
         effects
     }
 

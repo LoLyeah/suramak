@@ -2844,8 +2844,11 @@ impl Store {
         let expected: [(i64, i64); 4] = [
             (
                 self.conn.query_row(
+                    // A soft-deleted transcript keeps its rows but leaves the index.
                     "SELECT count(*) FROM segments
-                     WHERE length(trim(text, char(9) || char(10) || char(13) || ' ')) > 0",
+                     WHERE length(trim(text, char(9) || char(10) || char(13) || ' ')) > 0
+                       AND transcript_id NOT IN
+                           (SELECT id FROM transcripts WHERE deleted_at IS NOT NULL)",
                     [],
                     |row| row.get(0),
                 )?,
@@ -2856,8 +2859,11 @@ impl Store {
                 )?,
             ),
             (
-                self.conn
-                    .query_row("SELECT count(*) FROM transcripts", [], |row| row.get(0))?,
+                self.conn.query_row(
+                    "SELECT count(*) FROM transcripts WHERE deleted_at IS NULL",
+                    [],
+                    |row| row.get(0),
+                )?,
                 self.conn.query_row(
                     "SELECT count(*) FROM search_docs WHERE kind = 'title'",
                     [],
@@ -2967,7 +2973,9 @@ impl Store {
     pub fn segment_index_consistent(&self) -> Result<bool, SuramakError> {
         let expected: i64 = self.conn.query_row(
             "SELECT count(*) FROM segments
-             WHERE length(trim(text, char(9) || char(10) || char(13) || ' ')) > 0",
+             WHERE length(trim(text, char(9) || char(10) || char(13) || ' ')) > 0
+               AND transcript_id NOT IN
+                   (SELECT id FROM transcripts WHERE deleted_at IS NOT NULL)",
             [],
             |row| row.get(0),
         )?;
@@ -6108,6 +6116,23 @@ impl Store {
         Ok(())
     }
 
+    /// Points a transcript at another copy of its audio (the user located a
+    /// moved file). Text, timing and search are untouched.
+    pub fn set_audio_path(&self, id: Uuid, path: &Path) -> Result<(), SuramakError> {
+        let changed = self.conn.execute(
+            "UPDATE transcripts SET audio_path = ?1, updated_at = ?2 WHERE id = ?3",
+            params![
+                path.to_string_lossy(),
+                Utc::now().to_rfc3339(),
+                id.to_string()
+            ],
+        )?;
+        if changed == 0 {
+            return Err(SuramakError::TranscriptNotFound(id.to_string()));
+        }
+        Ok(())
+    }
+
     /// Soft-deletes a transcript for undoable removal: stamps `deleted_at` and
     /// removes it from search indexes while retaining all rows for [`Self::restore_transcript`].
     pub fn soft_delete_transcript(&self, id: Uuid) -> Result<(), SuramakError> {
@@ -6168,27 +6193,17 @@ impl Store {
             &title,
             None,
         )?;
-        let segs: Vec<(u32, String, Option<String>)> = {
-            let mut stmt = tx.prepare(
-                "SELECT idx, text, source_text FROM segments WHERE transcript_id = ?1 ORDER BY idx",
-            )?;
-            let rows = stmt.query_map(params![id.to_string()], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-            })?;
-            rows.collect::<Result<Vec<_>, _>>()?
-        };
-        let id_str = id.to_string();
-        for (idx, text, source_text) in segs {
-            Self::put_search_doc(
+        let segments = Self::index_segments(&tx, id)?;
+        let labels = Self::speaker_labels_for(&tx, id, &segments)?;
+        for segment in &segments {
+            Self::sync_segment_doc(&tx, id, segment.idx)?;
+            Self::put_segment_fts(
                 &tx,
-                &Self::segment_doc_key(id, idx),
-                HitKind::Segment,
-                Some(&id_str),
-                Some(idx),
-                &text,
-                source_text.as_deref(),
+                id,
+                segment.idx,
+                labels.get(&segment.idx).map(String::as_str),
+                &segment.text,
             )?;
-            Self::put_segment_fts(&tx, id, idx, None, &text)?;
         }
         tx.commit()?;
         Ok(())

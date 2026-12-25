@@ -221,8 +221,8 @@ fn status_line(recording: &Recording, now: Instant) -> (String, bool) {
     if let Some((note, _)) = &recording.part_note {
         return (note.clone(), false);
     }
-    // SEAM: with append-to-disk capture (Lane B) this also says how much is
-    // already on disk.
+    // SEAM: once the desktop recorder writes through `StreamingWav`, its
+    // `live_stats` can say here how much is already on disk.
     match part_status_line(recording.elapsed, recording.part_index, recording.cap_ms) {
         Some(part) => (format!("Recording from {device}. {part}"), false),
         None => (format!("Recording from {device}"), false),

@@ -42,6 +42,7 @@ use suramak_asr::queue::driver::{
     QueueEvent, ThreadedPrefetch,
 };
 use suramak_asr::worker::{Job, JobStage, Worker, WorkerEvent};
+use suramak_core::download::DownloadPhase;
 use suramak_core::ipc::{IpcCommand, IpcJobState, IpcServer};
 use suramak_core::local_slm::{
     check_ram_fit, discover_runtime_binary, LocalPolishBackend, LocalSlmRuntime,
@@ -72,6 +73,7 @@ use suramak_core::translate::{
 use suramak_playback::{
     Command as PlaybackCommand, Engine, PeakPyramid, Status as PlaybackStatus, WaveformCache,
 };
+use suramak_ui::durable_queue::Restarting;
 use uuid::Uuid;
 
 use crate::app::imports::ImportOrigin;
@@ -288,6 +290,8 @@ struct DownloadProgress {
     files_done: u32,
     files_total: u32,
     file: Option<String>,
+    /// Everything arrived; the checksum is being compared.
+    verifying: bool,
 }
 
 /// A polish run on a detached thread (`suramak-polish`); the UI polls it.
@@ -328,6 +332,7 @@ pub struct DownloadStatus {
     pub files_done: u32,
     pub files_total: u32,
     pub file: Option<String>,
+    pub verifying: bool,
     /// `Some` exactly once, when the download finished.
     pub finished: Option<Result<(), String>>,
 }
@@ -349,7 +354,16 @@ impl Runtime {
             .unwrap_or_default();
         let models_dir = paths::models_dir().unwrap_or_else(|_| PathBuf::from("models"));
         let (store, startup_error) = match open_store() {
-            Ok(store) => (Some(store), None),
+            Ok(store) => {
+                // Deletes whose Undo window ended with the last run. Only here:
+                // later, another delete may still be waiting for its Undo.
+                match store.purge_soft_deleted() {
+                    Ok(0) => {}
+                    Ok(purged) => tracing::info!(purged, "finished deletes from the last run"),
+                    Err(err) => tracing::warn!("could not finish earlier deletes: {err}"),
+                }
+                (Some(store), None)
+            }
             Err(err) => (None, Some(err)),
         };
         // M15.5: the text rules and the model's cached prompt measurement. A
@@ -1201,6 +1215,16 @@ impl Runtime {
         }
     }
 
+    /// Applies `speed` to the engine that is open. A new file gets a new engine
+    /// at normal speed, so every Play sets it again.
+    fn set_playback_speed(&self, speed: f32) {
+        if let Some(session) = &self.playback {
+            if let Err(err) = session.engine.set_speed(speed) {
+                tracing::warn!("playback: {err}");
+            }
+        }
+    }
+
     /// Executes a playback transport command (M8).
     ///
     /// `Play` opens (or replaces) the engine for the file it carries — the
@@ -1268,6 +1292,7 @@ impl Runtime {
                 files_done: progress.files_done,
                 files_total: progress.files_total,
                 file: progress.file,
+                verifying: progress.verifying,
                 finished,
             });
         }
@@ -1278,6 +1303,7 @@ impl Runtime {
             files_done: progress.files_done,
             files_total: progress.files_total,
             file: progress.file,
+            verifying: progress.verifying,
             finished: None,
         })
     }
@@ -1529,8 +1555,29 @@ impl Runtime {
                         });
                     queue.extend(state.on_model_deleted(&id, result));
                 }
+                Effect::SoftDeleteTranscript { id } => {
+                    let result = self.write_store(|store| store.soft_delete_transcript(id));
+                    queue.extend(state.on_transcript_soft_deleted(id, result));
+                }
+                Effect::RestoreTranscript { id } => {
+                    let result = self.write_store(|store| store.restore_transcript(id));
+                    queue.extend(state.on_transcript_restored(result));
+                }
+                Effect::RenameTranscript { id, title } => {
+                    let result = self.write_store(|store| store.rename_transcript(id, &title));
+                    state.on_transcript_renamed(id, title, result);
+                }
+                Effect::SetAudioPath { id, path } => {
+                    self.peaks_cache.remove(id);
+                    if let Err(err) = self.write_store(|store| store.set_audio_path(id, &path)) {
+                        state.set_status(
+                            format!("The audio file's new place was not saved: {err}"),
+                            true,
+                        );
+                    }
+                }
                 Effect::DeleteTranscript { id } => {
-                    let result = self.delete_transcript(id);
+                    let result = self.write_store(|store| store.delete_transcript(id));
                     if result.is_ok() {
                         self.peaks_cache.remove(id);
                     }
@@ -1896,7 +1943,27 @@ impl Runtime {
                     };
                     queue.extend(state.on_translations_saved(result));
                 }
-                Effect::Playback { source, command } => self.playback_command(source, command),
+                Effect::Playback { source, command } => {
+                    // Saved recordings have no speed control, so they always
+                    // play at normal speed.
+                    let speed = source.as_ref().map(|path| {
+                        let saved = state
+                            .pending_recordings
+                            .iter()
+                            .flat_map(|recording| &recording.parts)
+                            .any(|part| part.path == *path);
+                        if saved {
+                            1.0
+                        } else {
+                            state.playback_speed
+                        }
+                    });
+                    self.playback_command(source, command);
+                    if let Some(speed) = speed {
+                        self.set_playback_speed(speed);
+                    }
+                }
+                Effect::SetPlaybackSpeed { speed } => self.set_playback_speed(speed),
                 Effect::LoadPeaks { transcript, path } => self.start_peaks(transcript, path),
                 // M9e (P2-2): set the in-flight job's cooperative cancel token.
                 Effect::CancelJob => self.cancel_job(),
@@ -2529,13 +2596,14 @@ impl Runtime {
                         .unwrap_or_else(|| transcript.title.clone());
                     let language = parts
                         .first()
-                        .and_then(|part| part.language.clone())
-                        .or(transcript.language.clone());
+                        .and_then(|part| part.effective_language())
+                        .or(transcript.effective_language())
+                        .map(str::to_string);
                     (title, language, Vec::new(), Some(inputs))
                 } else {
                     (
                         transcript.title.clone(),
-                        transcript.language.clone(),
+                        transcript.effective_language().map(str::to_string),
                         transcript.segments.clone(),
                         None,
                     )
@@ -2543,7 +2611,7 @@ impl Runtime {
             } else {
                 (
                     transcript.title.clone(),
-                    transcript.language.clone(),
+                    transcript.effective_language().map(str::to_string),
                     transcript.segments.clone(),
                     None,
                 )
@@ -2991,6 +3059,7 @@ impl Runtime {
             files_done: 0,
             files_total: 1,
             file: Some(pkg.archive_name.to_string()),
+            verifying: false,
         }));
         let cancel = Arc::new(AtomicBool::new(false));
         let result: Arc<Mutex<Option<Result<(), String>>>> = Arc::new(Mutex::new(None));
@@ -3039,6 +3108,7 @@ impl Runtime {
                     files_done: 0,
                     files_total: 1,
                     file: Some(pkg.archive_name.to_string()),
+                    verifying: false,
                     cancelling: false,
                 });
             }
@@ -3069,6 +3139,7 @@ impl Runtime {
             files_done: 0,
             files_total: 1,
             file: Some(model.hf_file.to_string()),
+            verifying: false,
         }));
         let cancel = Arc::new(AtomicBool::new(false));
         let result: Arc<Mutex<Option<Result<(), String>>>> = Arc::new(Mutex::new(None));
@@ -3118,6 +3189,7 @@ impl Runtime {
                     files_done: 0,
                     files_total: 1,
                     file: Some(model.hf_file.to_string()),
+                    verifying: false,
                     cancelling: false,
                 });
             }
@@ -3162,6 +3234,7 @@ impl Runtime {
                             files_done: p.files_done,
                             files_total: p.files_total,
                             file: p.file,
+                            verifying: p.verifying,
                             cancelling,
                         };
                         if state.slm_download.as_ref() != Some(&next) {
@@ -3909,8 +3982,8 @@ impl Runtime {
     ///
     /// M14e: `parakeet` is the fast engine's model **set** — the same install
     /// path the CLI runs (`suramak_core::download::download_files`), now with
-    /// per-file progress and a real Cancel. Single-file whisper models keep the
-    /// original `download_with_progress` path.
+    /// per-file progress and a real Cancel. Single-file whisper models also
+    /// report when the checksum is being compared.
     fn start_download(&mut self, id: &str, state: &mut AppState) {
         if self.download.is_some() {
             state.on_download_done(id, Err("a download is already running".to_string()));
@@ -3991,16 +4064,22 @@ impl Runtime {
                     let dest = dir.join(info.hf_file);
                     let url = core_models::model_url(info);
                     let total = info.size_bytes;
-                    suramak_core::download::download_with_progress_checked(
+                    suramak_core::download::download_with_phase_checked(
                         &url,
                         &dest,
                         info.sha256,
-                        |written| {
+                        |phase| {
                             if let Ok(mut guard) = shared.lock() {
-                                guard.bytes_done = written;
                                 guard.bytes_total = total;
                                 guard.files_done = 0;
                                 guard.files_total = 1;
+                                match phase {
+                                    DownloadPhase::Downloading { written } => {
+                                        guard.bytes_done = written;
+                                        guard.verifying = false;
+                                    }
+                                    DownloadPhase::Verifying => guard.verifying = true,
+                                }
                             }
                             !stop.load(Ordering::SeqCst)
                         },
@@ -4267,13 +4346,16 @@ impl Runtime {
         self.prompt_job = Some(PromptJob { result: slot });
     }
 
-    /// Deletes a transcript from the store (its segments cascade).
-    fn delete_transcript(&self, id: Uuid) -> Result<(), String> {
-        self.store
+    /// Runs one write to the library.
+    fn write_store(
+        &self,
+        write: impl FnOnce(&Store) -> Result<(), suramak_core::SuramakError>,
+    ) -> Result<(), String> {
+        let store = self
+            .store
             .as_ref()
-            .ok_or_else(|| "The library could not be opened".to_string())?
-            .delete_transcript(id)
-            .map_err(|err| err.to_string())
+            .ok_or_else(|| "The library could not be opened".to_string())?;
+        write(store).map_err(|err| err.to_string())
     }
 
     fn save_edits(&self, transcript: Uuid, updates: &[(u32, String)]) -> Result<(), String> {
@@ -4684,7 +4766,7 @@ impl Bridge {
             fast_engine: false,
         };
         let driver = QueueDriver::new(
-            Worker::spawn(),
+            Restarting::<Worker>::start(),
             ThreadedPrefetch::new(Box::new(FileDecoder)),
             options,
         );
@@ -4702,7 +4784,7 @@ impl Bridge {
         options: QueueOptions,
     ) -> (Bridge, Vec<JournalResume>) {
         let opened = suramak_ui::durable_queue::DurableQueue::open(
-            Worker::spawn(),
+            Restarting::<Worker>::start(),
             ThreadedPrefetch::new(Box::new(FileDecoder)),
             options,
             db_path,
@@ -4724,7 +4806,7 @@ impl Bridge {
 
     fn spawn_with_driver(
         ctx: egui::Context,
-        driver: QueueDriver<Worker, ThreadedPrefetch>,
+        driver: QueueDriver<Restarting<Worker>, ThreadedPrefetch>,
     ) -> Bridge {
         let journaled = driver.journal().is_some();
         let (job_tx, job_rx) = mpsc::channel::<BridgeCommand>();
@@ -4819,7 +4901,7 @@ fn run_bridge(
     job_rx: mpsc::Receiver<BridgeCommand>,
     queue: Arc<Mutex<Vec<WorkerEvent>>>,
     ctx: egui::Context,
-    mut driver: QueueDriver<Worker, ThreadedPrefetch>,
+    mut driver: QueueDriver<Restarting<Worker>, ThreadedPrefetch>,
 ) {
     let mut current: Option<u64> = None;
     let mut waiting: VecDeque<Box<Job>> = VecDeque::new();
