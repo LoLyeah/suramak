@@ -1,0 +1,45 @@
+# M31.4 — F-Droid reproducible-build recipe template.
+#
+# Note: Before submitting to upstream `fdroiddata`, confirm the final public
+# `applicationId` (currently `app.suramak.spike` in `android/app/build.gradle.kts`;
+# changing applicationId is a one-time pre-1.0 decision) and pin the release
+# commit hash + signing Binaries URL.
+Categories:
+  - Multimedia
+  - Writing
+License: GPL-3.0-or-later
+AuthorName: Suramak Contributors
+SourceCode: https://github.com/LoLyeah/suramak
+IssueTracker: https://github.com/LoLyeah/suramak/issues
+Changelog: https://github.com/LoLyeah/suramak/blob/main/CHANGELOG.md
+Donate: https://github.com/LoLyeah/suramak
+
+AutoName: Suramak
+
+RepoType: git
+Repo: https://github.com/LoLyeah/suramak.git
+
+Builds:
+  - versionName: 0.12.1
+    versionCode: 1201
+    commit: v0.12.1
+    subdir: android
+    gradle:
+      - yes
+    output: app/build/outputs/apk/release/app-release-unsigned.apk
+    srclibs:
+      - rustup@1.27.1
+    prebuild:
+      - export CARGO_HOME="$PWD/.cargo-fdroid"
+      - export RUSTUP_HOME="$PWD/.rustup-fdroid"
+      - export ANDROID_NDK_HOME="$ANDROID_NDK_ROOT"
+      - pip3 install --user cmake==3.31.6
+      - rustup toolchain install 1.88.0 --profile minimal --target aarch64-linux-android
+      - cargo install cargo-ndk --locked --version 3.5.4
+      - cd .. && bash scripts/android/build-apk.sh --release --no-sign
+    ndk: r27d
+
+AutoUpdateMode: Version v%v
+UpdateCheckMode: Tags ^v[0-9]+\.[0-9]+\.[0-9]+$
+CurrentVersion: 0.12.1
+CurrentVersionCode: 1201

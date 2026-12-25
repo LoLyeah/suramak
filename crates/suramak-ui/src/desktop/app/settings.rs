@@ -1785,11 +1785,12 @@ fn compact_hud_section(
              the app you are in with no activation (SWP_NOACTIVATE). Insert uses SendInput \
              Ctrl+V; UIPI blocks injection into elevated windows — Copy works everywhere."
         } else if hud_ok {
-            "Opt-in. The chord is an X11 global hotkey (GrabKey across CapsLock/NumLock). On \
-             Linux the card stays Copy-first with no synthetic key injection."
+            "Opt-in. On X11 this grabs the chord directly (CapsLock/NumLock safe); on Wayland \
+             it uses the desktop GlobalShortcuts portal (no privileged uinput). On Linux the \
+             card stays Copy-first with no synthetic key injection."
         } else {
-            "Unavailable in this Linux session (Wayland or headless DISPLAY). Global X11 \
-             hotkeys work on X11 sessions; your setting is preserved."
+            "Unavailable in this Linux session (headless or Wayland desktop without the \
+             GlobalShortcuts portal). Your setting is preserved."
         },
         false,
     );

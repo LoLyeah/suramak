@@ -1,0 +1,12 @@
+[Desktop Entry]
+Name=Suramak
+GenericName=Audio Transcription
+Comment=Local-first audio and video transcription (English + Indonesian)
+Exec=suramak %F
+Icon=suramak
+Terminal=false
+Type=Application
+Categories=AudioVideo;Audio;Utility;
+Keywords=transcription;whisper;speech;subtitles;srt;indonesian;
+StartupWMClass=suramak
+MimeType=audio/wav;audio/x-wav;audio/mpeg;audio/flac;audio/ogg;audio/opus;audio/mp4;audio/x-m4a;audio/aac;audio/webm;video/mp4;video/quicktime;video/x-m4v;video/x-matroska;video/webm;

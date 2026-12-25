@@ -1,0 +1,3 @@
+• Opt-in signed GitHub Releases update notice in Settings (zero extra permissions)
+• Reorganized Settings screen with real Whisper model names
+• Improved launcher icon safe-zone padding and Settings model download progress

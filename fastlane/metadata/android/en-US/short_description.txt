@@ -1,1 +1,1 @@
-On-device transcription for English + Indonesian. Private: nothing leaves the phone.
+On-device English + Indonesian transcription. Private, offline, zero telemetry.

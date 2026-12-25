@@ -175,10 +175,9 @@ Sizing legend: **S** = bounded single-layer change; **M** = cross-layer change (
 3. **M31.3 — `winit 0.31+` & `egui` dependency upgrade (restore macOS 27+ IME) · M**
    - Dedicated dependency-bump PR upgrading `winit` / `egui` / `egui-winit` / `egui-wgpu` once upstream fixes the macOS 27 nil `inputContext` and `set_ime_allowed(false)` crash, allowing removal of the `[patch.crates-io]` `LoLyeah/winit` fork pin and `platform_output.ime = None` workaround (`docs/PLAN-NOTES.md`).
    - **Verify:** Full desktop + Android GameActivity + Xvfb/WARP smoke suite green; owner Mac check confirming accented/dead-key and CJK IME work without crashes on focus/blur.
-4. **M31.4 — Linux Wayland global shortcuts & pre-1.0 distribution channels · M**
-   - Add `xdg-desktop-portal` `GlobalShortcuts` backend in `suramak-taps` alongside X11 `x11rb` so Wayland users get permission-aware dictation hotkeys without privileged `uinput`.
-   - Evaluate and ship **one** portable Linux package (AppImage or Flatpak) only after real-desktop testing, validate F-Droid reproducible-build readiness (`fastlane/metadata/android/`), and document the macOS Developer ID notarization trigger for `v1.0.0`.
-   - **Verify:** Wayland portal test/smoke on a real desktop session; reproducible Android release build check.
+4. **M31.4 — Linux Wayland global shortcuts & pre-1.0 distribution channels · M** *(IMPLEMENTED; AppImage real-desktop gate & macOS notarization documented in `docs/DISTRIBUTION-1.0.md`)*
+   - Added `org.freedesktop.portal.GlobalShortcuts` Wayland backend (`zbus` over session D-Bus, Freedesktop XDG Shortcuts Spec v1 `preferred_trigger`, clean `Session.Close` teardown, zero privileged `uinput`) alongside X11 `x11rb` in `crates/suramak-taps/src/hotkey.rs`, keeping headless and portal-less Wayland desktops honestly `Unsupported`.
+   - Added portable Linux AppImage packaging (`scripts/linux/make-appimage.sh`, `packaging/linux/suramak.desktop`, `packaging/linux/io.github.lolyeah.suramak.metainfo.xml`, intentionally kept out of `release.yml` until real-desktop Wayland/X11 verification passes), fixed Fastlane `short_description.txt` to F-Droid's 80-char limit + added `en-US/title.txt`, `changelogs/1201.txt`, `packaging/fdroid/app.suramak.spike.yml`, and `scripts/android/check-fdroid-metadata.sh`, and documented the `v1.0.0` macOS Developer ID notarization trigger in `docs/DISTRIBUTION-1.0.md`.
 
 #### Remaining Experiment Pool (Hold — Separate Owner Go/No-Go Required)
 

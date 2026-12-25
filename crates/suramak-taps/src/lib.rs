@@ -66,10 +66,11 @@ pub mod hotkey;
 
 pub use hotkey::{
     advisory_collision, advisory_collision_for, default_hotkey, default_hotkey_for,
-    hotkey_runtime_supported, register_hotkey, reserved_by_app, reserved_by_app_for,
-    reserved_by_system, reserved_by_system_for, ChordError, HotkeyBackend, HotkeyChord,
-    HotkeyError, HotkeyHandler, HotkeyKey, HotkeyPlatform, HotkeyRegistration, DEFAULT_HOTKEY,
-    DEFAULT_HOTKEY_DESKTOP,
+    detect_wayland_session, detect_x11_session, hotkey_runtime_supported, register_hotkey,
+    reserved_by_app, reserved_by_app_for, reserved_by_system, reserved_by_system_for,
+    select_linux_hotkey_session, xdg_portal_trigger, ChordError, HotkeyBackend, HotkeyChord,
+    HotkeyError, HotkeyHandler, HotkeyKey, HotkeyPlatform, HotkeyRegistration, LinuxHotkeySession,
+    DEFAULT_HOTKEY, DEFAULT_HOTKEY_DESKTOP,
 };
 
 #[cfg(target_os = "macos")]

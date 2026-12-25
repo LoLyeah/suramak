@@ -26,7 +26,10 @@ windows = { version = "0.62", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
-# M16.3: pure-Rust X11 protocol client (already pinned in Cargo.lock via winit;
-# zero libX11/libxcb C linkage). Wayland sessions honestly report Unsupported.
+# M16.3 + M31.4: pure-Rust X11 protocol client (`x11rb`) and pure-Rust D-Bus
+# client (`zbus` for `xdg-desktop-portal` `GlobalShortcuts` on Wayland). Both
+# are already pinned in Cargo.lock via winit/ashpd — zero C linkage and zero
+# new packages.
 [target.'cfg(target_os = "linux")'.dependencies]
 x11rb = { version = "0.13", default-features = false }
+zbus = "5"

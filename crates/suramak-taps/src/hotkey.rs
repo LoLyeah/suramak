@@ -164,27 +164,98 @@ pub const fn default_hotkey() -> HotkeyChord {
 }
 
 /// Pure X11 session probe: `true` iff a non-empty X11 `DISPLAY` is set and
-/// `WAYLAND_DISPLAY` is absent or empty. Wayland/XWayland cannot reliably grab
-/// global hotkeys across native Wayland clients, so it honestly reports false.
+/// `WAYLAND_DISPLAY` is absent or empty.
 pub fn detect_x11_session(display: Option<&str>, wayland_display: Option<&str>) -> bool {
     let has_display = display.is_some_and(|v| !v.trim().is_empty());
     let has_wayland = wayland_display.is_some_and(|v| !v.trim().is_empty());
     has_display && !has_wayland
 }
 
+/// Pure Wayland session probe: `true` iff `WAYLAND_DISPLAY` is non-empty or
+/// `XDG_SESSION_TYPE` equals `"wayland"` (case-insensitive).
+pub fn detect_wayland_session(
+    wayland_display: Option<&str>,
+    xdg_session_type: Option<&str>,
+) -> bool {
+    wayland_display.is_some_and(|v| !v.trim().is_empty())
+        || xdg_session_type.is_some_and(|v| v.trim().eq_ignore_ascii_case("wayland"))
+}
+
+/// Selected Linux global-hotkey backend for the active display session (M31.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinuxHotkeySession {
+    /// Pure X11 (`x11rb` `GrabKey` / `UngrabKey`).
+    X11,
+    /// Native Wayland via `org.freedesktop.portal.GlobalShortcuts` (permission-aware,
+    /// no privileged `uinput`).
+    WaylandPortal,
+    /// Headless session or Wayland desktop without `GlobalShortcuts` portal.
+    Unsupported,
+}
+
+/// Pure Linux session selector combining display variables and portal presence.
+pub fn select_linux_hotkey_session(
+    display: Option<&str>,
+    wayland_display: Option<&str>,
+    xdg_session_type: Option<&str>,
+    portal_available: bool,
+) -> LinuxHotkeySession {
+    if detect_x11_session(display, wayland_display) {
+        LinuxHotkeySession::X11
+    } else if detect_wayland_session(wayland_display, xdg_session_type) && portal_available {
+        LinuxHotkeySession::WaylandPortal
+    } else {
+        LinuxHotkeySession::Unsupported
+    }
+}
+
+/// Formats `chord` as a Freedesktop XDG Shortcuts Specification v1
+/// `preferred_trigger` string for `xdg-desktop-portal` `GlobalShortcuts`
+/// (e.g. `CTRL+SHIFT+space`, `LOGO+ALT+k`).
+pub fn xdg_portal_trigger(chord: HotkeyChord) -> String {
+    let mut parts: Vec<String> = Vec::with_capacity(5);
+    if chord.control {
+        parts.push("CTRL".to_string());
+    }
+    if chord.option {
+        parts.push("ALT".to_string());
+    }
+    if chord.shift {
+        parts.push("SHIFT".to_string());
+    }
+    if chord.command {
+        parts.push("LOGO".to_string());
+    }
+    let key = match chord.key {
+        HotkeyKey::Space => "space".to_string(),
+        HotkeyKey::Letter(ch) => ch.to_ascii_lowercase().to_string(),
+    };
+    parts.push(key);
+    parts.join("+")
+}
+
 /// Whether global hotkeys are supported in the current runtime session.
 ///
 /// - macOS: `true` (Carbon `RegisterEventHotKey`)
 /// - Windows: `true` (Win32 `RegisterHotKey`)
-/// - Linux: `true` on X11 (`DISPLAY` set and `WAYLAND_DISPLAY` unset); `false`
-///   on native Wayland/headless so callers stay honest and Copy-first.
+/// - Linux: `true` on X11 (`DISPLAY` set and `WAYLAND_DISPLAY` unset) OR on
+///   Wayland when `org.freedesktop.portal.GlobalShortcuts` is available on the
+///   session D-Bus; `false` on headless sessions or Wayland desktops without
+///   the `GlobalShortcuts` portal.
 pub fn hotkey_runtime_supported() -> bool {
     match HotkeyPlatform::current() {
         HotkeyPlatform::MacOs | HotkeyPlatform::Windows => true,
         HotkeyPlatform::Linux => {
-            let display = std::env::var("DISPLAY").ok();
-            let wayland = std::env::var("WAYLAND_DISPLAY").ok();
-            detect_x11_session(display.as_deref(), wayland.as_deref())
+            #[cfg(target_os = "linux")]
+            {
+                platform::detect_linux_session() != LinuxHotkeySession::Unsupported
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let display = std::env::var("DISPLAY").ok();
+                let wayland = std::env::var("WAYLAND_DISPLAY").ok();
+                detect_x11_session(display.as_deref(), wayland.as_deref())
+            }
         }
     }
 }
@@ -626,10 +697,11 @@ pub fn advisory_collision(chord: &HotkeyChord) -> Option<&'static str> {
 /// Errors from chord validation and hotkey registration.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum HotkeyError {
-    /// Global hotkeys require macOS Carbon, Windows `RegisterHotKey`, or a
-    /// Linux X11 session; this build/session cannot register one.
+    /// Global hotkeys require macOS Carbon, Windows `RegisterHotKey`, Linux X11,
+    /// or Linux Wayland with `xdg-desktop-portal` `GlobalShortcuts`; this
+    /// build/session cannot register one.
     #[error(
-        "global hotkeys are not supported in this session (requires Carbon, RegisterHotKey, or Linux X11)"
+        "global hotkeys are not supported in this session (requires Carbon, RegisterHotKey, Linux X11, or Wayland GlobalShortcuts portal)"
     )]
     Unsupported,
     /// Carbon must be called on the OS main thread with a running event loop.
@@ -663,6 +735,9 @@ pub enum HotkeyError {
     /// An X11 protocol call failed while grabbing or listening for a hotkey.
     #[error("X11 call {call} failed ({detail})")]
     X11 { call: &'static str, detail: String },
+    /// An `xdg-desktop-portal` `GlobalShortcuts` D-Bus call failed or was denied.
+    #[error("Wayland GlobalShortcuts portal {call} failed ({detail})")]
+    Portal { call: &'static str, detail: String },
 }
 
 /// The closure a hotkey fires. It must only post to the event loop (the M12
@@ -1300,14 +1375,18 @@ mod platform {
 
 #[cfg(target_os = "linux")]
 mod platform {
-    //! Linux X11 global hotkey backend built on pure-Rust `x11rb` (`GrabKey` /
-    //! `UngrabKey` across CapsLock + NumLock modifier variants).
-    //!
-    //! Native Wayland (and XWayland where `WAYLAND_DISPLAY` is set) returns
-    //! [`HotkeyError::Unsupported`] upfront rather than silently grabbing keys
-    //! only for XWayland windows.
+    //! Linux global hotkey backend:
+    //! - X11 sessions: pure-Rust `x11rb` (`GrabKey` / `UngrabKey` across
+    //!   CapsLock + NumLock modifier variants).
+    //! - Native Wayland sessions (M31.4): permission-aware
+    //!   `org.freedesktop.portal.GlobalShortcuts` over session D-Bus (`zbus`,
+    //!   zero privileged `uinput`).
+    //! - Headless or Wayland desktops without the `GlobalShortcuts` portal
+    //!   honestly return [`HotkeyError::Unsupported`].
 
+    use std::collections::HashMap;
     use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::Arc;
     use std::thread::{self, JoinHandle};
 
@@ -1319,17 +1398,58 @@ mod platform {
     };
     use x11rb::protocol::{ErrorKind, Event};
     use x11rb::rust_connection::RustConnection;
+    use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
 
     use super::{
-        hotkey_runtime_supported, x11_keysym, x11_lock_variants, x11_mod_bits, HotkeyChord,
-        HotkeyError, HotkeyHandler, X11_MOD_MASK_RELEVANT,
+        detect_wayland_session, select_linux_hotkey_session, x11_keysym, x11_lock_variants,
+        x11_mod_bits, xdg_portal_trigger, HotkeyChord, HotkeyError, HotkeyHandler,
+        LinuxHotkeySession, X11_MOD_MASK_RELEVANT,
     };
+
+    const PORTAL_DEST: &str = "org.freedesktop.portal.Desktop";
+    const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
+    const PORTAL_IFACE: &str = "org.freedesktop.portal.GlobalShortcuts";
+    const REQUEST_IFACE: &str = "org.freedesktop.portal.Request";
+    const SESSION_IFACE: &str = "org.freedesktop.portal.Session";
+    const SHORTCUT_ID: &str = "dictate";
+
+    static PORTAL_TOKEN_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    /// Checks whether `org.freedesktop.portal.GlobalShortcuts` is exposed on the
+    /// active session D-Bus (version >= 1). Fails fast to `false` when no session
+    /// bus or portal daemon is running.
+    fn portal_global_shortcuts_available() -> bool {
+        let Ok(conn) = zbus::blocking::Connection::session() else {
+            return false;
+        };
+        let Ok(proxy) = zbus::blocking::Proxy::new(&conn, PORTAL_DEST, PORTAL_PATH, PORTAL_IFACE)
+        else {
+            return false;
+        };
+        matches!(proxy.get_property::<u32>("version"), Ok(ver) if ver >= 1)
+    }
+
+    pub(super) fn detect_linux_session() -> LinuxHotkeySession {
+        let display = std::env::var("DISPLAY").ok();
+        let wayland = std::env::var("WAYLAND_DISPLAY").ok();
+        let xdg_type = std::env::var("XDG_SESSION_TYPE").ok();
+        let portal_ok = if detect_wayland_session(wayland.as_deref(), xdg_type.as_deref()) {
+            portal_global_shortcuts_available()
+        } else {
+            false
+        };
+        select_linux_hotkey_session(
+            display.as_deref(),
+            wayland.as_deref(),
+            xdg_type.as_deref(),
+            portal_ok,
+        )
+    }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct Handle(u64);
 
-    struct ActiveGrab {
-        id: u64,
+    struct ActiveX11Grab {
         conn: Arc<RustConnection>,
         root: u32,
         keycode: u8,
@@ -1339,7 +1459,7 @@ mod platform {
         join: Option<JoinHandle<()>>,
     }
 
-    impl ActiveGrab {
+    impl ActiveX11Grab {
         fn teardown(&mut self) {
             for mods in x11_lock_variants(self.base_mods) {
                 let _ = self
@@ -1356,6 +1476,52 @@ mod platform {
             }
             let _ = self.conn.destroy_window(self.wake_win);
             let _ = self.conn.flush();
+        }
+    }
+
+    struct ActivePortalSession {
+        conn: Option<zbus::blocking::Connection>,
+        session_handle: String,
+        stop: Arc<AtomicBool>,
+        join: Option<JoinHandle<()>>,
+    }
+
+    impl ActivePortalSession {
+        fn teardown(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(conn) = self.conn.take() {
+                if let Ok(session_proxy) = zbus::blocking::Proxy::new(
+                    &conn,
+                    PORTAL_DEST,
+                    self.session_handle.as_str(),
+                    SESSION_IFACE,
+                ) {
+                    let _: Result<(), _> = session_proxy.call("Close", &());
+                }
+                let _ = conn.close();
+            }
+            if let Some(join) = self.join.take() {
+                let _ = join.join();
+            }
+        }
+    }
+
+    enum ActiveBackend {
+        X11(ActiveX11Grab),
+        Portal(ActivePortalSession),
+    }
+
+    struct ActiveGrab {
+        id: u64,
+        backend: ActiveBackend,
+    }
+
+    impl ActiveGrab {
+        fn teardown(&mut self) {
+            match &mut self.backend {
+                ActiveBackend::X11(grab) => grab.teardown(),
+                ActiveBackend::Portal(session) => session.teardown(),
+            }
         }
     }
 
@@ -1431,6 +1597,338 @@ mod platform {
         })
     }
 
+    fn portal_request_path(
+        conn: &zbus::blocking::Connection,
+        token: &str,
+    ) -> Result<String, HotkeyError> {
+        let unique = conn.unique_name().ok_or_else(|| HotkeyError::Portal {
+            call: "unique_name",
+            detail: "D-Bus connection has no unique name".to_string(),
+        })?;
+        let sender = unique.as_str().trim_start_matches(':').replace('.', "_");
+        Ok(format!(
+            "/org/freedesktop/portal/desktop/request/{sender}/{token}"
+        ))
+    }
+
+    fn extract_session_handle(results: &HashMap<String, OwnedValue>) -> Option<String> {
+        let val = results.get("session_handle")?;
+        if let Ok(s) = String::try_from(val.clone()) {
+            return Some(s);
+        }
+        OwnedObjectPath::try_from(val.clone())
+            .ok()
+            .map(|p| p.as_str().to_string())
+    }
+
+    fn register_wayland_portal(
+        chord: HotkeyChord,
+        handler: HotkeyHandler,
+    ) -> Result<ActivePortalSession, HotkeyError> {
+        let conn = zbus::blocking::Connection::session().map_err(|err| HotkeyError::Portal {
+            call: "Connection::session",
+            detail: err.to_string(),
+        })?;
+        let portal = zbus::blocking::Proxy::new(&conn, PORTAL_DEST, PORTAL_PATH, PORTAL_IFACE)
+            .map_err(|err| HotkeyError::Portal {
+                call: "Proxy::new",
+                detail: err.to_string(),
+            })?;
+
+        let pid = std::process::id();
+        let seq = PORTAL_TOKEN_SEQ.fetch_add(1, Ordering::Relaxed);
+        let create_token = format!("suramak_create_{pid}_{seq}");
+        let session_token = format!("suramak_session_{pid}_{seq}");
+        let create_req_path = portal_request_path(&conn, &create_token)?;
+
+        // Subscribe to CreateSession Response before invoking the method.
+        let create_req =
+            zbus::blocking::Proxy::new(&conn, PORTAL_DEST, create_req_path.as_str(), REQUEST_IFACE)
+                .map_err(|err| HotkeyError::Portal {
+                    call: "Request proxy (CreateSession)",
+                    detail: err.to_string(),
+                })?;
+        let mut create_responses =
+            create_req
+                .receive_signal("Response")
+                .map_err(|err| HotkeyError::Portal {
+                    call: "receive_signal(CreateSession.Response)",
+                    detail: err.to_string(),
+                })?;
+
+        let mut create_opts: HashMap<&str, Value<'_>> = HashMap::new();
+        create_opts.insert("handle_token", Value::from(create_token.as_str()));
+        create_opts.insert("session_handle_token", Value::from(session_token.as_str()));
+
+        let _: OwnedObjectPath = portal
+            .call("CreateSession", &(create_opts,))
+            .map_err(|err| HotkeyError::Portal {
+                call: "CreateSession",
+                detail: err.to_string(),
+            })?;
+
+        let create_msg = create_responses.next().ok_or_else(|| HotkeyError::Portal {
+            call: "CreateSession.Response",
+            detail: "portal closed before replying to CreateSession".to_string(),
+        })?;
+        let (code, results): (u32, HashMap<String, OwnedValue>) =
+            create_msg
+                .body()
+                .deserialize()
+                .map_err(|err| HotkeyError::Portal {
+                    call: "CreateSession.Response.deserialize",
+                    detail: err.to_string(),
+                })?;
+        if code != 0 {
+            return Err(HotkeyError::Portal {
+                call: "CreateSession",
+                detail: format!("portal refused session (response code {code})"),
+            });
+        }
+        let session_handle =
+            extract_session_handle(&results).ok_or_else(|| HotkeyError::Portal {
+                call: "CreateSession",
+                detail: "portal reply omitted session_handle".to_string(),
+            })?;
+        let session_obj_path =
+            ObjectPath::try_from(session_handle.as_str()).map_err(|err| HotkeyError::Portal {
+                call: "session_handle",
+                detail: err.to_string(),
+            })?;
+
+        // Subscribe to Activated before binding shortcuts so early presses are not missed.
+        let mut activated =
+            portal
+                .receive_signal("Activated")
+                .map_err(|err| HotkeyError::Portal {
+                    call: "receive_signal(Activated)",
+                    detail: err.to_string(),
+                })?;
+
+        let bind_token = format!("suramak_bind_{pid}_{seq}");
+        let bind_req_path = portal_request_path(&conn, &bind_token)?;
+        let bind_req =
+            zbus::blocking::Proxy::new(&conn, PORTAL_DEST, bind_req_path.as_str(), REQUEST_IFACE)
+                .map_err(|err| HotkeyError::Portal {
+                call: "Request proxy (BindShortcuts)",
+                detail: err.to_string(),
+            })?;
+        let mut bind_responses =
+            bind_req
+                .receive_signal("Response")
+                .map_err(|err| HotkeyError::Portal {
+                    call: "receive_signal(BindShortcuts.Response)",
+                    detail: err.to_string(),
+                })?;
+
+        let trigger = xdg_portal_trigger(chord);
+        let mut shortcut_opts: HashMap<&str, Value<'_>> = HashMap::new();
+        shortcut_opts.insert("description", Value::from("Toggle Suramak dictation HUD"));
+        shortcut_opts.insert("preferred_trigger", Value::from(trigger.as_str()));
+        let shortcuts: Vec<(&str, HashMap<&str, Value<'_>>)> = vec![(SHORTCUT_ID, shortcut_opts)];
+        let mut bind_opts: HashMap<&str, Value<'_>> = HashMap::new();
+        bind_opts.insert("handle_token", Value::from(bind_token.as_str()));
+
+        let _: OwnedObjectPath = portal
+            .call(
+                "BindShortcuts",
+                &(session_obj_path, shortcuts, "", bind_opts),
+            )
+            .map_err(|err| HotkeyError::Portal {
+                call: "BindShortcuts",
+                detail: err.to_string(),
+            })?;
+
+        let bind_msg = bind_responses.next().ok_or_else(|| HotkeyError::Portal {
+            call: "BindShortcuts.Response",
+            detail: "portal closed before replying to BindShortcuts".to_string(),
+        })?;
+        let (bind_code, _): (u32, HashMap<String, OwnedValue>) = bind_msg
+            .body()
+            .deserialize()
+            .map_err(|err| HotkeyError::Portal {
+                call: "BindShortcuts.Response.deserialize",
+                detail: err.to_string(),
+            })?;
+        if bind_code != 0 {
+            if let Ok(session_proxy) = zbus::blocking::Proxy::new(
+                &conn,
+                PORTAL_DEST,
+                session_handle.as_str(),
+                SESSION_IFACE,
+            ) {
+                let _: Result<(), _> = session_proxy.call("Close", &());
+            }
+            let detail = if bind_code == 1 {
+                "user denied or cancelled the desktop shortcut permission prompt".to_string()
+            } else {
+                format!("portal rejected shortcut binding (response code {bind_code})")
+            };
+            return Err(HotkeyError::Portal {
+                call: "BindShortcuts",
+                detail,
+            });
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let expected_session = session_handle.clone();
+        let join = thread::Builder::new()
+            .name("suramak-hotkey-wayland".to_string())
+            .spawn(move || {
+                for msg in activated.by_ref() {
+                    if thread_stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if let Ok((sig_session, shortcut_id, _timestamp, _options)) = msg
+                        .body()
+                        .deserialize::<(OwnedObjectPath, String, u64, HashMap<String, OwnedValue>)>(
+                        )
+                    {
+                        if sig_session.as_str() == expected_session && shortcut_id == SHORTCUT_ID {
+                            let _ = catch_unwind(AssertUnwindSafe(|| handler()));
+                        }
+                    }
+                }
+            })
+            .map_err(|err| HotkeyError::Portal {
+                call: "thread::spawn",
+                detail: err.to_string(),
+            })?;
+
+        Ok(ActivePortalSession {
+            conn: Some(conn),
+            session_handle,
+            stop,
+            join: Some(join),
+        })
+    }
+
+    fn register_x11(
+        chord: HotkeyChord,
+        handler: HotkeyHandler,
+    ) -> Result<ActiveX11Grab, HotkeyError> {
+        let (conn, screen_num) = RustConnection::connect(None).map_err(|err| HotkeyError::X11 {
+            call: "connect",
+            detail: err.to_string(),
+        })?;
+        let conn = Arc::new(conn);
+        let root = conn.setup().roots[screen_num].root;
+        let keycode = resolve_keycode(&conn, x11_keysym(chord.key))?;
+        let base_mods = x11_mod_bits(chord);
+
+        let mut grabbed = Vec::with_capacity(4);
+        for mods in x11_lock_variants(base_mods) {
+            let cookie = conn
+                .grab_key(
+                    false,
+                    root,
+                    ModMask::from(mods),
+                    keycode,
+                    GrabMode::ASYNC,
+                    GrabMode::ASYNC,
+                )
+                .map_err(|err| HotkeyError::X11 {
+                    call: "GrabKey",
+                    detail: err.to_string(),
+                })?;
+            match cookie.check() {
+                Ok(()) => grabbed.push(mods),
+                Err(ReplyError::X11Error(err)) if err.error_kind == ErrorKind::Access => {
+                    for prev in grabbed {
+                        let _ = conn.ungrab_key(keycode, root, ModMask::from(prev));
+                    }
+                    let _ = conn.flush();
+                    return Err(HotkeyError::Conflict { chord });
+                }
+                Err(err) => {
+                    for prev in grabbed {
+                        let _ = conn.ungrab_key(keycode, root, ModMask::from(prev));
+                    }
+                    let _ = conn.flush();
+                    return Err(HotkeyError::X11 {
+                        call: "GrabKey",
+                        detail: err.to_string(),
+                    });
+                }
+            }
+        }
+
+        let wake_win = conn.generate_id().map_err(|err| HotkeyError::X11 {
+            call: "generate_id",
+            detail: err.to_string(),
+        })?;
+        conn.create_window(
+            0,
+            wake_win,
+            root,
+            0,
+            0,
+            1,
+            1,
+            0,
+            WindowClass::INPUT_ONLY,
+            0,
+            &CreateWindowAux::new(),
+        )
+        .map_err(|err| HotkeyError::X11 {
+            call: "CreateWindow",
+            detail: err.to_string(),
+        })?;
+        let wake_atom = conn
+            .intern_atom(false, b"SURAMAK_HOTKEY_WAKE")
+            .map_err(|err| HotkeyError::X11 {
+                call: "InternAtom",
+                detail: err.to_string(),
+            })?
+            .reply()
+            .map_err(|err| HotkeyError::X11 {
+                call: "InternAtom",
+                detail: err.to_string(),
+            })?
+            .atom;
+        conn.flush().map_err(|err| HotkeyError::X11 {
+            call: "flush",
+            detail: err.to_string(),
+        })?;
+
+        let thread_conn = Arc::clone(&conn);
+        let join = thread::Builder::new()
+            .name("suramak-hotkey-x11".to_string())
+            .spawn(move || {
+                while let Ok(event) = thread_conn.wait_for_event() {
+                    match event {
+                        Event::ClientMessage(msg)
+                            if msg.window == wake_win && msg.type_ == wake_atom =>
+                        {
+                            break;
+                        }
+                        Event::KeyPress(ev)
+                            if ev.detail == keycode
+                                && (u16::from(ev.state) & X11_MOD_MASK_RELEVANT) == base_mods =>
+                        {
+                            let _ = catch_unwind(AssertUnwindSafe(|| handler()));
+                        }
+                        _ => {}
+                    }
+                }
+            })
+            .map_err(|err| HotkeyError::X11 {
+                call: "thread::spawn",
+                detail: err.to_string(),
+            })?;
+
+        Ok(ActiveX11Grab {
+            conn,
+            root,
+            keycode,
+            base_mods,
+            wake_win,
+            wake_atom,
+            join: Some(join),
+        })
+    }
+
     impl super::HotkeyBackend for Platform {
         type Handle = Handle;
 
@@ -1439,133 +1937,16 @@ mod platform {
             chord: HotkeyChord,
             handler: HotkeyHandler,
         ) -> Result<Self::Handle, HotkeyError> {
-            if !hotkey_runtime_supported() {
-                return Err(HotkeyError::Unsupported);
-            }
-            let (conn, screen_num) =
-                RustConnection::connect(None).map_err(|err| HotkeyError::X11 {
-                    call: "connect",
-                    detail: err.to_string(),
-                })?;
-            let conn = Arc::new(conn);
-            let root = conn.setup().roots[screen_num].root;
-            let keycode = resolve_keycode(&conn, x11_keysym(chord.key))?;
-            let base_mods = x11_mod_bits(chord);
-
-            let mut grabbed = Vec::with_capacity(4);
-            for mods in x11_lock_variants(base_mods) {
-                let cookie = conn
-                    .grab_key(
-                        false,
-                        root,
-                        ModMask::from(mods),
-                        keycode,
-                        GrabMode::ASYNC,
-                        GrabMode::ASYNC,
-                    )
-                    .map_err(|err| HotkeyError::X11 {
-                        call: "GrabKey",
-                        detail: err.to_string(),
-                    })?;
-                match cookie.check() {
-                    Ok(()) => grabbed.push(mods),
-                    Err(ReplyError::X11Error(err)) if err.error_kind == ErrorKind::Access => {
-                        for prev in grabbed {
-                            let _ = conn.ungrab_key(keycode, root, ModMask::from(prev));
-                        }
-                        let _ = conn.flush();
-                        return Err(HotkeyError::Conflict { chord });
-                    }
-                    Err(err) => {
-                        for prev in grabbed {
-                            let _ = conn.ungrab_key(keycode, root, ModMask::from(prev));
-                        }
-                        let _ = conn.flush();
-                        return Err(HotkeyError::X11 {
-                            call: "GrabKey",
-                            detail: err.to_string(),
-                        });
-                    }
+            let backend = match detect_linux_session() {
+                LinuxHotkeySession::X11 => ActiveBackend::X11(register_x11(chord, handler)?),
+                LinuxHotkeySession::WaylandPortal => {
+                    ActiveBackend::Portal(register_wayland_portal(chord, handler)?)
                 }
-            }
-
-            let wake_win = conn.generate_id().map_err(|err| HotkeyError::X11 {
-                call: "generate_id",
-                detail: err.to_string(),
-            })?;
-            conn.create_window(
-                0,
-                wake_win,
-                root,
-                0,
-                0,
-                1,
-                1,
-                0,
-                WindowClass::INPUT_ONLY,
-                0,
-                &CreateWindowAux::new(),
-            )
-            .map_err(|err| HotkeyError::X11 {
-                call: "CreateWindow",
-                detail: err.to_string(),
-            })?;
-            let wake_atom = conn
-                .intern_atom(false, b"SURAMAK_HOTKEY_WAKE")
-                .map_err(|err| HotkeyError::X11 {
-                    call: "InternAtom",
-                    detail: err.to_string(),
-                })?
-                .reply()
-                .map_err(|err| HotkeyError::X11 {
-                    call: "InternAtom",
-                    detail: err.to_string(),
-                })?
-                .atom;
-            conn.flush().map_err(|err| HotkeyError::X11 {
-                call: "flush",
-                detail: err.to_string(),
-            })?;
-
-            let thread_conn = Arc::clone(&conn);
-            let join = thread::Builder::new()
-                .name("suramak-hotkey-x11".to_string())
-                .spawn(move || {
-                    while let Ok(event) = thread_conn.wait_for_event() {
-                        match event {
-                            Event::ClientMessage(msg)
-                                if msg.window == wake_win && msg.type_ == wake_atom =>
-                            {
-                                break;
-                            }
-                            Event::KeyPress(ev)
-                                if ev.detail == keycode
-                                    && (u16::from(ev.state) & X11_MOD_MASK_RELEVANT)
-                                        == base_mods =>
-                            {
-                                let _ = catch_unwind(AssertUnwindSafe(|| handler()));
-                            }
-                            _ => {}
-                        }
-                    }
-                })
-                .map_err(|err| HotkeyError::X11 {
-                    call: "thread::spawn",
-                    detail: err.to_string(),
-                })?;
-
+                LinuxHotkeySession::Unsupported => return Err(HotkeyError::Unsupported),
+            };
             let id = self.next_id;
             self.next_id = self.next_id.wrapping_add(1).max(1);
-            self.active = Some(ActiveGrab {
-                id,
-                conn,
-                root,
-                keycode,
-                base_mods,
-                wake_win,
-                wake_atom,
-                join: Some(join),
-            });
+            self.active = Some(ActiveGrab { id, backend });
             Ok(Handle(id))
         }
 
@@ -2069,5 +2450,47 @@ mod tests {
 
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         assert!(hotkey_runtime_supported());
+    }
+
+    #[test]
+    fn wayland_portal_session_selection_and_xdg_trigger_formatting() {
+        assert!(detect_wayland_session(Some("wayland-0"), None));
+        assert!(detect_wayland_session(None, Some("wayland")));
+        assert!(detect_wayland_session(None, Some("Wayland")));
+        assert!(!detect_wayland_session(None, Some("x11")));
+        assert!(!detect_wayland_session(Some(""), None));
+
+        // Pure X11 chooses X11 even if portal is absent.
+        assert_eq!(
+            select_linux_hotkey_session(Some(":0"), None, Some("x11"), false),
+            LinuxHotkeySession::X11
+        );
+        // Wayland with portal available chooses WaylandPortal (even under XWayland DISPLAY).
+        assert_eq!(
+            select_linux_hotkey_session(Some(":0"), Some("wayland-0"), Some("wayland"), true),
+            LinuxHotkeySession::WaylandPortal
+        );
+        // Wayland without portal daemon stays honestly Unsupported.
+        assert_eq!(
+            select_linux_hotkey_session(Some(":0"), Some("wayland-0"), Some("wayland"), false),
+            LinuxHotkeySession::Unsupported
+        );
+        // Headless without DISPLAY or WAYLAND_DISPLAY stays Unsupported.
+        assert_eq!(
+            select_linux_hotkey_session(None, None, None, true),
+            LinuxHotkeySession::Unsupported
+        );
+
+        // XDG Shortcuts Specification v1 preferred_trigger syntax.
+        assert_eq!(
+            xdg_portal_trigger(DEFAULT_HOTKEY_DESKTOP),
+            "CTRL+SHIFT+space"
+        );
+        assert_eq!(xdg_portal_trigger(DEFAULT_HOTKEY), "SHIFT+LOGO+space");
+        assert_eq!(xdg_portal_trigger(chord("cmd+option+k")), "ALT+LOGO+k");
+        assert_eq!(
+            xdg_portal_trigger(chord("ctrl+alt+shift+r")),
+            "CTRL+ALT+SHIFT+r"
+        );
     }
 }

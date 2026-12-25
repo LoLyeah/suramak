@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.lolyeah.suramak</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <name>Suramak</name>
+  <summary>Local-first audio and video transcription (English and Indonesian)</summary>
+  <description>
+    <p>
+      Suramak transcribes recordings and imported audio/video files entirely on
+      your machine with zero accounts, zero cloud uploads, and zero telemetry.
+    </p>
+    <ul>
+      <li>On-device Whisper transcription with optional Vulkan GPU acceleration and Parakeet fast mode for English/European languages (Indonesian stays on Whisper)</li>
+      <li>Live microphone and PipeWire/PulseAudio loopback capture with global dictation hotkeys (X11 and Wayland GlobalShortcuts portal)</li>
+      <li>Interactive transcript editor with split/merge undo, waveform scrubbing, manual speaker tagging, offline diarization, glossary rules, and FTS5 search</li>
+      <li>Export to SRT, VTT, ASS, Markdown, JSON, and TXT</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">suramak.desktop</launchable>
+  <url type="homepage">https://github.com/LoLyeah/suramak</url>
+  <url type="bugtracker">https://github.com/LoLyeah/suramak/issues</url>
+  <developer id="io.github.lolyeah">
+    <name>Suramak Contributors</name>
+  </developer>
+  <content_rating type="oars-1.1" />
+  <provides>
+    <binary>suramak</binary>
+    <binary>suramak-cli</binary>
+  </provides>
+  <releases>
+    <release version="0.12.1" date="2026-12-25" />
+  </releases>
+</component>
