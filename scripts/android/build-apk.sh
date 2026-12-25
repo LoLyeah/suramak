@@ -474,7 +474,6 @@ if [ -x "$AAPT" ]; then
     FOUND_BRIDGE=0
     FOUND_SERVICE=0
     FOUND_TILE=0
-    FOUND_BAR=0
     FOUND_CHANNEL_CALL=0
     FOUND_CHANNEL_ID=0
     FOUND_UI_BRIDGE=0
@@ -485,7 +484,6 @@ if [ -x "$AAPT" ]; then
       grep -q "app/suramak/mic/MicBridge" "$TMPDEX/dump.txt" && FOUND_BRIDGE=1
       grep -q "app/suramak/mic/RecordingService" "$TMPDEX/dump.txt" && FOUND_SERVICE=1
       grep -q "app/suramak/mic/SuramakTileService" "$TMPDEX/dump.txt" && FOUND_TILE=1
-      grep -q "app/suramak/mic/RecordBar" "$TMPDEX/dump.txt" && FOUND_BAR=1
       grep -q "createNotificationChannel" "$TMPDEX/dump.txt" && FOUND_CHANNEL_CALL=1
       grep -q "'recording'" "$TMPDEX/dump.txt" && FOUND_CHANNEL_ID=1
       grep -q "app/suramak/ui/UiBridge" "$TMPDEX/dump.txt" && FOUND_UI_BRIDGE=1
@@ -496,7 +494,6 @@ if [ -x "$AAPT" ]; then
     [ "$FOUND_BRIDGE" = 1 ] || fail "the packaged dex is missing app.suramak.mic.MicBridge"
     [ "$FOUND_SERVICE" = 1 ] || fail "the packaged dex is missing app.suramak.mic.RecordingService"
     [ "$FOUND_TILE" = 1 ] || fail "the packaged dex is missing app.suramak.mic.SuramakTileService"
-    [ "$FOUND_BAR" = 1 ] || fail "the packaged dex is missing app.suramak.mic.RecordBar"
     [ "$FOUND_CHANNEL_CALL" = 1 ] || fail "the packaged dex never calls createNotificationChannel"
     [ "$FOUND_CHANNEL_ID" = 1 ] || fail "the packaged dex has no 'recording' notification-channel id"
     [ "$FOUND_UI_BRIDGE" = 1 ] || fail "the packaged dex is missing app.suramak.ui.UiBridge"

@@ -1482,8 +1482,10 @@ mod platform {
         }
     }
 
+    type WaylandPortalConn = Arc<Mutex<Option<(zbus::blocking::Connection, Option<String>)>>>;
+
     struct ActivePortalSession {
-        conn: Arc<Mutex<Option<(zbus::blocking::Connection, Option<String>)>>>,
+        conn: WaylandPortalConn,
         stop: Arc<AtomicBool>,
         join: Option<JoinHandle<()>>,
     }
@@ -1640,8 +1642,7 @@ mod platform {
         // never blocks the GUI main thread.
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
-        let shared_conn: Arc<Mutex<Option<(zbus::blocking::Connection, Option<String>)>>> =
-            Arc::new(Mutex::new(Some((conn.clone(), None))));
+        let shared_conn: WaylandPortalConn = Arc::new(Mutex::new(Some((conn.clone(), None))));
         let thread_conn = Arc::clone(&shared_conn);
 
         let join = thread::Builder::new()
@@ -1666,7 +1667,7 @@ mod platform {
         chord: HotkeyChord,
         handler: HotkeyHandler,
         stop: Arc<AtomicBool>,
-        shared_conn: Arc<Mutex<Option<(zbus::blocking::Connection, Option<String>)>>>,
+        shared_conn: WaylandPortalConn,
     ) {
         let Ok(portal) = zbus::blocking::Proxy::new(&conn, PORTAL_DEST, PORTAL_PATH, PORTAL_IFACE)
         else {

@@ -29,6 +29,7 @@
     <binary>suramak-cli</binary>
   </provides>
   <releases>
+    <release version="0.13.0" date="2026-12-25" />
     <release version="0.12.1" date="2026-12-25" />
   </releases>
 </component>

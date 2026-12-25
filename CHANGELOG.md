@@ -4,6 +4,8 @@ All notable changes to Suramak. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-25
+
 ### Added
 - **Linux Wayland `GlobalShortcuts` portal & pre-1.0 distribution prep (M31.4):** Added permission-aware `org.freedesktop.portal.GlobalShortcuts` D-Bus support (`zbus`, zero privileged `uinput`) alongside X11 `x11rb` in `suramak-taps`, added portable Linux AppImage packaging (`scripts/linux/make-appimage.sh`, `packaging/linux/suramak.desktop`, AppStream `io.github.lolyeah.suramak.metainfo.xml`), validated & completed F-Droid Fastlane metadata (`fastlane/metadata/android/en-US/`, `packaging/fdroid/app.suramak.spike.yml`, `scripts/android/check-fdroid-metadata.sh`), and published the `v1.0.0` distribution & macOS notarization runbook (`docs/DISTRIBUTION-1.0.md`).
 - **Pinned optional Local Polish runtime installer (M30.4):** Added SHA-256-verified upstream `llama.cpp` `b13710` (MIT) sidecar packages for Windows (`x86_64`, Vulkan+CPU / CPU), macOS (`aarch64`, Metal), and Linux (`x86_64`, CPU / Vulkan) with traversal-safe `.zip`/`.tar.gz` extraction into `<data_dir>/runtime/slm/` (`suramak-core::local_slm`, `paths::slm_runtime_dir`), keeping `suramak`/`suramak-cli` `+crt-static` and `ggml`-isolated. Exposed one-click **Download runtime / Remove runtime** in Desktop **Models → Local Polish** and `suramak-cli models download|remove slm-runtime`, hardened `SubprocessSlmExecutor` (`--single-turn`, UTF-8 prompt files, `[end of text]` cleanup), and published the formal 24-segment EN↔ID translation gate report (`docs/reports/M30d-local-polish-translation-gate.md`, keeping `translation_gate_passed = false` after catching CJK leakage on 3B and a `"never sends"` negation inversion on 4B).

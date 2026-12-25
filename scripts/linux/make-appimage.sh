@@ -7,7 +7,7 @@
 # Example:
 #   cargo build --release -p suramak-ui --features capture,parakeet,vulkan
 #   cargo build --release -p suramak-cli --features parakeet,vulkan
-#   bash scripts/linux/make-appimage.sh 0.12.1 target/release build/appimage
+#   bash scripts/linux/make-appimage.sh 0.13.0 target/release build/appimage
 #
 # Stages a self-contained AppDir with `$ORIGIN` rpath binaries, bundled
 # sherpa-onnx shared libraries, Freedesktop `.desktop` + AppStream metadata,
@@ -16,7 +16,7 @@
 # `Suramak-<version>-x86_64.AppImage` + `.sha256`.
 set -euo pipefail
 
-VERSION="${1:-0.12.1}"
+VERSION="${1:-0.13.0}"
 TARGET_DIR="${2:-target/release}"
 OUT_DIR="${3:-build/appimage}"
 APPDIR="${OUT_DIR}/Suramak-${VERSION}-x86_64.AppDir"

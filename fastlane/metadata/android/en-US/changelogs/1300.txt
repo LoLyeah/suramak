@@ -1,0 +1,3 @@
+• Background transcription now uses the Whisper model chosen in Settings when installed and within device memory
+• Library refreshes immediately when recordings or transcripts change instead of polling SQLite every second
+• Standalone audio preview continues cleanly until finished or dismissed, and detected language is preserved on automatic runs

@@ -136,7 +136,7 @@ impl RowIndex {
         let mut previous_speaker = None;
         let mut last_stamp = i64::MIN / 2;
         let mut widths = GlyphWidths::default();
-        for index in 0..count {
+        for (index, row) in self.rows.iter_mut().enumerate().take(count) {
             let fact = facts(index);
             let speaker = fact.speaker.is_some();
             let block = index == 0 || (speaker && fact.speaker != previous_speaker);
@@ -146,7 +146,6 @@ impl RowIndex {
             if stamp {
                 last_stamp = fact.start_ms;
             }
-            let row = &mut self.rows[index];
             let fresh = row.words.is_empty();
             let same = row.text_len == fact.text.len()
                 && row.translation_len == fact.translation.map(str::len)
