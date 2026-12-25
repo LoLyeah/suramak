@@ -4,8 +4,18 @@ All notable changes to Suramak. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+## [0.12.1] - 2026-12-25
+
+### Added
+- **Android lightweight signed update check (M31.2):** Opt-in daily release check (`settings.updates.check_android_updates`, off by default) against Ed25519-signed `update-android-arm64-v8a.json` + `.sig` on GitHub Releases (`suramak-core::updates::check_for_android_update`, `suramak-android::update_host::AndroidUpdateHost`, `scripts/android/make-update-manifest.sh`). Displays a calm **Update available** banner with SHA-256 verification guidance and opens GitHub Releases in the browser (`ACTION_VIEW`) with zero new permissions (no `REQUEST_INSTALL_PACKAGES`).
+
 ### Changed
 - **Windows & Linux releases ship Vulkan GPU acceleration by default (M29.1):** Enabled `--features vulkan` in Windows and Linux CI/release workflows (`.github/workflows/{ci,release}.yml`) using the pinned, SHA-256-verified LunarG Vulkan SDK (`scripts/windows/install-vulkan-sdk.ps1`) and `check-dlls.ps1 -ExpectVulkan` delay-load enforcement. Hardware Vulkan GPUs are selected automatically at runtime (`Engine = auto`) with transparent CPU fallback on GPU-less machines; the `vulkan` Cargo feature remains opt-in for zero-setup local source builds.
+- **Android Settings reorganization & real Whisper model names:** Rearranged compact Settings into **Transcription** → **Models** → **Recording & storage** → **Watched folder** → **Appearance** → **About & updates** so language and speech models are immediately reachable on screen 1; replaced generic tier names (`Quick test`, `Compact`, `Balanced`, `Highly accurate`) with real Whisper model names (`Whisper Tiny`, `Whisper Base`, `Whisper Small`, `Large v3 Turbo (Q5)`).
+
+### Fixed
+- **Android launcher icon safe-zone padding:** Rescaled `ic_launcher_foreground.xml`, `ic_launcher_monochrome.xml`, and all legacy `mipmap-*` PNGs to 50 dp wide inside the 108 dp adaptive canvas (11 dp horizontal margins inside the 72 dp mask) so the mark is comfortably padded across squircle, circle, and themed icon masks.
+- **Android Settings model row taps & download progress polling:** Split each model row into non-overlapping row/action hit targets so tapping anywhere on an uninstalled model starts downloading it, and fixed `CompactShell::poll_download` so downloads started from Settings when another model is already installed immediately show live progress and refresh into `Use` on completion.
 
 ## [0.12.0] - 2026-12-24
 
