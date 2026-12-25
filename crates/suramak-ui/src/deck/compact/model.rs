@@ -1166,6 +1166,8 @@ pub enum CompactAction {
     CheckForUpdates,
     /// M31.2: open the verified GitHub Releases page in the system browser.
     OpenReleaseUrl(String),
+    /// Dismiss the soft keyboard when leaving an inline edit or opening a non-text sheet.
+    DismissKeyboard,
 }
 
 /// Which compact sheet is open above the stack.
@@ -1844,6 +1846,8 @@ pub struct CompactApp {
 pub struct Insets {
     pub top: f32,
     pub bottom: f32,
+    /// Soft-keyboard (IME) inset from the bottom edge, 0 when hidden.
+    pub ime_bottom: f32,
 }
 
 /// The settings the compact surface edits (seeded from `suramak_core::Settings`).

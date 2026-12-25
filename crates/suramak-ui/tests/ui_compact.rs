@@ -100,6 +100,7 @@ fn seeded_app() -> CompactApp {
     app.insets = Insets {
         top: 28.0,
         bottom: 20.0,
+        ime_bottom: 0.0,
     };
     app.set_library(vec![
         transcript(
@@ -1105,6 +1106,7 @@ fn a_fresh_phone_reads_not_downloaded_and_never_in_use() {
     app.insets = Insets {
         top: 28.0,
         bottom: 20.0,
+        ime_bottom: 0.0,
     };
     app.seed_device(
         DeviceProfile::new(6_000_000_000, 2_000_000_000, false, true),
@@ -1162,6 +1164,7 @@ fn a_phone_without_a_verified_model_cannot_tap_record() {
     app.insets = Insets {
         top: 28.0,
         bottom: 20.0,
+        ime_bottom: 0.0,
     };
     app.seed_device(
         DeviceProfile::new(6_000_000_000, 2_000_000_000, false, true),
@@ -1333,6 +1336,7 @@ fn the_launch_surface_is_the_library_and_the_first_run_card_leads() {
     fresh.insets = Insets {
         top: 28.0,
         bottom: 20.0,
+        ime_bottom: 0.0,
     };
     fresh.seed_device(
         DeviceProfile::new(6_000_000_000, 2_000_000_000, false, true),
@@ -1689,6 +1693,7 @@ fn a_model_chosen_elsewhere_explains_the_disabled_record() {
     app.insets = Insets {
         top: 28.0,
         bottom: 20.0,
+        ime_bottom: 0.0,
     };
     app.seed_device(
         DeviceProfile::new(6_000_000_000, 2_000_000_000, false, true),
@@ -3438,4 +3443,85 @@ fn save_for_later_settings_show_charging_and_compression_toggles() {
         action,
         compact::CompactAction::Setting(compact::CompactSetting::CompressSavedAudio(true))
     )));
+}
+
+#[test]
+fn speakers_sheet_clears_soft_keyboard_and_exits_inline_edit() {
+    let mut app = seeded_app();
+    let t = app.transcripts[0].clone();
+    app.open_editor(t, 0.0);
+    app.advance(10.0);
+    app.editor.as_mut().expect("editor").begin_edit(0);
+    app.insets.ime_bottom = 320.0;
+
+    let mut h = Harness::new(app);
+    h.frame();
+    h.frame();
+
+    let screen = compact::phone_screen_rect();
+    let tag_rect = h.control("Tag speakers");
+    assert!(
+        tag_rect.bottom() <= screen.bottom() - 320.0 + 1.0,
+        "bottom bar must clear the keyboard: {tag_rect:?}"
+    );
+
+    let _ = h.touch(1, egui::TouchPhase::Start, tag_rect.center());
+    let actions = h.touch(1, egui::TouchPhase::End, tag_rect.center());
+    assert_eq!(h.app.sheet, Some(Sheet::Speakers));
+    assert!(
+        h.app.editor.as_ref().expect("editor").edit_buffer.is_none(),
+        "opening Speakers sheet must close inline editing"
+    );
+    assert!(
+        actions
+            .iter()
+            .any(|a| matches!(a, compact::CompactAction::DismissKeyboard)),
+        "opening Speakers sheet while editing must dismiss the soft keyboard: {actions:?}"
+    );
+
+    h.app.advance(20.0);
+    h.frame();
+    let add_rect = h.control("Add speaker");
+    assert!(
+        add_rect.bottom() <= screen.bottom() - 320.0 + 1.0,
+        "Speakers sheet buttons must sit above the keyboard: {add_rect:?}"
+    );
+}
+
+#[test]
+fn editor_scrubber_seeks_and_has_no_duplicate_word_chips() {
+    let mut app = seeded_app();
+    let t = app.transcripts[0].clone();
+    app.open_editor(t, 0.0);
+    app.advance(10.0);
+    app.editor
+        .as_mut()
+        .expect("editor")
+        .set_words(words_for_second_segment());
+    app.editor.as_mut().expect("editor").start_playback();
+    app.on_playhead(4_900);
+
+    let mut h = Harness::new(app);
+    h.frame();
+    h.frame();
+
+    // No separate duplicate word chips below the segment paragraph.
+    let controls = a11y::controls(&h.ctx);
+    assert!(
+        !controls.iter().any(|c| c.label.starts_with("Word ")),
+        "inline word highlight replaces duplicate word chips"
+    );
+
+    // Tapping near the midpoint of the scrubber seeks and emits Seek.
+    let play_rect = h.control("Pause");
+    let screen = compact::phone_screen_rect();
+    let scrubber_pos = egui::pos2(screen.center().x, play_rect.top() - 6.0);
+    let _ = h.touch(1, egui::TouchPhase::Start, scrubber_pos);
+    let actions = h.touch(1, egui::TouchPhase::End, scrubber_pos);
+    assert!(
+        actions
+            .iter()
+            .any(|a| matches!(a, compact::CompactAction::Seek { position_ms } if *position_ms > 0)),
+        "tapping the scrubber bar must emit CompactAction::Seek: {actions:?}"
+    );
 }

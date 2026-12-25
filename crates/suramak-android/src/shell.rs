@@ -52,6 +52,8 @@ const ACTION_STOP_RECORDING: &str = "app.suramak.action.COMPACT_STOP_RECORDING";
 const ACTION_EXPORT: &str = "app.suramak.action.COMPACT_EXPORT";
 const ACTION_SHARE: &str = "app.suramak.action.COMPACT_SHARE";
 const ACTION_DOWNLOAD: &str = "app.suramak.action.COMPACT_DOWNLOAD";
+const ACTION_CANCEL_DOWNLOAD: &str = "app.suramak.action.COMPACT_CANCEL_DOWNLOAD";
+const ACTION_HIDE_KEYBOARD: &str = "app.suramak.action.COMPACT_HIDE_KEYBOARD";
 const ACTION_QUIT: &str = "app.suramak.action.COMPACT_QUIT";
 const ACTION_FINISH: &str = "app.suramak.action.COMPACT_FINISH";
 const ACTION_SHARE_CRASH: &str = "app.suramak.action.COMPACT_SHARE_CRASH";
@@ -284,6 +286,7 @@ impl CompactShell {
         let drew = host.with_app(|app| {
             app.insets.top = (state.insets.top as f32 / ppp).max(0.0);
             app.insets.bottom = (state.insets.bottom as f32 / ppp).max(0.0);
+            app.insets.ime_bottom = (state.insets.ime_bottom as f32 / ppp).max(0.0);
             // M19A2: the phone's gesture area is at least 24 dp even when the
             // platform has not pushed an inset yet (immersive, or the first
             // frames before the Kotlin listener fires). Desktops keep 0.
@@ -662,6 +665,13 @@ impl CompactShell {
                 self.download_requested = None;
                 let reply = crate::host().dispatch(r#"{"op":"cancel"}"#);
                 log_reply("cancel download", &reply);
+                send_intent(ACTION_CANCEL_DOWNLOAD, &[]);
+                host.with_app(|app| app.clear_download());
+                let refresh = host.dispatch(r#"{"op":"refresh_models"}"#);
+                log_reply("cancel download refresh", &refresh);
+            }
+            CompactAction::DismissKeyboard => {
+                send_intent(ACTION_HIDE_KEYBOARD, &[]);
             }
             CompactAction::Import => send_intent(ACTION_IMPORT, &[]),
             CompactAction::PickWatchFolder => send_intent(ACTION_WATCH_FOLDER, &[]),
@@ -1133,7 +1143,7 @@ impl CompactShell {
             .and_then(|v| v.as_str())
             .unwrap_or_default()
             .to_string();
-        if model.is_empty() || total == 0 {
+        if model.is_empty() || (total == 0 && state_name != "failed") {
             return;
         }
         // If the user just tapped a new model, ignore stale progress from an
@@ -1182,7 +1192,11 @@ impl CompactShell {
             "cancelled" => {
                 self.download_requested = None;
                 host.with_app(|app| {
-                    app.on_download_resume(model, done, total, percent);
+                    if done == 0 {
+                        app.clear_download();
+                    } else {
+                        app.on_download_resume(model, done, total, percent);
+                    }
                 });
             }
             "failed" => {

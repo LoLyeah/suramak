@@ -21,6 +21,7 @@ import android.view.KeyEvent
 import android.view.SurfaceHolder
 import android.view.View
 import android.view.ViewGroup
+import android.view.inputmethod.InputMethodManager
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
@@ -327,6 +328,8 @@ class MainActivity : GameActivity() {
         const val ACTION_COMPACT_EXPORT = "app.suramak.action.COMPACT_EXPORT"
         const val ACTION_COMPACT_SHARE = "app.suramak.action.COMPACT_SHARE"
         const val ACTION_COMPACT_DOWNLOAD = "app.suramak.action.COMPACT_DOWNLOAD"
+        const val ACTION_COMPACT_CANCEL_DOWNLOAD = "app.suramak.action.COMPACT_CANCEL_DOWNLOAD"
+        const val ACTION_COMPACT_HIDE_KEYBOARD = "app.suramak.action.COMPACT_HIDE_KEYBOARD"
         const val ACTION_COMPACT_QUIT = "app.suramak.action.COMPACT_QUIT"
         const val ACTION_COMPACT_FINISH = "app.suramak.action.COMPACT_FINISH"
         const val ACTION_COMPACT_SHARE_CRASH = "app.suramak.action.COMPACT_SHARE_CRASH"
@@ -672,6 +675,11 @@ class MainActivity : GameActivity() {
                     logToRust("download: the platform refused to schedule $model")
                 }
             }
+            ACTION_COMPACT_CANCEL_DOWNLOAD -> {
+                ModelDownloadJobService.cancel(this)
+                logToRust("download: cancelled from compact UI")
+            }
+            ACTION_COMPACT_HIDE_KEYBOARD -> hideSoftKeyboard()
             ACTION_COMPACT_QUIT -> quitApp()
             ACTION_COMPACT_FINISH -> finishAndRemoveTask()
             ACTION_COMPACT_SHARE_CRASH -> shareCrashLog()
@@ -1786,6 +1794,17 @@ class MainActivity : GameActivity() {
      * on-device evidence this class can offer (the tap itself makes no Java
      * call: there is no recreate entry point at all).
      */
+    private fun hideSoftKeyboard() {
+        try {
+            val view = currentFocus ?: window.decorView
+            view.clearFocus()
+            val imm = getSystemService(InputMethodManager::class.java)
+            imm?.hideSoftInputFromWindow(view.windowToken, 0)
+        } catch (t: Throwable) {
+            Log.d(TAG, "hideSoftKeyboard failed: ${t.message}")
+        }
+    }
+
     private fun logSettle(tag: String) {
         logToRust(
             "settle ($tag): changingConfigurations=$isChangingConfigurations " +

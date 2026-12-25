@@ -1718,6 +1718,7 @@ mod tests {
         let insets = Insets {
             top: 24.0,
             bottom: 20.8,
+            ime_bottom: 0.0,
         };
         let screen = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(360.0, 920.8));
         let note = Rect::from_min_size(pos2(16.0, 600.0), egui::vec2(320.0, 16.0));

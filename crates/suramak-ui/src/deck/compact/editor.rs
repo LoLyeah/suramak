@@ -41,8 +41,6 @@ const SEGMENT_TOP: f32 = 10.0;
 const SEGMENT_BOTTOM: f32 = 10.0;
 /// Header → body gap.
 const BODY_GAP: f32 = 4.0;
-/// The karaoke chips' band under a row (M15.6 compact behaviour).
-const WORD_STRIP: f32 = 40.0;
 /// The inline editor's fixed body height (field + Save/Cancel).
 const EDIT_HEIGHT: f32 = 160.0;
 /// M23A: the phone's per-turn rail width. The desktop lane is 8 px; the phone's
@@ -61,10 +59,11 @@ pub fn ui(
     screen: Rect,
 ) -> Vec<CompactAction> {
     let mut actions = Vec::new();
+    let effective_bottom = state.insets.bottom.max(state.insets.ime_bottom);
     let bands = chrome::bands(
         screen,
         state.insets.top,
-        state.insets.bottom,
+        effective_bottom,
         Some(chrome::BOTTOM_BAR),
     );
     chrome::background(ui, tokens, screen);
@@ -98,6 +97,10 @@ pub fn ui(
         editor.search_open = !editor.search_open;
     }
     if notes_hit {
+        if editor.edit_buffer.is_some() {
+            editor.cancel_edit();
+            actions.push(CompactAction::DismissKeyboard);
+        }
         if let Some(action) = state.open_notes_sheet(now) {
             actions.push(action);
         }
@@ -232,9 +235,11 @@ pub fn ui(
     }
 
     // --- segment list ------------------------------------------------------
+    let status_h = if state.status.is_some() { 26.0 } else { 0.0 };
+    let list_bottom = (bands.content.bottom() - status_h - 4.0).max(strip_top);
     let list_rect = Rect::from_min_max(
         pos2(bands.content.left(), strip_top),
-        bands.content.right_bottom(),
+        pos2(bands.content.right(), list_bottom),
     );
     let matches = editor.matches();
     let mut child = ui.new_child(
@@ -296,12 +301,13 @@ pub fn ui(
                 .edit_buffer
                 .as_ref()
                 .is_some_and(|(idx, _)| *idx == segment.idx);
-            // M15.6: the chips ride under the row the reader is on — the
-            // selected row, or the row the transport is reading while playing.
+            let is_playing_row = editor.playing && editor.playhead_segment() == Some(segment.idx);
             let words = editor.words_for(segment.idx).to_vec();
-            let show_words = !editing
-                && !words.is_empty()
-                && (selected || (editor.playing && editor.playhead_segment() == Some(segment.idx)));
+            let active_word = if !editing && is_playing_row && !words.is_empty() {
+                editor.current_word(segment.idx)
+            } else {
+                None
+            };
             let text = editor.text(&segment);
             // No readability advisory on the phone. `Line length 165` is a
             // subtitle editor's metric: it means nothing to someone reading a
@@ -320,23 +326,21 @@ pub fn ui(
             let text_left = list_rect.left() + GUTTER + lead;
             let body_width = (list_rect.right() - GUTTER - 8.0 - text_left).max(80.0);
             let body_galley = {
-                let mut job = egui::text::LayoutJob::default();
-                job.append(&text, 0.0, body_token.format(tokens.ink));
-                job.wrap.max_width = body_width;
-                job.wrap.break_anywhere = false;
-                job.wrap.overflow_character = Some('…');
+                let job = build_segment_body_job(
+                    &text,
+                    body_width,
+                    &body_token,
+                    tokens,
+                    &words,
+                    active_word,
+                );
                 ui.painter().layout_job(job)
             };
             let body_h = body_galley.size().y.max(body_token.line_height);
             let row_h = if editing {
                 EDIT_HEIGHT
             } else {
-                SEGMENT_TOP
-                    + SEGMENT_HEADER
-                    + BODY_GAP
-                    + body_h
-                    + SEGMENT_BOTTOM
-                    + if show_words { WORD_STRIP } else { 0.0 }
+                SEGMENT_TOP + SEGMENT_HEADER + BODY_GAP + body_h + SEGMENT_BOTTOM
             };
             let (rect, _) = ui.allocate_exact_size(vec2(list_rect.width(), row_h), Sense::hover());
             let label = format!("Segment {} · {}", segment.idx + 1, truncate(&text, 96));
@@ -354,8 +358,7 @@ pub fn ui(
             // yields when it leaves. A tap's selection is a state, so it is
             // solid on the very first frame; only the playback highlight
             // animates its opacity.
-            let playing_here =
-                editor.playing && editor.playhead_segment() == Some(segment.idx) && !selected;
+            let playing_here = is_playing_row && !selected;
             let fill_id = ui.id().with(("segment-fill", segment.idx));
             let highlight =
                 motion.factor(ui.ctx(), fill_id.with("active"), playing_here, motion::FAST);
@@ -367,18 +370,16 @@ pub fn ui(
             );
             let fill = if selected {
                 motion::tint_over(tokens.card, tokens.accent_tint, 0.72)
+            } else if highlight > 0.01 {
+                motion::tint_over(tokens.card, tokens.accent_tint, 0.58 * highlight)
             } else {
-                motion::tint_over(
-                    tokens.surface_hover.gamma_multiply(hover),
-                    tokens.accent_tint,
-                    highlight,
-                )
+                tokens.surface_hover.gamma_multiply(hover)
             };
             if fill.a() > 0 {
                 ui.painter()
                     .rect_filled(rect, CornerRadius::same(tokens.radius.control), fill);
             }
-            if selected {
+            if selected || is_playing_row {
                 // Clean left accent bar (matches desktop editor; no harsh box border).
                 let accent_bar = Rect::from_min_max(
                     pos2(rect.left() + 2.0, rect.top() + 8.0),
@@ -566,21 +567,40 @@ pub fn ui(
                     tokens.ink_soft,
                 );
                 if response.clicked() {
+                    if editor.edit_buffer.is_some() {
+                        editor.cancel_edit();
+                        row_actions.push(CompactAction::DismissKeyboard);
+                    }
                     state.open_turn_strip(segment.idx, now);
                 }
             }
 
-            // The row's seek mark (the whole row is the target; this is the
-            // visible affordance).
-            ui.painter().add(egui::Shape::convex_polygon(
-                vec![
-                    pos2(play_center.x - 5.0, play_center.y - 8.0),
-                    pos2(play_center.x - 5.0, play_center.y + 8.0),
-                    pos2(play_center.x + 8.0, play_center.y),
-                ],
-                tokens.ink_soft,
-                Stroke::NONE,
-            ));
+            // The row's seek/playing mark: pause bars in accent colour while
+            // this segment is playing, or a quiet play triangle otherwise.
+            if is_playing_row {
+                let bar_h = 12.0;
+                let bar_w = 3.0;
+                for dx in [-3.5, 3.5] {
+                    ui.painter().rect_filled(
+                        Rect::from_center_size(
+                            pos2(play_center.x + dx, play_center.y),
+                            vec2(bar_w, bar_h),
+                        ),
+                        CornerRadius::same(1),
+                        tokens.accent,
+                    );
+                }
+            } else {
+                ui.painter().add(egui::Shape::convex_polygon(
+                    vec![
+                        pos2(play_center.x - 5.0, play_center.y - 8.0),
+                        pos2(play_center.x - 5.0, play_center.y + 8.0),
+                        pos2(play_center.x + 8.0, play_center.y),
+                    ],
+                    tokens.ink_soft,
+                    Stroke::NONE,
+                ));
+            }
 
             let body_top = rect.top() + SEGMENT_TOP + SEGMENT_HEADER + BODY_GAP;
             if editing {
@@ -629,6 +649,7 @@ pub fn ui(
                     for edit in editor.pending_edits() {
                         row_actions.push(CompactAction::SaveSegment(edit));
                     }
+                    row_actions.push(CompactAction::DismissKeyboard);
                 }
                 if a11y::touch(
                     ui,
@@ -642,6 +663,7 @@ pub fn ui(
                 .clicked()
                 {
                     editor.cancel_edit();
+                    row_actions.push(CompactAction::DismissKeyboard);
                 }
                 for (rect, label, primary) in [(save, "Save", true), (cancel, "Cancel", false)] {
                     ui.painter().rect_filled(
@@ -686,24 +708,6 @@ pub fn ui(
                     }
                 }
             }
-            // M15.6: the word chips under the selected/playing row. Each chip
-            // is a seek target; the word the transport is inside carries the
-            // accent, its tint crossfading on the FAST token. Reduce Motion
-            // snaps the swap (the state stays).
-            if show_words {
-                word_strip(
-                    ui,
-                    tokens,
-                    motion,
-                    &mut editor,
-                    &segment,
-                    rect,
-                    text_left,
-                    body_top + body_h + 2.0,
-                    &words,
-                    &mut row_actions,
-                );
-            }
             ui.painter().line_segment(
                 [
                     pos2(rect.left() + GUTTER, rect.bottom() - 0.5),
@@ -712,8 +716,40 @@ pub fn ui(
                 Stroke::new(1.0_f32, tokens.hairline),
             );
         }
+        // Comfortable breathing room so the last segment clears the scrubber.
+        ui.add_space(16.0);
     });
     actions.extend(row_actions);
+
+    // Calm status banner above the transport bar (e.g. when source audio was
+    // not saved because Keep the recording is off).
+    if let Some((status_text, is_error)) = state.status.clone() {
+        let strip = Rect::from_min_max(
+            pos2(bands.content.left(), bands.bottom_bar.top() - status_h),
+            pos2(bands.content.right(), bands.bottom_bar.top()),
+        );
+        ui.painter()
+            .rect_filled(strip, CornerRadius::ZERO, tokens.panel_faint);
+        let color = if is_error {
+            tokens.record_red_text
+        } else {
+            tokens.ink_soft
+        };
+        let mut job = egui::text::LayoutJob::default();
+        job.append(&status_text, 0.0, type_scale::caption().format(color));
+        job.wrap.max_width = (strip.width() - GUTTER * 2.0).max(40.0);
+        job.wrap.max_rows = 1;
+        job.wrap.overflow_character = Some('…');
+        let galley = ui.painter().layout_job(job);
+        ui.painter().galley(
+            pos2(
+                strip.left() + GUTTER,
+                strip.center().y - galley.size().y / 2.0,
+            ),
+            galley,
+            color,
+        );
+    }
 
     // --- bottom transport --------------------------------------------------
     let bar = bands.bottom_bar;
@@ -723,11 +759,34 @@ pub fn ui(
         [bar.left_top(), pos2(bar.right(), bar.top())],
         Stroke::new(1.0_f32, tokens.hairline),
     );
-    // Position track: 4 pt rounded pill with played fill and a subtle thumb dot.
+    // Position track: interactive tap/drag scrubber with played fill and thumb.
     let track = Rect::from_min_size(
-        pos2(bar.left() + GUTTER, bar.top() + 5.0),
-        vec2(bar.width() - GUTTER * 2.0, 4.0),
+        pos2(bar.left() + GUTTER, bar.top() + 8.0),
+        vec2((bar.width() - GUTTER * 2.0).max(1.0), 4.0),
     );
+    if duration > 0 {
+        let scrub_hit = Rect::from_min_max(
+            pos2(track.left(), bar.top()),
+            pos2(track.right(), bar.top() + 24.0),
+        );
+        let scrub = ui.interact(
+            scrub_hit,
+            ui.id().with("editor-scrubber"),
+            Sense::click_and_drag(),
+        );
+        if scrub.clicked() || scrub.dragged() {
+            if let Some(pos) = scrub.interact_pointer_pos() {
+                let frac = ((pos.x - track.left()) / track.width()).clamp(0.0, 1.0);
+                let target_ms = (frac * duration as f32).round() as i64;
+                if target_ms != editor.playhead_ms {
+                    editor.playhead_ms = target_ms;
+                    actions.push(CompactAction::Seek {
+                        position_ms: target_ms,
+                    });
+                }
+            }
+        }
+    }
     ui.painter()
         .rect_filled(track, CornerRadius::same(2), tokens.control_fill);
     let drawn_ms = motion.seek_ease(
@@ -751,10 +810,11 @@ pub fn ui(
     if duration > 0 {
         let thumb_x = track.left() + track.width() * played;
         ui.painter()
-            .circle_filled(pos2(thumb_x, track.center().y), 5.0, tokens.accent);
+            .circle_filled(pos2(thumb_x, track.center().y), 6.0, tokens.accent);
     }
+    let controls_cy = bar.center().y + 5.0;
     let play_rect = Rect::from_center_size(
-        pos2(bar.left() + GUTTER + 24.0, bar.center().y + 2.0),
+        pos2(bar.left() + GUTTER + 24.0, controls_cy),
         vec2(48.0, 48.0),
     );
     let play = a11y::touch(
@@ -777,12 +837,15 @@ pub fn ui(
         .circle_filled(play_rect.center(), radius, tokens.accent);
     if editor.playing {
         let c = play_rect.center();
-        let side = vec2(13.0, 16.0) * play_press.scale;
-        ui.painter().rect_filled(
-            Rect::from_center_size(c, side),
-            CornerRadius::same(2),
-            tokens.on_accent,
-        );
+        let s = play_press.scale;
+        let bar_size = vec2(4.2 * s, 16.0 * s);
+        for dx in [-4.5 * s, 4.5 * s] {
+            ui.painter().rect_filled(
+                Rect::from_center_size(pos2(c.x + dx, c.y), bar_size),
+                CornerRadius::same(1),
+                tokens.on_accent,
+            );
+        }
     } else {
         let c = play_rect.center();
         let s = play_press.scale;
@@ -820,12 +883,12 @@ pub fn ui(
         let width = (galley.size().x + 32.0).max(96.0);
         let export_left = bar.right() - GUTTER - 76.0 - 8.0;
         Rect::from_min_size(
-            pos2(export_left - 8.0 - width, bar.center().y - 22.0),
+            pos2(export_left - 8.0 - width, controls_cy - 22.0),
             vec2(width, 44.0),
         )
     };
     let time_rect = Rect::from_min_size(
-        pos2(play_rect.right() + 12.0, bar.center().y - 10.0),
+        pos2(play_rect.right() + 12.0, controls_cy - 10.0),
         vec2(
             (speakers_btn.left() - 12.0 - (play_rect.right() + 12.0)).max(48.0),
             20.0,
@@ -859,7 +922,7 @@ pub fn ui(
         job.wrap.overflow_character = Some('…');
         let galley = ui.painter().layout_job(job);
         painter.galley(
-            pos2(time_rect.left(), bar.center().y - galley.size().y / 2.0),
+            pos2(time_rect.left(), controls_cy - galley.size().y / 2.0),
             galley,
             tokens.ink_soft,
         );
@@ -882,12 +945,16 @@ pub fn ui(
     )
     .clicked()
     {
+        if editor.edit_buffer.is_some() {
+            editor.cancel_edit();
+            actions.push(CompactAction::DismissKeyboard);
+        }
         state.open_speakers_sheet(now);
     }
     a11y::record_button(ui, speakers_btn, &speakers_label, true);
 
     let export_btn = Rect::from_center_size(
-        pos2(bar.right() - GUTTER - 38.0, bar.center().y),
+        pos2(bar.right() - GUTTER - 38.0, controls_cy),
         vec2(76.0, 48.0),
     );
     if chrome::action_button(
@@ -901,6 +968,10 @@ pub fn ui(
     )
     .clicked()
     {
+        if editor.edit_buffer.is_some() {
+            editor.cancel_edit();
+            actions.push(CompactAction::DismissKeyboard);
+        }
         state.open_export_sheet(now);
     }
     a11y::record_button(ui, export_btn, "Export", true);
@@ -911,121 +982,63 @@ pub fn ui(
     actions
 }
 
-/// The M15.6 karaoke chips for one row: wrapped word targets under the text,
-/// the current word carrying the accent tint and a FAST crossfade underline.
-/// A tap parks the playhead at the word's estimated start and emits a Seek.
-#[allow(clippy::too_many_arguments)]
-fn word_strip(
-    ui: &mut Ui,
+/// Builds a segment's body `LayoutJob`, highlighting the currently spoken word
+/// directly inline inside the paragraph when `active_word` matches a word span.
+fn build_segment_body_job(
+    text: &str,
+    body_width: f32,
+    body_token: &type_scale::TypeToken,
     tokens: &Tokens,
-    motion: &Motion,
-    editor: &mut super::model::CompactEditor,
-    segment: &suramak_core::transcript::Segment,
-    rect: Rect,
-    text_left: f32,
-    top: f32,
     words: &[suramak_core::transcript::WordTiming],
-    actions: &mut Vec<CompactAction>,
-) {
-    // ONE line, clipped. The strip used to wrap every word onto as many lines as
-    // it needed while the row reserved a single `WORD_STRIP` of height, so a
-    // long segment painted its chips straight over the rows below it (the
-    // owner's screenshot: words at body size across three lines). A window that
-    // follows the spoken word is enough to seek by; the rest is a `…`.
-    let current = editor.current_word(segment.idx);
-    let playing = editor.playing;
-    let caption = type_scale::caption();
-    let max_x = rect.right() - GUTTER - 8.0;
-    let strip = Rect::from_min_size(
-        pos2(text_left, top),
-        vec2((max_x - text_left).max(0.0), 18.0),
-    );
-    let painter = ui.painter().with_clip_rect(strip);
+    active_word: Option<usize>,
+) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = body_width;
+    job.wrap.break_anywhere = false;
+    job.wrap.overflow_character = Some('…');
 
-    let width_of = |ui: &Ui, text: &str| {
-        ui.painter()
-            .layout_no_wrap(text.to_string(), caption.font.clone(), tokens.ink_soft)
-            .size()
-            .x
-            + 14.0
-    };
-    let ellipsis = width_of(ui, "…");
-
-    // The window starts at the spoken word (walking back while it still fits),
-    // or at the first word when nothing is playing.
-    let mut start = 0usize;
-    if let (true, Some(index)) = (playing, current) {
-        start = index;
-        let mut used = 0.0;
-        while start > 0 {
-            let w = width_of(ui, &words[start - 1].text);
-            if used + w + 4.0 > strip.width() - ellipsis * 2.0 {
-                break;
+    if let Some(target_idx) = active_word {
+        if let Some((start, end)) = word_byte_span(text, words, target_idx) {
+            if start > 0 {
+                job.append(&text[..start], 0.0, body_token.format(tokens.ink));
             }
-            used += w + 4.0;
-            start -= 1;
+            let mut active_fmt = body_token.format(tokens.accent);
+            active_fmt.background = tokens.accent_tint;
+            job.append(&text[start..end], 0.0, active_fmt);
+            if end < text.len() {
+                job.append(&text[end..], 0.0, body_token.format(tokens.ink));
+            }
+            return job;
         }
     }
 
-    let mut x = strip.left();
-    let mut painted = 0usize;
-    for (word_index, word) in words.iter().enumerate().skip(start) {
-        let galley =
-            ui.painter()
-                .layout_no_wrap(word.text.clone(), caption.font.clone(), tokens.ink_soft);
-        let width = galley.size().x + 14.0;
-        let more_after = words.len() > word_index + 1;
-        let reserve = if more_after { ellipsis } else { 0.0 };
-        if x + width + reserve > strip.right() {
-            painter.text(
-                pos2(x, strip.top() + 1.0),
-                Align2::LEFT_TOP,
-                "…",
-                caption.font.clone(),
-                tokens.ink_soft,
-            );
-            break;
+    job.append(text, 0.0, body_token.format(tokens.ink));
+    job
+}
+
+/// Finds the byte range of `words[target_idx]` inside `text` by walking word
+/// tokens sequentially from the start of the segment. Returns `None` if the
+/// text was edited and no longer matches the alignment tokens.
+fn word_byte_span(
+    text: &str,
+    words: &[suramak_core::transcript::WordTiming],
+    target_idx: usize,
+) -> Option<(usize, usize)> {
+    let mut cursor = 0usize;
+    for (i, word) in words.iter().enumerate() {
+        let needle = word.text.trim();
+        if needle.is_empty() {
+            continue;
         }
-        let chip = Rect::from_min_size(pos2(x, strip.top()), vec2(width, 18.0));
-        let id = egui::Id::new(("compact-word", segment.idx, word_index));
-        let highlight = motion.factor(
-            ui.ctx(),
-            id,
-            playing && current == Some(word_index),
-            motion::FAST,
-        );
-        let response = a11y::touch(
-            ui,
-            tokens,
-            chip,
-            ("word", segment.idx, word_index),
-            WidgetType::Button,
-            &format!("Word {} · {}", word_index + 1, word.text),
-            true,
-        );
-        if highlight > 0.01 {
-            painter.rect_filled(
-                chip,
-                CornerRadius::same(6),
-                motion::tint_over(egui::Color32::TRANSPARENT, tokens.accent_tint, highlight),
-            );
+        let found = text.get(cursor..)?.find(needle)?;
+        let start = cursor + found;
+        let end = start + needle.len();
+        if i == target_idx {
+            return Some((start, end));
         }
-        painter.galley(
-            pos2(chip.left() + 7.0, chip.top() + 1.0),
-            galley,
-            motion::lerp_color(tokens.ink_soft, tokens.ink, highlight),
-        );
-        if response.clicked() {
-            editor.playhead_ms = word.start_ms;
-            editor.selected = Some(segment.idx);
-            actions.push(CompactAction::Seek {
-                position_ms: word.start_ms,
-            });
-        }
-        x += width + 4.0;
-        painted += 1;
+        cursor = end;
     }
-    let _ = painted;
+    None
 }
 
 /// M23A2: the stretches of the recording no turn covers, clipped to the audio

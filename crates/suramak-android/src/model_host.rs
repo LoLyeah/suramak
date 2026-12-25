@@ -211,17 +211,32 @@ impl ModelHost {
         })
     }
 
+    fn record_refusal(&self, model_id: &str, bytes_total: u64, reason: &str) {
+        let mut state = self.inner.state.lock().expect("state lock");
+        if state.phase != Phase::Running {
+            *state = JobState {
+                phase: Phase::Failed,
+                model: model_id.to_string(),
+                bytes_done: 0,
+                bytes_total,
+                message: reason.to_string(),
+            };
+        }
+    }
+
     fn start(&self, request: &Value) -> Value {
-        let Some(profile) = self.profile() else {
-            return json!({
-                "ok": false,
-                "refused": "device memory has not been probed yet — start the job from the app",
-            });
-        };
         let model_id = request
             .get("model")
             .and_then(Value::as_str)
             .unwrap_or_default();
+        let Some(profile) = self.profile() else {
+            let reason = "device memory has not been probed yet — start the job from the app";
+            self.record_refusal(model_id, 0, reason);
+            return json!({
+                "ok": false,
+                "refused": reason,
+            });
+        };
         let language = request
             .get("language")
             .and_then(Value::as_str)
@@ -231,12 +246,17 @@ impl ModelHost {
             .and_then(Value::as_str)
             .unwrap_or_default();
         if models_dir.is_empty() {
-            return json!({ "ok": false, "refused": "no models directory was provided" });
+            let reason = "no models directory was provided";
+            self.record_refusal(model_id, 0, reason);
+            return json!({ "ok": false, "refused": reason });
         }
         let Some(info) = models::find_model(model_id) else {
-            return json!({ "ok": false, "refused": format!("unknown model '{model_id}'") });
+            let reason = format!("unknown model '{model_id}'");
+            self.record_refusal(model_id, 0, &reason);
+            return json!({ "ok": false, "refused": reason });
         };
         if let Some(reason) = device::refusal_for(profile, language, model_id) {
+            self.record_refusal(model_id, info.size_bytes, &reason);
             return json!({ "ok": false, "refused": reason });
         }
         // M19B: a wrong-sized file can never verify and cannot be resumed into
@@ -250,7 +270,9 @@ impl ModelHost {
         // The free-space preflight runs here, before the worker exists, so a
         // refusal leaves no `.part` and no thread behind.
         if let Err(err) = download::check_space(Path::new(models_dir), info.size_bytes) {
-            return json!({ "ok": false, "refused": err.to_string() });
+            let reason = err.to_string();
+            self.record_refusal(model_id, info.size_bytes, &reason);
+            return json!({ "ok": false, "refused": reason });
         }
 
         {
@@ -521,6 +543,10 @@ mod tests {
             !dir.join("ggml-small.bin.part").exists(),
             "a refusal must not create a partial file"
         );
+        let progress = request(&host, json!({ "op": "progress" }));
+        assert_eq!(progress["state"], "failed");
+        assert_eq!(progress["model"], "small");
+        assert!(progress["message"].as_str().unwrap().contains("4 GB"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

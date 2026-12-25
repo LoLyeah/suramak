@@ -158,28 +158,41 @@ pub fn ui(ctx: &egui::Context, state: &mut CompactApp) -> Vec<CompactAction> {
             state.sheet_anim.value()
         };
         let mut sheet_ui = layer_ui(&mut ui, screen, fade, 2, state.sheet_anim.is_present());
+        let top_guard = state.insets.top + 16.0;
+        let ime = state.insets.ime_bottom.max(0.0);
         let sheet_rect = if sheet == Sheet::VoiceNote {
-            chrome::micro_sheet(&mut sheet_ui, &tokens, screen, slide)
+            chrome::micro_sheet_above(&mut sheet_ui, &tokens, screen, top_guard, ime, slide)
         } else if sheet.is_speaker_sheet() {
-            chrome::sheet_sized(
+            chrome::sheet_sized_above(
                 &mut sheet_ui,
                 &tokens,
                 screen,
+                top_guard,
+                ime,
                 slide,
                 sheet.speaker_height(),
             )
         } else if sheet == Sheet::Export {
-            chrome::sheet_sized(&mut sheet_ui, &tokens, screen, slide, 480.0)
+            chrome::sheet_sized_above(&mut sheet_ui, &tokens, screen, top_guard, ime, slide, 480.0)
         } else if sheet == Sheet::Notes {
-            chrome::sheet_sized(&mut sheet_ui, &tokens, screen, slide, 600.0)
+            chrome::sheet_sized_above(&mut sheet_ui, &tokens, screen, top_guard, ime, slide, 600.0)
         } else if sheet == Sheet::Session {
-            chrome::sheet_sized(&mut sheet_ui, &tokens, screen, slide, 560.0)
+            chrome::sheet_sized_above(&mut sheet_ui, &tokens, screen, top_guard, ime, slide, 560.0)
         } else if sheet == Sheet::Onboarding {
-            chrome::sheet_sized(&mut sheet_ui, &tokens, screen, slide, 520.0)
+            chrome::sheet_sized_above(&mut sheet_ui, &tokens, screen, top_guard, ime, slide, 520.0)
         } else if sheet == Sheet::PendingRecording {
-            chrome::sheet_sized(&mut sheet_ui, &tokens, screen, slide, 400.0)
+            chrome::sheet_sized_above(&mut sheet_ui, &tokens, screen, top_guard, ime, slide, 400.0)
         } else {
-            chrome::sheet(&mut sheet_ui, &tokens, screen, slide)
+            let default_h = (screen.height() * 0.46).clamp(240.0, 420.0);
+            chrome::sheet_sized_above(
+                &mut sheet_ui,
+                &tokens,
+                screen,
+                top_guard,
+                ime,
+                slide,
+                default_h,
+            )
         };
         match sheet {
             Sheet::Export => {

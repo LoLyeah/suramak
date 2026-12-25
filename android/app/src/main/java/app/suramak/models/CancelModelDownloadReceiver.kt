@@ -20,13 +20,6 @@ class CancelModelDownloadReceiver : BroadcastReceiver() {
         if (intent.action != ModelDownloadJobService.ACTION_CANCEL) {
             return
         }
-        try {
-            ModelsBridge.cancel()
-        } catch (t: Throwable) {
-            // The library may not be loaded in a fresh process that only got
-            // the broadcast; clearing the notification is still correct.
-            android.util.Log.w("SuramakModels", "cancel could not reach the model host", t)
-        }
-        ModelDownloadJobService.clearProgressNotification(context)
+        ModelDownloadJobService.cancel(context)
     }
 }

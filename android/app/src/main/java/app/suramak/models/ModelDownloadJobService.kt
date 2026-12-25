@@ -14,6 +14,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.drawable.Icon
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.PersistableBundle
@@ -295,14 +296,29 @@ class ModelDownloadJobService : JobService() {
                 putString(KEY_LANGUAGE, language)
                 putString(KEY_MODELS_DIR, File(context.filesDir, "models").absolutePath)
             }
-            val job = JobInfo.Builder(
-                JOB_ID,
-                ComponentName(context, ModelDownloadJobService::class.java),
-            )
-                .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
-                .setRequiresStorageNotLow(true)
-                .setExtras(extras)
-                .build()
+            val component = ComponentName(context, ModelDownloadJobService::class.java)
+            val job = try {
+                val builder = JobInfo.Builder(JOB_ID, component)
+                    .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
+                    .setExtras(extras)
+                // User-initiated model downloads must start immediately instead
+                // of being deferred by JobScheduler / OEM battery managers. On
+                // API 31+, setExpedited(true) is mutually exclusive with
+                // setOverrideDeadline and setRequiresStorageNotLow (free space
+                // is already verified by ModelHost::start before downloading).
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    builder.setExpedited(true)
+                } else {
+                    builder.setOverrideDeadline(0)
+                }
+                builder.build()
+            } catch (error: IllegalArgumentException) {
+                Log.w(TAG, "expedited download job rejected; falling back — ${error.message}")
+                JobInfo.Builder(JOB_ID, component)
+                    .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
+                    .setExtras(extras)
+                    .build()
+            }
             val scheduler = context.getSystemService(JobScheduler::class.java)
             // A refused schedule is a named failure, never a crash: the manifest
             // once lacked ACCESS_NETWORK_STATE, and the platform answers such a
@@ -314,6 +330,21 @@ class ModelDownloadJobService : JobService() {
                 Log.e(TAG, "the download job was refused by the platform", t)
                 false
             }
+        }
+
+        /** Cancels any pending or running download job and clears its notification. */
+        fun cancel(context: Context) {
+            try {
+                context.getSystemService(JobScheduler::class.java).cancel(JOB_ID)
+            } catch (t: Throwable) {
+                Log.w(TAG, "could not cancel scheduled download job", t)
+            }
+            try {
+                ModelsBridge.cancel()
+            } catch (t: Throwable) {
+                Log.w(TAG, "cancel could not reach the model host", t)
+            }
+            clearProgressNotification(context)
         }
 
         /** Clears the progress notification (used by the cancel broadcast). */

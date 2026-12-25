@@ -931,12 +931,30 @@ pub fn sheet(ui: &mut Ui, tokens: &Tokens, rect: Rect, slide: f32) -> Rect {
 /// The same Sheet plane at an explicit height (M23A: the speaker surfaces and
 /// the taller export sheet). Never taller than the screen.
 pub fn sheet_sized(ui: &mut Ui, tokens: &Tokens, rect: Rect, slide: f32, height: f32) -> Rect {
-    material::scrim(ui, rect, tokens);
-    let height = height.clamp(160.0, rect.height());
+    sheet_sized_above(ui, tokens, rect, 0.0, 0.0, slide, height)
+}
+
+/// Modal sheet positioned above a bottom obstruction (e.g. the Android soft
+/// keyboard `ime_bottom`), with the scrim still covering the full `screen`.
+/// Clamps height to `screen.height() - top_clearance - bottom_clearance` so the
+/// sheet stays fully visible and never hides under the keyboard or status bar.
+pub fn sheet_sized_above(
+    ui: &mut Ui,
+    tokens: &Tokens,
+    screen: Rect,
+    top_clearance: f32,
+    bottom_clearance: f32,
+    slide: f32,
+    height: f32,
+) -> Rect {
+    material::scrim(ui, screen, tokens);
+    let bottom = (screen.bottom() - bottom_clearance.max(0.0)).max(screen.top() + 160.0);
+    let max_height = (bottom - (screen.top() + top_clearance.max(0.0))).max(160.0);
+    let height = height.clamp(160.0, max_height);
     let progress = slide.clamp(0.0, 1.0);
     let body = Rect::from_min_max(
-        pos2(rect.left(), rect.bottom() - height * progress),
-        pos2(rect.right(), rect.bottom() + height * (1.0 - progress)),
+        pos2(screen.left(), bottom - height * progress),
+        pos2(screen.right(), bottom + height * (1.0 - progress)),
     );
     material::frosted_panel(
         ui,
@@ -963,12 +981,26 @@ pub fn sheet_sized(ui: &mut Ui, tokens: &Tokens, rect: Rect, slide: f32, height:
 /// the voice-note sheet's fixed height. A glance, not a page — the body is
 /// [`super::voice_note::MICRO_SHEET_HEIGHT`] tall and the drag handle stays.
 pub fn micro_sheet(ui: &mut Ui, tokens: &Tokens, rect: Rect, slide: f32) -> Rect {
-    material::scrim(ui, rect, tokens);
-    let height = super::voice_note::MICRO_SHEET_HEIGHT.min(rect.height());
+    micro_sheet_above(ui, tokens, rect, 0.0, 0.0, slide)
+}
+
+/// Micro-sheet positioned above a bottom obstruction (such as the soft keyboard).
+pub fn micro_sheet_above(
+    ui: &mut Ui,
+    tokens: &Tokens,
+    screen: Rect,
+    top_clearance: f32,
+    bottom_clearance: f32,
+    slide: f32,
+) -> Rect {
+    material::scrim(ui, screen, tokens);
+    let bottom = (screen.bottom() - bottom_clearance.max(0.0)).max(screen.top() + 120.0);
+    let max_height = (bottom - (screen.top() + top_clearance.max(0.0))).max(120.0);
+    let height = super::voice_note::MICRO_SHEET_HEIGHT.min(max_height);
     let progress = slide.clamp(0.0, 1.0);
     let body = Rect::from_min_max(
-        pos2(rect.left(), rect.bottom() - height * progress),
-        pos2(rect.right(), rect.bottom() + height * (1.0 - progress)),
+        pos2(screen.left(), bottom - height * progress),
+        pos2(screen.right(), bottom + height * (1.0 - progress)),
     );
     material::frosted_panel(
         ui,
