@@ -109,8 +109,10 @@ pub struct CompactShell {
     last_model_header: Option<String>,
     last_model_can_record: Option<bool>,
     last_model_rows: std::collections::BTreeMap<String, String>,
-    /// When the library's stored-vs-shown count was last compared.
+    /// When the library's stored-vs-shown state was last checked.
     last_library_poll: Option<Instant>,
+    /// Last `crate::library_generation()` observed by this shell.
+    last_library_gen: u64,
     /// Whether the previous poll saw the Library route (a return is a reload).
     last_route_was_library: bool,
     /// M22B: whether the voice-note sheet's "shown" line was logged for the
@@ -159,6 +161,7 @@ impl CompactShell {
             last_model_can_record: None,
             last_model_rows: std::collections::BTreeMap::new(),
             last_library_poll: None,
+            last_library_gen: crate::library_generation(),
             last_route_was_library: false,
             logged_voice_note_sheet: false,
             logged_settings_point: false,
@@ -240,13 +243,6 @@ impl CompactShell {
             compact::input::apply_touch_options(ctx);
         }
         self.ppp = ctx.pixels_per_point();
-        // egui only repaints when something asks it to. A job finishing is not
-        // an input event, so with the phone idle the app drew no frame at all —
-        // and the Library's store-vs-shown comparison (and the "Last job" card)
-        // never ran, which is why a finished transcription stayed invisible
-        // until a relaunch. One wake-up per second is enough for a poll, and it
-        // costs nothing when there is nothing to read.
-        ctx.request_repaint_after(std::time::Duration::from_secs(1));
         // A touch that was live when the Activity went away never gets its
         // End/Cancel; holding the old id would make every later Start look like
         // a second finger. A resume is the edge that proves it is gone.
@@ -267,6 +263,7 @@ impl CompactShell {
                 );
             }
             draw_starting(ctx);
+            ctx.request_repaint_after(Duration::from_millis(200));
             self.shell_status = Some("The compact host is still starting.".to_string());
             return Vec::new();
         };
@@ -283,6 +280,9 @@ impl CompactShell {
         let mut actions = Vec::new();
         let mut layout_probe = None;
         let mut model_probe = None;
+        let mut active_work = self.download_requested.is_some()
+            || self.playback.is_open()
+            || host.is_checking_updates();
         let drew = host.with_app(|app| {
             app.insets.top = (state.insets.top as f32 / ppp).max(0.0);
             app.insets.bottom = (state.insets.bottom as f32 / ppp).max(0.0);
@@ -302,6 +302,7 @@ impl CompactShell {
             if let Some(jobs) = crate::jobs_host() {
                 let status = jobs.status();
                 if status.running {
+                    active_work = true;
                     let label = match status.current_phase.as_str() {
                         "copying" => "Preparing the file",
                         "decoding" => "Preparing the audio",
@@ -338,6 +339,15 @@ impl CompactShell {
             }
             if let Some(status) = self.shell_status.take() {
                 app.status = Some((status, true));
+            }
+            if app.recording
+                || app.job.is_some()
+                || app
+                    .download
+                    .as_ref()
+                    .is_some_and(|d| matches!(d.state, compact::DownloadState::Running))
+            {
+                active_work = true;
             }
             self.playback.poll(app);
             actions = compact::ui(ctx, app);
@@ -432,6 +442,11 @@ impl CompactShell {
             log::info!("compact library surface: ready");
             // M31.2: opt-in daily signed release check (no-op when disabled or unconfigured).
             host.maybe_auto_check_updates();
+        }
+        if crate::library_generation() != self.last_library_gen {
+            ctx.request_repaint();
+        } else if active_work {
+            ctx.request_repaint_after(Duration::from_millis(500));
         }
         actions
     }
@@ -534,6 +549,28 @@ impl CompactShell {
         let Some(host) = crate::compact_host() else {
             return;
         };
+        let current_gen = crate::library_generation();
+        let gen_changed = current_gen != self.last_library_gen;
+        let on_library =
+            host.with_app(|app| app.nav.current() == compact::CompactRoute::Library) == Some(true);
+        let returned_to_library = on_library && !self.last_route_was_library;
+        self.last_route_was_library = on_library;
+
+        if returned_to_library || gen_changed {
+            self.last_library_gen = current_gen;
+            self.last_library_poll = Some(Instant::now());
+            let reply = host.dispatch(r#"{"op":"library"}"#);
+            log_reply(
+                if returned_to_library {
+                    "library refresh (route)"
+                } else {
+                    "library refresh (generation)"
+                },
+                &reply,
+            );
+            return;
+        }
+
         let now = Instant::now();
         if self
             .last_library_poll
@@ -541,19 +578,13 @@ impl CompactShell {
         {
             return;
         }
-        self.last_library_poll = Some(now);
-        // Coming BACK to the Library is itself a reason to re-read: the owner
-        // worked around the stale list by opening Settings and returning, which
-        // is the app telling us the rows were only fetched on entry.
-        let on_library =
-            host.with_app(|app| app.nav.current() == compact::CompactRoute::Library) == Some(true);
-        if on_library && !self.last_route_was_library {
-            self.last_route_was_library = true;
-            let reply = host.dispatch(r#"{"op":"library"}"#);
-            log_reply("library refresh (route)", &reply);
+        // Only perform fallback SQLite COUNT(*) verification while a job or
+        // recording is live — when idle, zero SQLite connections are opened.
+        let jobs_live = crate::jobs_host().is_some_and(|jobs| jobs.status().running);
+        if !jobs_live {
             return;
         }
-        self.last_route_was_library = on_library;
+        self.last_library_poll = Some(now);
         let shown = host.with_app(|app| app.rows.len()).unwrap_or(0);
         let stored = host.stored_transcript_count();
         let shown_pending = host

@@ -37,5 +37,8 @@
 # A local (non-CI) Windows build must export the same five variables; see
 # "Building on Windows" in docs/reports/M14a.md.
 
+[alias]
+xtask = "run --package xtask --"
+
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]

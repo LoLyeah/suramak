@@ -109,11 +109,21 @@ pub enum WorkerEvent {
     Cancelled { job_id: u64 },
 }
 
+/// Non-blocking poll result that distinguishes an idle channel from a dead worker.
+#[derive(Debug, Clone)]
+pub enum WorkerPoll {
+    Event(WorkerEvent),
+    Empty,
+    Disconnected,
+}
+
 /// Handle to the `suramak-worker` thread.
 pub struct Worker {
     jobs: Option<Sender<Job>>,
     events: Receiver<WorkerEvent>,
     handle: Option<JoinHandle<()>>,
+    in_flight_job: std::sync::atomic::AtomicU64,
+    disconnected_reported: std::sync::atomic::AtomicBool,
 }
 
 impl Worker {
@@ -131,21 +141,76 @@ impl Worker {
             jobs: Some(job_tx),
             events: event_rx,
             handle: Some(handle),
+            in_flight_job: std::sync::atomic::AtomicU64::new(0),
+            disconnected_reported: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
     /// Queues a job. Fails if the worker thread has exited.
     pub fn submit(&self, job: Job) -> Result<(), AsrError> {
+        let id = job.id;
         self.jobs
             .as_ref()
             .ok_or(AsrError::WorkerStopped)?
             .send(job)
-            .map_err(|_| AsrError::WorkerStopped)
+            .map_err(|_| AsrError::WorkerStopped)?;
+        self.in_flight_job
+            .store(id, std::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+
+    /// Whether the worker thread is still alive.
+    pub fn is_alive(&self) -> bool {
+        self.handle.as_ref().is_some_and(|h| !h.is_finished())
+    }
+
+    /// Non-blocking poll distinguishing `Empty` from `Disconnected`.
+    pub fn poll_event(&self) -> WorkerPoll {
+        match self.events.try_recv() {
+            Ok(event) => {
+                if matches!(
+                    event,
+                    WorkerEvent::Finished { .. }
+                        | WorkerEvent::Error { .. }
+                        | WorkerEvent::Cancelled { .. }
+                ) {
+                    self.in_flight_job
+                        .store(0, std::sync::atomic::Ordering::Release);
+                }
+                WorkerPoll::Event(event)
+            }
+            Err(mpsc::TryRecvError::Empty) => WorkerPoll::Empty,
+            Err(mpsc::TryRecvError::Disconnected) => WorkerPoll::Disconnected,
+        }
     }
 
     /// Non-blocking poll for the next event (UI-style usage).
+    ///
+    /// If the worker thread panicked or exited unexpectedly while a job was in
+    /// flight, synthesizes one terminal [`WorkerEvent::Error`] instead of
+    /// silently returning `None` forever.
     pub fn try_recv(&self) -> Option<WorkerEvent> {
-        self.events.try_recv().ok()
+        match self.poll_event() {
+            WorkerPoll::Event(event) => Some(event),
+            WorkerPoll::Empty => None,
+            WorkerPoll::Disconnected => {
+                let job_id = self
+                    .in_flight_job
+                    .swap(0, std::sync::atomic::Ordering::AcqRel);
+                if job_id != 0
+                    && !self
+                        .disconnected_reported
+                        .swap(true, std::sync::atomic::Ordering::AcqRel)
+                {
+                    Some(WorkerEvent::Error {
+                        job_id,
+                        message: "the transcription worker stopped unexpectedly — retry or restart the app".to_string(),
+                    })
+                } else {
+                    None
+                }
+            }
+        }
     }
 
     /// Blocking receive; `None` means the worker is gone.
@@ -183,6 +248,26 @@ fn speech_transcriber_degradation(err: &AsrError, fallback: EngineId) -> String 
 /// job ran on CPU instead.
 fn vulkan_degradation(err: &AsrError) -> String {
     format!("Vulkan GPU could not run ({err}) — falling back to cpu")
+}
+
+/// Warning for a Parakeet→Whisper runtime degradation (`docs/ENGINES.md`).
+fn parakeet_degradation(err: &AsrError, fallback: EngineId) -> String {
+    format!(
+        "Parakeet could not run ({err}) — falling back to whisper ({})",
+        fallback.as_str()
+    )
+}
+
+/// Returns `true` only for backend/runtime/load errors where falling back to
+/// another engine (e.g., Whisper or CPU) can legitimately succeed. Audio input
+/// failures (`UnsupportedFormat`, `Truncated`, `NoAudioData`, `TempDiskFull`,
+/// `Io`, `DecoderPanic`), `Cancelled`, and `ModelFileMissing` must NEVER trigger
+/// a fallback load of a second 1.6 GB model.
+pub(crate) fn is_fallback_eligible(err: &AsrError) -> bool {
+    !matches!(
+        err,
+        AsrError::Cancelled | AsrError::ModelFileMissing(_) | AsrError::Core(_)
+    )
 }
 
 /// Builds the pipeline's checkpoint stream for one job (M22A).
@@ -225,11 +310,15 @@ fn run_worker(jobs: Receiver<Job>, events: Sender<WorkerEvent>) {
         let mut samples = job.samples.take();
         // M22A: the durable identity (and the committed prefix on a resume).
         let durable = job.durable.take();
-        // M22A: every segment the engine finalizes mid-run is forwarded to the
-        // driver's checkpoint writer. Cheap (one small message per segment); the
-        // policy that decides when to write lives with the store owner.
+        // Suppress duplicate checkpoint segment indices if a mid-stream fallback
+        // (e.g. Vulkan OOM → CPU) retries from segment 0.
+        let mut high_water_checkpoint_idx: Option<u32> = None;
         let checkpoint_events = events.clone();
         let mut on_segment = move |segment: Segment| {
+            if high_water_checkpoint_idx.is_some_and(|seen| segment.idx <= seen) {
+                return;
+            }
+            high_water_checkpoint_idx = Some(segment.idx);
             let _ = checkpoint_events.send(WorkerEvent::Checkpoint {
                 job_id,
                 segments: vec![segment],
@@ -258,22 +347,18 @@ fn run_worker(jobs: Receiver<Job>, events: Sender<WorkerEvent>) {
             let _ = progress_events.send(WorkerEvent::Progress { job_id, pct });
         };
 
-        // M10A: the fast engine runs through sherpa-onnx — no whisper context.
-        // M10B: the macOS fast path (Apple SpeechTranscriber) degrades to
-        // Whisper on any failure — never a hard failure. The whisper tiers keep
-        // the exact flow below.
         let result = if plan.engine == EngineId::SpeechTranscriber {
             match pipeline::transcribe_file_speech_transcriber(
                 &job.input,
                 &job.lang,
                 &plan,
-                samples.take(),
+                None,
                 &job.cancel,
                 &mut on_stage,
                 &mut on_progress,
             ) {
-                // M9e: a cancellation is terminal, not a failure — no degrade.
-                Err(AsrError::Cancelled) => Err(AsrError::Cancelled),
+                Ok(outcome) => Ok(outcome),
+                Err(err) if !is_fallback_eligible(&err) => Err(err),
                 Err(err) => {
                     let fallback_plan =
                         engine::resolve_for(&job.model_path, job.engine, false, language);
@@ -283,6 +368,7 @@ fn run_worker(jobs: Receiver<Job>, events: Sender<WorkerEvent>) {
                         "speech-transcriber failed ({err}); degrading to whisper ({})",
                         fallback.as_str()
                     );
+                    parakeet_cache.clear();
                     match cache.get_or_load(&job.model_path, fallback.use_gpu()) {
                         Ok(ctx) => pipeline::transcribe_file(
                             ctx,
@@ -292,7 +378,7 @@ fn run_worker(jobs: Receiver<Job>, events: Sender<WorkerEvent>) {
                             job.initial_prompt.as_deref(),
                             whisper::default_threads(),
                             &fallback_plan,
-                            None, // the fast-engine attempt consumed the buffer
+                            samples.take(),
                             &job.cancel,
                             checkpoint_run(durable.as_ref(), &mut on_segment),
                             &mut on_stage,
@@ -307,81 +393,133 @@ fn run_worker(jobs: Receiver<Job>, events: Sender<WorkerEvent>) {
                         Err(load_err) => Err(load_err),
                     }
                 }
-                Ok(outcome) => Ok(outcome),
             }
         } else if plan.engine == EngineId::Parakeet {
-            let models_dir = job.model_path.parent().unwrap_or(std::path::Path::new("."));
-            let model_dir = suramak_core::models::parakeet_dir(models_dir);
-            match parakeet_cache.get_or_load(
-                &model_dir,
-                whisper::default_threads(),
-                crate::parakeet::provider(),
-            ) {
-                Ok(recognizer) => pipeline::transcribe_file_parakeet(
-                    recognizer,
-                    &job.input,
-                    &job.lang,
-                    &plan,
-                    samples.take(),
-                    &job.cancel,
-                    &mut on_stage,
-                    &mut on_progress,
-                ),
+            on_stage(JobStage::Decoding);
+            match pipeline::prepare_samples(&job.input, samples.take(), &job.cancel) {
                 Err(err) => Err(err),
+                Ok(prepared_samples) => {
+                    on_stage(JobStage::Transcribing);
+                    cache.clear();
+                    let models_dir = job.model_path.parent().unwrap_or(std::path::Path::new("."));
+                    let model_dir = suramak_core::models::parakeet_dir(models_dir);
+                    let parakeet_attempt = match parakeet_cache.get_or_load(
+                        &model_dir,
+                        whisper::default_threads(),
+                        crate::parakeet::provider(),
+                    ) {
+                        Ok(recognizer) => pipeline::transcribe_samples_parakeet(
+                            recognizer,
+                            &job.input,
+                            &prepared_samples,
+                            &job.lang,
+                            &plan,
+                            &job.cancel,
+                            &mut on_progress,
+                        ),
+                        Err(err) => Err(err),
+                    };
+                    match parakeet_attempt {
+                        Ok(outcome) => Ok(outcome),
+                        Err(err) if !is_fallback_eligible(&err) => Err(err),
+                        Err(err) => {
+                            let fallback_plan =
+                                engine::resolve_for(&job.model_path, job.engine, false, language);
+                            let fallback = fallback_plan.engine;
+                            tracing::warn!(
+                                job_id,
+                                "parakeet failed ({err}); degrading to whisper ({})",
+                                fallback.as_str()
+                            );
+                            parakeet_cache.clear();
+                            match cache.get_or_load(&job.model_path, fallback.use_gpu()) {
+                                Ok(ctx) => pipeline::transcribe_samples(
+                                    ctx,
+                                    &job.input,
+                                    &job.model_path,
+                                    &prepared_samples,
+                                    &job.lang,
+                                    job.initial_prompt.as_deref(),
+                                    whisper::default_threads(),
+                                    &fallback_plan,
+                                    &job.cancel,
+                                    checkpoint_run(durable.as_ref(), &mut on_segment),
+                                    &mut on_progress,
+                                )
+                                .map(|mut outcome| {
+                                    outcome
+                                        .warnings
+                                        .insert(0, parakeet_degradation(&err, fallback));
+                                    outcome
+                                }),
+                                Err(load_err) => Err(load_err),
+                            }
+                        }
+                    }
+                }
             }
         } else if plan.engine == EngineId::Vulkan {
-            // M29.1: Vulkan GPU load or inference failure (OOM, driver reset,
-            // missing ICD) degrades automatically to CPU with an honest warning
-            // — never a hard failure unless the job was cancelled or the model
-            // file itself is missing.
-            let gpu_attempt = match cache.get_or_load(&job.model_path, true) {
-                Ok(ctx) => pipeline::transcribe_file(
-                    ctx,
-                    &job.input,
-                    &job.model_path,
-                    &job.lang,
-                    job.initial_prompt.as_deref(),
-                    whisper::default_threads(),
-                    &plan,
-                    samples.take(),
-                    &job.cancel,
-                    checkpoint_run(durable.as_ref(), &mut on_segment),
-                    &mut on_stage,
-                    &mut on_progress,
-                ),
+            // Decode once up front so a Vulkan load/OOM failure never re-decodes
+            // the file or loads a CPU model for corrupt audio.
+            on_stage(JobStage::Decoding);
+            match pipeline::prepare_samples(&job.input, samples.take(), &job.cancel) {
                 Err(err) => Err(err),
-            };
-            match gpu_attempt {
-                Ok(outcome) => Ok(outcome),
-                Err(AsrError::Cancelled) => Err(AsrError::Cancelled),
-                Err(err @ AsrError::ModelFileMissing(_)) => Err(err),
-                Err(err) => {
-                    tracing::warn!(job_id, "vulkan gpu failed ({err}); falling back to cpu");
-                    let cpu_plan = engine::EngineDecision::cpu();
-                    match cache.get_or_load(&job.model_path, false) {
-                        Ok(ctx) => pipeline::transcribe_file(
+                Ok(prepared_samples) => {
+                    on_stage(JobStage::Transcribing);
+                    parakeet_cache.clear();
+                    let gpu_attempt = match cache.get_or_load(&job.model_path, true) {
+                        Ok(ctx) => pipeline::transcribe_samples(
                             ctx,
                             &job.input,
                             &job.model_path,
+                            &prepared_samples,
                             &job.lang,
                             job.initial_prompt.as_deref(),
                             whisper::default_threads(),
-                            &cpu_plan,
-                            samples.take(),
+                            &plan,
                             &job.cancel,
                             checkpoint_run(durable.as_ref(), &mut on_segment),
-                            &mut on_stage,
                             &mut on_progress,
-                        )
-                        .map(|mut outcome| {
-                            outcome.warnings.insert(0, vulkan_degradation(&err));
-                            outcome
-                        }),
-                        Err(load_err) => Err(load_err),
+                        ),
+                        Err(err) => Err(err),
+                    };
+                    match gpu_attempt {
+                        Ok(outcome) => Ok(outcome),
+                        Err(err) if !is_fallback_eligible(&err) => Err(err),
+                        Err(err) => {
+                            tracing::warn!(
+                                job_id,
+                                "vulkan gpu failed ({err}); falling back to cpu"
+                            );
+                            // Explicitly evict the failed GPU context BEFORE loading CPU.
+                            cache.evict(&job.model_path, true);
+                            let cpu_plan = engine::EngineDecision::cpu();
+                            match cache.get_or_load(&job.model_path, false) {
+                                Ok(ctx) => pipeline::transcribe_samples(
+                                    ctx,
+                                    &job.input,
+                                    &job.model_path,
+                                    &prepared_samples,
+                                    &job.lang,
+                                    job.initial_prompt.as_deref(),
+                                    whisper::default_threads(),
+                                    &cpu_plan,
+                                    &job.cancel,
+                                    checkpoint_run(durable.as_ref(), &mut on_segment),
+                                    &mut on_progress,
+                                )
+                                .map(|mut outcome| {
+                                    outcome.warnings.insert(0, vulkan_degradation(&err));
+                                    outcome
+                                }),
+                                Err(load_err) => Err(load_err),
+                            }
+                        }
                     }
                 }
             }
         } else {
+            parakeet_cache.clear();
             match cache.get_or_load(&job.model_path, plan.engine.use_gpu()) {
                 Ok(ctx) => pipeline::transcribe_file(
                     ctx,
@@ -604,5 +742,33 @@ mod tests {
             warning.contains("falling back to cpu"),
             "unexpected: {warning}"
         );
+    }
+
+    #[test]
+    fn fallback_eligibility_rejects_audio_and_cancel_errors() {
+        assert!(!is_fallback_eligible(&AsrError::Cancelled));
+        assert!(!is_fallback_eligible(&AsrError::ModelFileMissing(
+            std::path::PathBuf::from("missing.bin")
+        )));
+        assert!(!is_fallback_eligible(&AsrError::Core(
+            suramak_core::SuramakError::ResamplerInit("corrupt rate".into())
+        )));
+        assert!(is_fallback_eligible(&AsrError::Inference(
+            "vkAllocateMemory failed".into()
+        )));
+        assert!(is_fallback_eligible(&AsrError::ModelLoad {
+            path: std::path::PathBuf::from("ggml-tiny.bin"),
+            message: "failed to init backend".into(),
+        }));
+        assert!(is_fallback_eligible(&AsrError::Parakeet(
+            "onnx runtime error".into()
+        )));
+    }
+
+    #[test]
+    fn worker_poll_event_reports_empty_when_alive() {
+        let worker = Worker::spawn();
+        assert!(worker.is_alive());
+        assert!(matches!(worker.poll_event(), WorkerPoll::Empty));
     }
 }

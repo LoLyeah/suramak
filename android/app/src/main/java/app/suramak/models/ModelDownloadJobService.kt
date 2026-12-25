@@ -55,7 +55,7 @@ class ModelDownloadJobService : JobService() {
     private var worker: Thread? = null
 
     /** Kept so `onTimeout`/`onStopJob` can finish the job they were given. */
-    @Volatile
+    private val finishLock = Any()
     private var activeParams: JobParameters? = null
 
     override fun onCreate() {
@@ -90,7 +90,9 @@ class ModelDownloadJobService : JobService() {
             return false
         }
 
-        activeParams = params
+        synchronized(finishLock) {
+            activeParams = params
+        }
         try {
             startForeground(
                 NOTIFICATION_ID,
@@ -160,8 +162,11 @@ class ModelDownloadJobService : JobService() {
             )
             else -> postStatus(getString(R.string.model_download_failed), message)
         }
-        val params = activeParams
-        activeParams = null
+        val params = synchronized(finishLock) {
+            val current = activeParams
+            activeParams = null
+            current
+        }
         if (params != null) {
             // jobFinished is documented as callable from any thread, but the
             // scheduler's own callbacks run on the main thread — match that.
@@ -178,7 +183,9 @@ class ModelDownloadJobService : JobService() {
         stopForeground(STOP_FOREGROUND_REMOVE)
         worker?.interrupt()
         worker = null
-        activeParams = null
+        synchronized(finishLock) {
+            activeParams = null
+        }
         // Ask the platform to retry: the partial file is the bookmark, so the
         // next run resumes rather than restarting.
         return true
@@ -196,8 +203,11 @@ class ModelDownloadJobService : JobService() {
             getString(R.string.model_download_timed_out),
             getString(R.string.model_download_paused_body),
         )
-        val params = activeParams
-        activeParams = null
+        val params = synchronized(finishLock) {
+            val current = activeParams
+            activeParams = null
+            current
+        }
         if (params != null) {
             jobFinished(params, true)
         }

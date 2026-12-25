@@ -405,6 +405,9 @@ impl ParakeetCache {
     }
 
     /// Returns the cached recognizer for `model_dir`, loading it on first use.
+    ///
+    /// Bounded to capacity 1: switching models or providers evicts the previous
+    /// 652 MB ONNX session before loading the new one so RAM stays bounded.
     pub fn get_or_load(
         &mut self,
         model_dir: &Path,
@@ -413,6 +416,7 @@ impl ParakeetCache {
     ) -> Result<&mut ParakeetRecognizer, AsrError> {
         let key = (model_dir.to_path_buf(), provider.to_string());
         if !self.recognizers.contains_key(&key) {
+            self.recognizers.clear();
             let recognizer = ParakeetRecognizer::load(model_dir, num_threads, provider)?;
             self.recognizers.insert(key.clone(), recognizer);
         }
@@ -420,6 +424,11 @@ impl ParakeetCache {
             .recognizers
             .get_mut(&key)
             .expect("recognizer was just inserted"))
+    }
+
+    /// Drops any cached Parakeet recognizer immediately to free RAM.
+    pub fn clear(&mut self) {
+        self.recognizers.clear();
     }
 
     pub fn len(&self) -> usize {

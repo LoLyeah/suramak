@@ -158,11 +158,16 @@ class RecordingService : Service() {
             part = 1,
         )
         try {
-            startForeground(
-                Notify.RECORDING_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE,
-            )
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                startForeground(
+                    Notify.RECORDING_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE,
+                )
+            } else {
+                // API 29 does not define FOREGROUND_SERVICE_TYPE_MICROPHONE; use 2-arg form.
+                startForeground(Notify.RECORDING_ID, notification)
+            }
         } catch (t: Throwable) {
             // On API 34+ this is the while-in-use refusal as a SecurityException
             // (or ForegroundServiceStartNotAllowedException); there is no
@@ -231,23 +236,39 @@ class RecordingService : Service() {
     }
 
     /**
-     * Stops the take through the Rust host (which finalizes the WAV, journals
-     * the reason and hands it to the M13E inbox), then ends the foreground
-     * notification and the service.
+     * Stops the take through the Rust host (which finalizes the WAV, optionally
+     * compresses to Opus, journals the reason and hands it to the M13E inbox)
+     * on a background thread so heavy compression never ANRs the Main Thread,
+     * then ends the foreground notification and the service.
      */
-    private fun stopCapture(reason: String) {
+    private fun stopCapture(reason: String, synchronous: Boolean = false) {
         if (!active) {
             stopSelf()
             return
         }
         active = false
-        val reply = MicBridge.stop(reason)
-        running = false
-        requestTileRefresh()
-        cleanup()
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        postOutcome(reply, reason)
-        stopSelf()
+        // Stop periodic polling immediately while keeping WakeLock + FGS alive
+        // until finalization/compression completes off the Main Thread.
+        tickerTask?.let { task -> ticker?.removeCallbacks(task) }
+        tickerTask = null
+        ticker = null
+        val finishOnMain = { reply: JSONObject ->
+            running = false
+            requestTileRefresh()
+            cleanup()
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            postOutcome(reply, reason)
+            stopSelf()
+        }
+        if (synchronous) {
+            val reply = MicBridge.stop(reason)
+            finishOnMain(reply)
+            return
+        }
+        Thread({
+            val reply = MicBridge.stop(reason)
+            Handler(Looper.getMainLooper()).post { finishOnMain(reply) }
+        }, "suramak-mic-stop").start()
     }
 
     /** The host already settled the take (stream error); no second stop call. */
@@ -490,10 +511,10 @@ class RecordingService : Service() {
     }
 
     override fun onDestroy() {
-        // Destroyed mid-take (the process is going away): settle it now so the
-        // journal and WAV are consistent for the next launch.
+        // Destroyed mid-take (the process is going away): settle synchronously
+        // so the journal and WAV are consistent before the process exits.
         if (active) {
-            stopCapture(REASON_SERVICE)
+            stopCapture(REASON_SERVICE, synchronous = true)
         } else {
             cleanup()
         }

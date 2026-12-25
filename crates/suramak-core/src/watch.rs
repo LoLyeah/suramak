@@ -57,8 +57,10 @@ pub const WATCH_SETTLE_MS: u64 = 2_000;
 /// How deep the walk may go below the chosen folder (the folder is depth 0).
 pub const WATCH_MAX_DEPTH: usize = 3;
 
-/// How many filesystem entries one scan examines (the logged bound).
-pub const WATCH_MAX_ENTRIES: usize = 200;
+/// How many filesystem entries one scan examines (raised from 200 to 2,000 so
+/// real multi-hundred-file drop folders do not silently stall at entry 200;
+/// `ScanReport::truncated` still surfaces whenever the bound is hit).
+pub const WATCH_MAX_ENTRIES: usize = 2_000;
 
 /// Scanning stops this long after the app enters the background on Android.
 ///
@@ -205,7 +207,7 @@ impl WatchSource for FsWatchSource {
         for entry in read {
             let entry = match entry {
                 Ok(entry) => entry,
-                Err(err) => return Err(WatchError::from_io(err, dir)),
+                Err(_) => continue,
             };
             // Non-UTF-8 names cannot be reopened through the string locator;
             // skip them honestly instead of importing a guessed path.
@@ -215,7 +217,9 @@ impl WatchSource for FsWatchSource {
             let path = entry.path();
             let meta = match std::fs::metadata(&path) {
                 Ok(meta) => meta,
-                Err(err) => return Err(WatchError::from_io(err, dir)),
+                // Skip single broken symlinks / vanished / unreadable entries
+                // rather than aborting the whole folder scan.
+                Err(_) => continue,
             };
             let locator = path.to_string_lossy().into_owned();
             let mtime = meta
@@ -1057,8 +1061,9 @@ mod tests {
     fn the_scan_is_bounded_at_two_hundred_entries_and_logs_the_truncation() {
         let mut entries = Vec::new();
         let mut source = FakeWatchSource::new();
-        for index in 0..201 {
-            let name = format!("clip-{index:03}.wav");
+        let total = WATCH_MAX_ENTRIES + 1;
+        for index in 0..total {
+            let name = format!("clip-{index:04}.wav");
             entries.push(file("/inbox", &name, 1));
             source.set_bytes(format!("/inbox/{name}"), b"x");
         }
@@ -1068,7 +1073,7 @@ mod tests {
         let report = scanner.scan(0);
         assert_eq!(
             report.examined, WATCH_MAX_ENTRIES,
-            "201 entries → 200 examined"
+            "{total} entries → {WATCH_MAX_ENTRIES} examined"
         );
         assert!(report.truncated, "the bound must be visible, never silent");
         assert_eq!(report.candidates.len(), WATCH_MAX_ENTRIES);

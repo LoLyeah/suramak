@@ -44,11 +44,19 @@ impl PlaybackEngineFactory for CpalEngineFactory {
     }
 }
 
+/// Which UI surface owns the active playback engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlaybackMode {
+    Editor,
+    StandalonePreview,
+}
+
 /// Owns the active audio engine for the compact editor and synchronizes it
 /// with [`CompactApp`].
 pub struct CompactPlaybackBridge {
     factory: Box<dyn PlaybackEngineFactory>,
     active: Option<(PathBuf, Box<dyn PlaybackEngineHandle>)>,
+    mode: Option<PlaybackMode>,
     playing: bool,
 }
 
@@ -69,6 +77,7 @@ impl CompactPlaybackBridge {
         Self {
             factory,
             active: None,
+            mode: None,
             playing: false,
         }
     }
@@ -153,6 +162,7 @@ impl CompactPlaybackBridge {
                 return;
             }
         }
+        self.mode = Some(PlaybackMode::Editor);
         self.playing = true;
         app.host_owns_audio = true;
     }
@@ -172,9 +182,39 @@ impl CompactPlaybackBridge {
     }
 
     /// Polls the active engine on each frame, advancing `app.on_playhead`,
-    /// stopping automatically when the user leaves `CompactRoute::Editor`, and
-    /// surfacing terminal finish or device errors.
+    /// stopping automatically when the user leaves `CompactRoute::Editor`
+    /// (unless playing a standalone pending-recording preview), and surfacing
+    /// terminal finish or device errors.
     pub fn poll(&mut self, app: &mut CompactApp) {
+        if self.mode == Some(PlaybackMode::StandalonePreview) {
+            let preview_open = app.sheet
+                == Some(suramak_ui::deck::compact::Sheet::PendingRecording)
+                || app.playing_pending_id.is_some();
+            if !preview_open {
+                self.stop_file();
+                app.playing_pending_id = None;
+                return;
+            }
+            let Some((_, engine)) = &self.active else {
+                self.mode = None;
+                self.playing = false;
+                app.playing_pending_id = None;
+                return;
+            };
+            let status = engine.poll();
+            if let Some(error) = status.error {
+                self.stop_file();
+                app.playing_pending_id = None;
+                app.status = Some((error.message, true));
+                return;
+            }
+            if status.finished {
+                self.stop_file();
+                app.playing_pending_id = None;
+            }
+            return;
+        }
+
         let on_editor = app.nav.current() == CompactRoute::Editor && app.editor.is_some();
         if !on_editor {
             if self.active.is_some() || app.host_owns_audio {
@@ -228,6 +268,7 @@ impl CompactPlaybackBridge {
         if let Some((_, engine)) = self.active.take() {
             let _ = engine.send(Command::Stop);
         }
+        self.mode = None;
         self.playing = false;
         app.host_owns_audio = false;
         if let Some(editor) = app.editor.as_mut() {
@@ -251,6 +292,7 @@ impl CompactPlaybackBridge {
         if let Some((_, engine)) = &self.active {
             engine.send(Command::Play { from_ms: 0 })?;
         }
+        self.mode = Some(PlaybackMode::StandalonePreview);
         self.playing = true;
         Ok(())
     }
@@ -260,6 +302,7 @@ impl CompactPlaybackBridge {
         if let Some((_, engine)) = self.active.take() {
             let _ = engine.send(Command::Stop);
         }
+        self.mode = None;
         self.playing = false;
     }
 
@@ -272,6 +315,7 @@ impl CompactPlaybackBridge {
             if let Some((_, engine)) = self.active.take() {
                 let _ = engine.send(Command::Stop);
             }
+            self.mode = None;
             self.playing = false;
         }
     }
@@ -520,6 +564,43 @@ mod tests {
         assert!(!app.host_owns_audio);
         assert!(!app.editor.as_ref().unwrap().playing);
         assert_eq!(rig.commands.lock().unwrap().last(), Some(&Command::Stop));
+
+        let _ = std::fs::remove_file(&wav);
+    }
+
+    #[test]
+    fn standalone_preview_keeps_playing_on_library_until_finished_or_sheet_closed() {
+        let wav = temp_wav("standalone-preview");
+        let (factory, rig) = MockFactory::new();
+        let mut bridge = CompactPlaybackBridge::with_factory(Box::new(factory));
+        let mut app = CompactApp::new(CompactSettings::default());
+        assert_eq!(app.nav.current(), CompactRoute::Library);
+        app.sheet = Some(suramak_ui::deck::compact::Sheet::PendingRecording);
+        app.playing_pending_id = Some(uuid::Uuid::new_v4());
+
+        bridge.play_file(wav.clone()).expect("play standalone");
+        assert!(bridge.is_open());
+
+        // Polling on Library route must NOT kill the standalone pending preview.
+        bridge.poll(&mut app);
+        assert!(bridge.is_open());
+        assert!(app.playing_pending_id.is_some());
+
+        // When the preview finishes naturally, it releases cleanly.
+        rig.status.lock().unwrap().finished = true;
+        bridge.poll(&mut app);
+        assert!(!bridge.is_open());
+        assert!(app.playing_pending_id.is_none());
+
+        // Closing the sheet + clearing playing_pending_id stops an active preview.
+        rig.status.lock().unwrap().finished = false;
+        app.sheet = Some(suramak_ui::deck::compact::Sheet::PendingRecording);
+        bridge.play_file(wav.clone()).expect("play again");
+        assert!(bridge.is_open());
+        app.sheet = None;
+        app.playing_pending_id = None;
+        bridge.poll(&mut app);
+        assert!(!bridge.is_open());
 
         let _ = std::fs::remove_file(&wav);
     }

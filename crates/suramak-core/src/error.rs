@@ -168,3 +168,81 @@ pub enum SuramakError {
     #[error("audio encode error: {0}")]
     AudioEncode(String),
 }
+
+/// Actionable error category for UI error cards and recovery affordances.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobErrorKind {
+    NoModel,
+    UnsupportedFormat,
+    DamagedAudio,
+    DiskFull,
+    PermissionDenied,
+    Cancelled,
+    Other,
+}
+
+impl SuramakError {
+    /// Maps a structured core error to its actionable UI error category.
+    pub fn job_error_kind(&self) -> JobErrorKind {
+        match self {
+            SuramakError::ModelNotFound(_) => JobErrorKind::NoModel,
+            SuramakError::UnsupportedFormat { .. } => JobErrorKind::UnsupportedFormat,
+            SuramakError::Truncated { .. }
+            | SuramakError::DecoderPanic { .. }
+            | SuramakError::NoAudioData
+            | SuramakError::Symphonia(_)
+            | SuramakError::ResamplerInit(_)
+            | SuramakError::Rubato(_) => JobErrorKind::DamagedAudio,
+            SuramakError::TempDiskFull { .. } | SuramakError::NotEnoughSpace { .. } => {
+                JobErrorKind::DiskFull
+            }
+            SuramakError::Cancelled => JobErrorKind::Cancelled,
+            SuramakError::Io(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                JobErrorKind::PermissionDenied
+            }
+            SuramakError::Io(err) => classify_job_error(&err.to_string()),
+            other => classify_job_error(&other.to_string()),
+        }
+    }
+}
+
+/// Classifies a stringified job failure message into a [`JobErrorKind`] for UI
+/// surfaces that receive flattened error strings across worker boundaries.
+pub fn classify_job_error(message: &str) -> JobErrorKind {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("cancelled") || lower.contains("canceled") {
+        return JobErrorKind::Cancelled;
+    }
+    if lower.contains("model not found")
+        || lower.contains("no model")
+        || lower.contains("not downloaded")
+        || lower.contains("download a model")
+    {
+        return JobErrorKind::NoModel;
+    }
+    if lower.contains("temp_disk_full")
+        || lower.contains("not enough free space")
+        || lower.contains("no space left")
+        || lower.contains("disk full")
+    {
+        return JobErrorKind::DiskFull;
+    }
+    if lower.contains("permission denied")
+        || lower.contains("access is denied")
+        || lower.contains("microphone permission")
+    {
+        return JobErrorKind::PermissionDenied;
+    }
+    if lower.contains("not supported") || lower.contains("unsupported") {
+        return JobErrorKind::UnsupportedFormat;
+    }
+    if lower.contains("truncated")
+        || lower.contains("corrupt")
+        || lower.contains("no audio data")
+        || lower.contains("decoder failed")
+        || lower.contains("cannot decode")
+    {
+        return JobErrorKind::DamagedAudio;
+    }
+    JobErrorKind::Other
+}

@@ -58,6 +58,8 @@ pub struct Transcript {
     pub source: Source,
     pub model: String,
     pub language: Option<String>,
+    #[serde(default)]
+    pub detected_language: Option<String>,
     pub audio_path: Option<PathBuf>,
     pub segments: Vec<Segment>,
 }
@@ -81,8 +83,22 @@ impl Transcript {
             source,
             model,
             language,
+            detected_language: None,
             audio_path,
             segments,
         }
+    }
+
+    /// Returns the transcript's detected language when present, falling back to
+    /// the configured language hint.
+    pub fn effective_language(&self) -> Option<&str> {
+        self.detected_language
+            .as_deref()
+            .filter(|lang| !lang.trim().is_empty())
+            .or_else(|| {
+                self.language
+                    .as_deref()
+                    .filter(|lang| !lang.trim().is_empty())
+            })
     }
 }

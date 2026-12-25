@@ -59,25 +59,36 @@ impl Peaks {
         let mut buckets = vec![(0.0f32, 0.0f32); bucket_count];
         let len = samples.len();
         if len > 0 {
+            let len_u64 = len as u64;
+            let count_u64 = bucket_count as u64;
             for (index, bucket) in buckets.iter_mut().enumerate() {
-                let start = index * len / bucket_count;
-                let end = (index + 1) * len / bucket_count;
+                let start = ((index as u64) * len_u64 / count_u64) as usize;
+                let end = (((index as u64) + 1) * len_u64 / count_u64) as usize;
                 if start >= end {
                     continue;
                 }
                 let mut min = f32::INFINITY;
                 let mut max = f32::NEG_INFINITY;
+                let mut any_finite = false;
                 for &sample in &samples[start..end] {
+                    if !sample.is_finite() {
+                        continue;
+                    }
+                    any_finite = true;
                     let sample = sample.clamp(-1.0, 1.0);
                     min = min.min(sample);
                     max = max.max(sample);
                 }
-                *bucket = (min, max);
+                if any_finite {
+                    *bucket = (min, max);
+                }
             }
         }
-        let peak = buckets
-            .iter()
-            .fold(0.0f32, |acc, (min, max)| acc.max(max.abs()).max(min.abs()));
+        let peak = buckets.iter().fold(0.0f32, |acc, (min, max)| {
+            let lo = if min.is_finite() { min.abs() } else { 0.0 };
+            let hi = if max.is_finite() { max.abs() } else { 0.0 };
+            acc.max(hi).max(lo)
+        });
         Peaks { buckets, peak }
     }
 
@@ -123,9 +134,16 @@ impl Peaks {
         };
         let mut min = f32::INFINITY;
         let mut max = f32::NEG_INFINITY;
-        for (bucket_min, bucket_max) in &self.buckets[start..end] {
-            min = min.min(*bucket_min);
-            max = max.max(*bucket_max);
+        let mut any_finite = false;
+        for &(bucket_min, bucket_max) in &self.buckets[start..end] {
+            if bucket_min.is_finite() && bucket_max.is_finite() {
+                any_finite = true;
+                min = min.min(bucket_min);
+                max = max.max(bucket_max);
+            }
+        }
+        if !any_finite {
+            return (0.0, 0.0);
         }
         (min * scale, max * scale)
     }
@@ -155,9 +173,11 @@ impl Peaks {
         }
         let scale = 1.0 / self.peak;
         let mut bars = Vec::with_capacity(count);
+        let len_u64 = self.buckets.len() as u64;
+        let count_u64 = count as u64;
         for index in 0..count {
-            let start = index * self.buckets.len() / count;
-            let end = (index + 1) * self.buckets.len() / count;
+            let start = ((index as u64) * len_u64 / count_u64) as usize;
+            let end = (((index as u64) + 1) * len_u64 / count_u64) as usize;
             if start >= end {
                 bars.push(0.0);
                 continue;
@@ -182,24 +202,34 @@ impl Peaks {
             };
         }
         let len = self.buckets.len();
+        let len_u64 = len as u64;
+        let target_u64 = target_buckets as u64;
         let mut buckets = vec![(0.0f32, 0.0f32); target_buckets];
         for (index, bucket) in buckets.iter_mut().enumerate() {
-            let start = index * len / target_buckets;
-            let end = (index + 1) * len / target_buckets;
+            let start = ((index as u64) * len_u64 / target_u64) as usize;
+            let end = (((index as u64) + 1) * len_u64 / target_u64) as usize;
             if start >= end {
                 continue;
             }
             let mut min = f32::INFINITY;
             let mut max = f32::NEG_INFINITY;
+            let mut any_finite = false;
             for &(b_min, b_max) in &self.buckets[start..end] {
-                min = min.min(b_min);
-                max = max.max(b_max);
+                if b_min.is_finite() && b_max.is_finite() {
+                    any_finite = true;
+                    min = min.min(b_min);
+                    max = max.max(b_max);
+                }
             }
-            *bucket = (min, max);
+            if any_finite {
+                *bucket = (min, max);
+            }
         }
-        let peak = buckets
-            .iter()
-            .fold(0.0f32, |acc, (min, max)| acc.max(max.abs()).max(min.abs()));
+        let peak = buckets.iter().fold(0.0f32, |acc, (min, max)| {
+            let lo = if min.is_finite() { min.abs() } else { 0.0 };
+            let hi = if max.is_finite() { max.abs() } else { 0.0 };
+            acc.max(hi).max(lo)
+        });
         Peaks { buckets, peak }
     }
 }
@@ -552,5 +582,24 @@ mod tests {
         let (min, max) = pyramid.range_for_span(29_500, 30_500, 60_000, 600);
         assert!((min + 1.0).abs() < 1e-5 && (max - 1.0).abs() < 1e-5);
         assert_eq!(pyramid.range_for_span(0, 100, 0, 100), (0.0, 0.0));
+    }
+
+    #[test]
+    fn all_nan_and_infinite_samples_never_emit_infinity() {
+        let samples = vec![f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.25];
+        let peaks = Peaks::from_samples(&samples, 2);
+        assert_eq!(peaks.buckets()[0], (0.0, 0.0));
+        assert_eq!(peaks.buckets()[1], (0.25, 0.25));
+        assert!((peaks.peak() - 0.25).abs() < 1e-6);
+        assert!(peaks
+            .normalized()
+            .iter()
+            .all(|(lo, hi)| lo.is_finite() && hi.is_finite()));
+        let (lo, hi) = peaks.range(0.0, 0.5);
+        assert_eq!((lo, hi), (0.0, 0.0));
+
+        let all_nan = Peaks::from_samples(&[f32::NAN; 16], 4);
+        assert_eq!(all_nan.peak(), 0.0);
+        assert!(all_nan.buckets().iter().all(|b| *b == (0.0, 0.0)));
     }
 }

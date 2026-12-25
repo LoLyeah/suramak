@@ -196,7 +196,14 @@ fn tap_description(config: &TapConfig) -> Result<Retained<AnyObject>, TapError> 
     // (not an error — the same nil contract Apple's samples use) and is skipped.
     let pids = match &config.processes {
         ProcessSelection::AllExcept(pids) => pids,
-        ProcessSelection::Only(pids) => pids,
+        ProcessSelection::Only(pids) => {
+            if pids.is_empty() {
+                return Err(TapError::Setup(
+                    "per-app audio tap requires at least one target process ID".to_string(),
+                ));
+            }
+            pids
+        }
     };
     let objects: Vec<AudioObjectId> = pids
         .iter()
@@ -211,10 +218,11 @@ fn tap_description(config: &TapConfig) -> Result<Retained<AnyObject>, TapError> 
     let uuid = NSUUID::new();
 
     // SAFETY: `alloc` + an `init…` initializer follow the +1 allocation contract;
-    // property setters match the documented `CATapDescription` properties.
+    // returning `Option<Retained<AnyObject>>` handles a `nil` init cleanly without
+    // UB; property setters match the documented `CATapDescription` properties.
     unsafe {
         let allocated: Allocated<AnyObject> = msg_send![cls, alloc];
-        let description: Retained<AnyObject> = match &config.processes {
+        let description: Option<Retained<AnyObject>> = match &config.processes {
             ProcessSelection::AllExcept(_) => {
                 msg_send![allocated, initStereoGlobalTapButExcludeProcesses: &*selected]
             }
@@ -223,6 +231,11 @@ fn tap_description(config: &TapConfig) -> Result<Retained<AnyObject>, TapError> 
             ProcessSelection::Only(_) => {
                 msg_send![allocated, initStereoMixdownOfProcesses: &*selected]
             }
+        };
+        let Some(description) = description else {
+            return Err(TapError::Setup(
+                "CATapDescription initializer returned nil".to_string(),
+            ));
         };
         let _: () = msg_send![&*description, setName: &*name];
         let _: () = msg_send![&*description, setUUID: &*uuid];

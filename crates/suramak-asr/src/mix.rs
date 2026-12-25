@@ -174,7 +174,8 @@ pub fn mix(tracks: &[MixTrack<'_>], session: Option<Duration>) -> Result<MixOutc
         let (rho, clamped) = match session_secs {
             Some(secs) if !track.samples.is_empty() => {
                 let raw = track.samples.len() as f64 / (f64::from(track.rate) * secs);
-                let clamped = raw > 1.0 + MAX_DRIFT_CORRECTION || raw < 1.0 - MAX_DRIFT_CORRECTION;
+                let clamped =
+                    !(1.0 - MAX_DRIFT_CORRECTION..=1.0 + MAX_DRIFT_CORRECTION).contains(&raw);
                 (
                     raw.clamp(1.0 - MAX_DRIFT_CORRECTION, 1.0 + MAX_DRIFT_CORRECTION),
                     clamped,

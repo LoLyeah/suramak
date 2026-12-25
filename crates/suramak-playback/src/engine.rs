@@ -31,6 +31,11 @@ const IDLE_POLL: Duration = Duration::from_millis(50);
 /// Sentinel for “no seek pending” in [`Shared::pending_seek`].
 const SEEK_NONE: u32 = u32::MAX;
 
+/// Minimum supported playback rate (0.5×).
+pub const MIN_SPEED: f32 = 0.5;
+/// Maximum supported playback rate (2.0×).
+pub const MAX_SPEED: f32 = 2.0;
+
 /// A sample-rate window an output device advertises (`min..=max` Hz) — the cpal
 /// type reduced to something a unit test can build without a device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,12 +136,30 @@ impl Engine {
             .map_err(|_| "the playback engine has stopped".to_string())
     }
 
+    /// Sets the playback speed multiplier (clamped to [`MIN_SPEED`]..=[`MAX_SPEED`],
+    /// i.e. 0.5×–2.0×). Applied lock-free on the next audio callback block.
+    pub fn set_speed(&self, speed: f32) -> Result<(), String> {
+        if !speed.is_finite() {
+            return Err("playback speed must be finite".to_string());
+        }
+        let clamped = speed.clamp(MIN_SPEED, MAX_SPEED);
+        self.shared
+            .speed_bits
+            .store(clamped.to_bits(), Ordering::Release);
+        Ok(())
+    }
+
+    /// The current playback speed multiplier (`1.0` by default).
+    pub fn speed(&self) -> f32 {
+        f32::from_bits(self.shared.speed_bits.load(Ordering::Acquire))
+    }
+
     /// The current position/duration/finished flag, plus (once) the last error.
     pub fn poll(&self) -> Status {
         Status {
-            position_ms: self.shared.position_ms.load(Ordering::Relaxed),
-            duration_ms: self.shared.duration_ms.load(Ordering::Relaxed),
-            finished: self.shared.finished.load(Ordering::Relaxed),
+            position_ms: self.shared.position_ms.load(Ordering::Acquire),
+            duration_ms: self.shared.duration_ms.load(Ordering::Acquire),
+            finished: self.shared.finished.load(Ordering::Acquire),
             error: take_error(&self.shared),
         }
     }
@@ -157,6 +180,8 @@ struct Shared {
     /// A seek the control thread wants applied by the callback (`SEEK_NONE` when
     /// there is none).
     pending_seek: AtomicU32,
+    /// Playback speed multiplier stored as `f32::to_bits` (`1.0` by default).
+    speed_bits: AtomicU32,
     /// Set-once slot for the callback's device errors.
     callback_error: Mutex<Option<String>>,
     /// The last load/device error, taken by [`Engine::poll`].
@@ -172,6 +197,7 @@ impl Shared {
             playing: AtomicBool::new(false),
             finished: AtomicBool::new(false),
             pending_seek: AtomicU32::new(SEEK_NONE),
+            speed_bits: AtomicU32::new(1.0_f32.to_bits()),
             callback_error: Mutex::new(None),
             error: Mutex::new(None),
         }
@@ -241,8 +267,8 @@ impl Session {
 
         shared
             .duration_ms
-            .store(ms_of(samples.len(), rate), Ordering::Relaxed);
-        shared.rate.store(rate, Ordering::Relaxed);
+            .store(ms_of(samples.len(), rate), Ordering::Release);
+        shared.rate.store(rate, Ordering::Release);
         let samples = Arc::new(samples);
         let config = cpal::StreamConfig {
             channels,
@@ -268,6 +294,12 @@ impl Session {
                 data_callback::<i16>(&samples, shared, rate, channels, |value| {
                     (value.clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16
                 }),
+                err_fn,
+                None,
+            ),
+            cpal::SampleFormat::I32 => device.build_output_stream(
+                &config,
+                data_callback::<i32>(&samples, shared, rate, channels, f32_to_i32),
                 err_fn,
                 None,
             ),
@@ -300,6 +332,13 @@ impl Session {
     }
 }
 
+fn f32_to_i32(value: f32) -> i32 {
+    if !value.is_finite() {
+        return 0;
+    }
+    (f64::from(value.clamp(-1.0, 1.0)) * f64::from(i32::MAX)) as i32
+}
+
 /// The audio callback for one sample format: renders `samples` (mono, at `rate`)
 /// into the interleaved output buffer, honouring the shared transport flags.
 fn data_callback<T>(
@@ -314,7 +353,7 @@ where
 {
     let samples = Arc::clone(samples);
     let shared = Arc::clone(shared);
-    let mut cursor = 0usize;
+    let mut cursor = 0.0_f64;
     move |data: &mut [T], _| {
         fill(
             data,
@@ -329,29 +368,43 @@ where
 }
 
 /// Renders one interleaved output block. Runs in the audio callback: atomics
-/// only, no locks, no allocation. `cursor` is the callback's own position (in
-/// samples); [`Shared::pending_seek`] moves it when the control thread asked.
+/// only, no locks, no allocation. `cursor` is the callback's own fractional
+/// position (in samples); [`Shared::pending_seek`] moves it when the control
+/// thread asked, and [`Shared::speed_bits`] controls the playback rate stride.
 fn fill<T: Copy>(
     data: &mut [T],
     channels: usize,
     samples: &[f32],
     shared: &Shared,
     rate: u32,
-    cursor: &mut usize,
+    cursor: &mut f64,
     convert: impl Fn(f32) -> T,
 ) {
     let channels = channels.max(1);
     let frames = data.len() / channels;
-    let playing = shared.playing.load(Ordering::Relaxed);
-    let pending = shared.pending_seek.swap(SEEK_NONE, Ordering::Relaxed);
+    let playing = shared.playing.load(Ordering::Acquire);
+    let pending = shared.pending_seek.swap(SEEK_NONE, Ordering::AcqRel);
     if pending != SEEK_NONE {
-        *cursor = ms_to_index(pending, rate);
+        *cursor = ms_to_index(pending, rate) as f64;
     }
+    let raw_speed = f32::from_bits(shared.speed_bits.load(Ordering::Acquire));
+    let speed = if raw_speed.is_finite() {
+        f64::from(raw_speed.clamp(MIN_SPEED, MAX_SPEED))
+    } else {
+        1.0
+    };
+    let len = samples.len();
     for frame in 0..frames {
-        let value = if playing && *cursor < samples.len() {
-            let value = samples[*cursor];
-            *cursor += 1;
-            value
+        let value = if playing && *cursor < len as f64 {
+            let idx = *cursor as usize;
+            let frac = (*cursor - idx as f64) as f32;
+            let sample = if frac == 0.0 || idx + 1 >= len {
+                samples[idx]
+            } else {
+                samples[idx] + (samples[idx + 1] - samples[idx]) * frac
+            };
+            *cursor += speed;
+            sample
         } else {
             0.0
         };
@@ -361,13 +414,14 @@ fn fill<T: Copy>(
         }
     }
     if playing {
-        if *cursor >= samples.len() {
-            shared.finished.store(true, Ordering::Relaxed);
-            shared.playing.store(false, Ordering::Relaxed);
+        let pos_samples = (*cursor as usize).min(len);
+        if *cursor >= len as f64 {
+            shared.finished.store(true, Ordering::Release);
+            shared.playing.store(false, Ordering::Release);
         }
         shared
             .position_ms
-            .store(ms_of(*cursor, rate), Ordering::Relaxed);
+            .store(ms_of(pos_samples, rate), Ordering::Release);
     }
 }
 
@@ -414,30 +468,30 @@ fn run(receiver: Receiver<Command>, path: &Path, shared: &Arc<Shared>) {
 
 /// Starts/restarts the playhead at `from_ms` (the callback applies the jump).
 fn play(shared: &Shared, from_ms: u32) {
-    shared.pending_seek.store(from_ms, Ordering::Relaxed);
-    shared.position_ms.store(from_ms, Ordering::Relaxed);
-    shared.finished.store(false, Ordering::Relaxed);
-    shared.playing.store(true, Ordering::Relaxed);
+    shared.pending_seek.store(from_ms, Ordering::Release);
+    shared.position_ms.store(from_ms, Ordering::Release);
+    shared.finished.store(false, Ordering::Release);
+    shared.playing.store(true, Ordering::Release);
 }
 
 fn pause(shared: &Shared) {
-    shared.playing.store(false, Ordering::Relaxed);
+    shared.playing.store(false, Ordering::Release);
 }
 
 fn resume(shared: &Shared) {
-    shared.playing.store(true, Ordering::Relaxed);
+    shared.playing.store(true, Ordering::Release);
 }
 
 fn seek(shared: &Shared, ms: u32) {
-    shared.pending_seek.store(ms, Ordering::Relaxed);
-    shared.position_ms.store(ms, Ordering::Relaxed);
+    shared.pending_seek.store(ms, Ordering::Release);
+    shared.position_ms.store(ms, Ordering::Release);
 }
 
 fn stop(shared: &Shared) {
-    shared.playing.store(false, Ordering::Relaxed);
-    shared.finished.store(false, Ordering::Relaxed);
-    shared.pending_seek.store(0, Ordering::Relaxed);
-    shared.position_ms.store(0, Ordering::Relaxed);
+    shared.playing.store(false, Ordering::Release);
+    shared.finished.store(false, Ordering::Release);
+    shared.pending_seek.store(0, Ordering::Release);
+    shared.position_ms.store(0, Ordering::Release);
 }
 
 fn publish(shared: &Shared, error: EngineError) {
@@ -673,5 +727,47 @@ mod tests {
         let cursor = 12_345usize;
         let ms = ms_of(cursor, 48_000);
         assert!(ms_to_index(ms, 48_000).abs_diff(cursor) <= 48);
+    }
+
+    #[test]
+    fn fill_honors_playback_speed_and_i32_conversion() {
+        assert_eq!(f32_to_i32(1.0), i32::MAX);
+        assert_eq!(f32_to_i32(-1.0), -i32::MAX);
+        assert_eq!(f32_to_i32(f32::NAN), 0);
+
+        let samples: Vec<f32> = (0..100).map(|i| i as f32 / 100.0).collect();
+        let shared = Shared::new();
+        play(&shared, 0);
+        shared
+            .speed_bits
+            .store(2.0_f32.to_bits(), Ordering::Release);
+        let mut cursor = 0.0_f64;
+        let mut out = vec![0.0_f32; 50];
+        fill(&mut out, 1, &samples, &shared, 1_000, &mut cursor, |v| v);
+        assert!((out[0] - 0.0).abs() < 1e-6);
+        assert!((out[1] - 0.02).abs() < 1e-6);
+        assert!((out[25] - 0.50).abs() < 1e-6);
+        assert!(shared.finished.load(Ordering::Acquire));
+
+        let shared_slow = Shared::new();
+        play(&shared_slow, 0);
+        shared_slow
+            .speed_bits
+            .store(0.5_f32.to_bits(), Ordering::Release);
+        let mut cursor = 0.0_f64;
+        let mut out_slow = vec![0.0_f32; 4];
+        fill(
+            &mut out_slow,
+            1,
+            &samples,
+            &shared_slow,
+            1_000,
+            &mut cursor,
+            |v| v,
+        );
+        assert!((out_slow[0] - 0.0).abs() < 1e-6);
+        assert!((out_slow[1] - 0.005).abs() < 1e-6);
+        assert!((out_slow[2] - 0.01).abs() < 1e-6);
+        assert!(!shared_slow.finished.load(Ordering::Acquire));
     }
 }

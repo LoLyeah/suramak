@@ -593,7 +593,7 @@ pub fn stitch_seam(
                 continue;
             }
             let gap = right_run[0].start_ms - left_run[0].end_ms;
-            if !(gap.abs() < SINGLE_WORD_MAX_GAP_MS) {
+            if gap.abs() >= SINGLE_WORD_MAX_GAP_MS {
                 continue;
             }
         }

@@ -153,6 +153,24 @@ impl RollingRms {
         }
     }
 
+    /// Pushes `count` zero samples in O(min(count, window)), preventing
+    /// multi-million-iteration stalls when resuming after a long silence gap.
+    pub fn push_zeros(&mut self, count: usize) {
+        if count == 0 {
+            return;
+        }
+        if count >= self.window {
+            self.samples.fill(0.0);
+            self.next = 0;
+            self.filled = self.window;
+            self.sum_sq = 0.0;
+        } else {
+            for _ in 0..count {
+                self.push(0.0);
+            }
+        }
+    }
+
     /// RMS (0.0+; f32 samples in −1..=1 give 0..=1) over the window so far.
     /// An empty window reads 0.0.
     pub fn value(&self) -> f32 {

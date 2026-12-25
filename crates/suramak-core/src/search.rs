@@ -358,7 +358,12 @@ pub fn bracketed(snippet: &Snippet) -> String {
         return snippet.text.clone();
     };
     let end = start.saturating_add(len);
-    if start > snippet.text.len() || end > snippet.text.len() || start > end {
+    if start > snippet.text.len()
+        || end > snippet.text.len()
+        || start > end
+        || !snippet.text.is_char_boundary(start)
+        || !snippet.text.is_char_boundary(end)
+    {
         return snippet.text.clone();
     }
     let mut out = String::with_capacity(snippet.text.len() + 2);
@@ -803,5 +808,14 @@ mod tests {
             "the window is bounded: {} chars",
             inner.chars().count()
         );
+    }
+
+    #[test]
+    fn bracketed_handles_non_utf8_char_boundary_without_panicking() {
+        let s = Snippet {
+            text: "…café pagi…".to_string(),
+            highlight: Some((1, 4)),
+        };
+        assert_eq!(bracketed(&s), s.text);
     }
 }

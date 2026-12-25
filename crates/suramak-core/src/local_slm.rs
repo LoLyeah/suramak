@@ -335,7 +335,9 @@ pub fn install_slm_runtime_from_url_with_progress(
         return Err(err);
     }
 
-    let staging = parent.join(format!(".slm-runtime-staging-{}", std::process::id()));
+    static STAGING_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = STAGING_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let staging = parent.join(format!(".slm-runtime-staging-{}-{seq}", std::process::id()));
     let _ = std::fs::remove_dir_all(&staging);
     std::fs::create_dir_all(&staging)?;
 
@@ -357,15 +359,15 @@ pub fn install_slm_runtime_from_url_with_progress(
 
     // Atomic directory swap (backup old dir on Windows/Unix so a failed rename
     // never loses a working install).
-    let backup = parent.join(format!(".slm-runtime-old-{}", std::process::id()));
+    let backup = parent.join(format!(".slm-runtime-old-{}-{seq}", std::process::id()));
     let _ = std::fs::remove_dir_all(&backup);
     let had_existing = dest_dir.exists();
     if had_existing {
-        std::fs::rename(dest_dir, &backup)?;
+        crate::fs_util::rename_with_retry(dest_dir, &backup)?;
     }
-    if let Err(err) = std::fs::rename(&staging, dest_dir) {
+    if let Err(err) = crate::fs_util::rename_with_retry(&staging, dest_dir) {
         if had_existing {
-            let _ = std::fs::rename(&backup, dest_dir);
+            let _ = crate::fs_util::rename_with_retry(&backup, dest_dir);
         }
         let _ = std::fs::remove_dir_all(&staging);
         return Err(err.into());
@@ -675,14 +677,42 @@ pub fn check_ram_fit(model: &SlmModelInfo, host_ram_bytes: u64) -> Result<(), Su
 /// threads on 2 physical cores), so we use physical cores rather than
 /// hyperthreaded logical count when estimating threads.
 pub fn recommended_threads() -> usize {
-    let logical = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(2);
-    if logical >= 4 {
-        (logical / 2).max(1)
-    } else {
-        logical.max(1)
+    crate::cpu::recommended_inference_threads()
+}
+
+fn write_private_temp_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
     }
+    let mut file = opts.open(path)?;
+    file.write_all(bytes)
+}
+
+/// Removes orphaned `suramak-slm-sys-*.txt` / `suramak-slm-usr-*.txt` prompt files
+/// left behind by a hard-killed process.
+pub fn sweep_orphaned_slm_prompts(dir: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if (name.starts_with("suramak-slm-sys-") || name.starts_with("suramak-slm-usr-"))
+            && name.ends_with(".txt")
+            && std::fs::remove_file(entry.path()).is_ok()
+        {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 /// Parameters for one local SLM completion invocation.
@@ -805,11 +835,11 @@ impl SlmProcessExecutor for SubprocessSlmExecutor {
         let pid = std::process::id();
         let sys_path = std::env::temp_dir().join(format!("suramak-slm-sys-{pid}-{seq}.txt"));
         let usr_path = std::env::temp_dir().join(format!("suramak-slm-usr-{pid}-{seq}.txt"));
-        std::fs::write(&sys_path, invocation.system.as_bytes()).map_err(|err| {
+        write_private_temp_file(&sys_path, invocation.system.as_bytes()).map_err(|err| {
             SuramakError::Polish(format!("failed to write SLM system prompt file: {err}"))
         })?;
         let _sys_guard = TempPromptFile(sys_path.clone());
-        std::fs::write(&usr_path, invocation.user.as_bytes()).map_err(|err| {
+        write_private_temp_file(&usr_path, invocation.user.as_bytes()).map_err(|err| {
             SuramakError::Polish(format!("failed to write SLM prompt file: {err}"))
         })?;
         let _usr_guard = TempPromptFile(usr_path.clone());
@@ -853,21 +883,25 @@ impl SlmProcessExecutor for SubprocessSlmExecutor {
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
 
+        const MAX_SLM_PIPE_BYTES: u64 = 16 * 1024 * 1024;
+        const SLM_WALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
         let stdout_reader = std::thread::spawn(move || {
             let mut buf = Vec::new();
-            if let Some(mut pipe) = stdout_pipe {
-                let _ = pipe.read_to_end(&mut buf);
+            if let Some(pipe) = stdout_pipe {
+                let _ = pipe.take(MAX_SLM_PIPE_BYTES).read_to_end(&mut buf);
             }
             buf
         });
         let stderr_reader = std::thread::spawn(move || {
             let mut buf = Vec::new();
-            if let Some(mut pipe) = stderr_pipe {
-                let _ = pipe.read_to_end(&mut buf);
+            if let Some(pipe) = stderr_pipe {
+                let _ = pipe.take(MAX_SLM_PIPE_BYTES).read_to_end(&mut buf);
             }
             buf
         });
 
+        let started_at = std::time::Instant::now();
         let mut guard = ChildGuard::new(child);
         let status = loop {
             if cancel() {
@@ -875,6 +909,15 @@ impl SlmProcessExecutor for SubprocessSlmExecutor {
                 let _ = stdout_reader.join();
                 let _ = stderr_reader.join();
                 return Err(SuramakError::Cancelled);
+            }
+            if started_at.elapsed() >= SLM_WALL_TIMEOUT {
+                guard.kill_and_reap();
+                let _ = stdout_reader.join();
+                let _ = stderr_reader.join();
+                return Err(SuramakError::Polish(
+                    "local SLM timed out after 300s — try a smaller model or shorter transcript"
+                        .to_string(),
+                ));
             }
             match guard.try_wait() {
                 Ok(Some(status)) => {

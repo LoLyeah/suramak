@@ -44,6 +44,10 @@ pub const MANIFEST_ENTRY: &str = "manifest.json";
 pub const DB_ENTRY: &str = "suramak.db";
 /// Settings filename inside the ZIP archive.
 pub const SETTINGS_ENTRY: &str = "settings.toml";
+/// Maximum `manifest.json` size allowed inside a backup archive (4 MiB).
+const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
+/// Maximum single extracted archive entry size (8 GiB zip-bomb ceiling).
+const MAX_ENTRY_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
 /// One verified file entry listed inside `manifest.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -211,10 +215,7 @@ pub fn create_backup(
         }
     };
 
-    if archive_path.exists() && options.overwrite {
-        let _ = std::fs::remove_file(archive_path);
-    }
-    fs_util::rename_with_retry(&part_path, archive_path)?;
+    replace_file_with_backup(&part_path, archive_path)?;
     let archive_bytes = std::fs::metadata(archive_path)?.len();
 
     Ok(BackupSummary {
@@ -258,15 +259,24 @@ pub fn restore_backup(
     let mut archive = ZipArchive::new(file)
         .map_err(|err| SuramakError::Backup(format!("invalid backup archive: {err}")))?;
 
-    // Full manifest + SHA-256 + path-traversal validation before any disk write.
-    let manifest = validate_and_read_manifest(&mut archive)?;
+    // Read and validate manifest schema & paths first (without double-reading
+    // every entry — streaming SHA-256 + bounded extraction verifies each entry
+    // in a single pass below before touching any live file).
+    let manifest = read_and_validate_manifest_header(&mut archive)?;
 
-    let stage_dir = std::env::temp_dir().join(format!("suramak-restore-stage-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(data_dir)?;
+    let stage_dir = data_dir.join(format!(".restore-staging-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&stage_dir)?;
     let _stage_cleanup = TempDirGuard(stage_dir.clone());
 
-    // Extract every manifest-verified entry into the staging dir first.
+    // Single-pass bounded extract + size + SHA-256 verification into staging.
     for entry in &manifest.entries {
+        if entry.bytes > MAX_ENTRY_BYTES {
+            return Err(SuramakError::Backup(format!(
+                "archive entry {} exceeds maximum size limit ({} bytes)",
+                entry.path, entry.bytes
+            )));
+        }
         let mut zf = archive.by_name(&entry.path).map_err(|err| {
             SuramakError::Backup(format!("missing archive entry {}: {err}", entry.path))
         })?;
@@ -275,7 +285,8 @@ pub fn restore_backup(
             std::fs::create_dir_all(parent)?;
         }
         let mut out = File::create(&dest)?;
-        let (bytes, sha) = stream_and_hash(&mut zf, &mut out)?;
+        let mut limited = zf.by_ref().take(entry.bytes.saturating_add(1));
+        let (bytes, sha) = stream_and_hash(&mut limited, &mut out)?;
         out.flush()?;
         if bytes != entry.bytes {
             return Err(SuramakError::Backup(format!(
@@ -291,32 +302,35 @@ pub fn restore_backup(
         }
     }
 
-    std::fs::create_dir_all(data_dir)?;
-
-    // 1. Database first: `Store::restore_from` checks `PRAGMA integrity_check`,
-    //    schema compatibility, cleans stale `-wal`/`-shm`, and atomically swaps.
-    let staged_db = stage_dir.join(DB_ENTRY);
-    Store::restore_from(&staged_db, &target_db)?;
-
-    // 2. Settings (optional): validate TOML before atomically replacing.
-    let mut restored_settings = false;
+    // 1. Validate settings.toml BEFORE touching the target database so a bad
+    //    settings file fails cleanly without altering `data_dir`.
     let staged_settings = stage_dir.join(SETTINGS_ENTRY);
-    if staged_settings.is_file() {
+    let validated_settings_raw = if staged_settings.is_file() {
         let raw = std::fs::read_to_string(&staged_settings)?;
         let _: crate::settings::Settings = toml::from_str(&raw).map_err(|err| {
             SuramakError::Backup(format!("backup settings.toml is invalid: {err}"))
         })?;
+        Some(raw)
+    } else {
+        None
+    };
+
+    // 2. Database first: `Store::restore_from` checks `PRAGMA integrity_check`,
+    //    schema compatibility, cleans stale `-wal`/`-shm`, and atomically swaps.
+    let staged_db = stage_dir.join(DB_ENTRY);
+    Store::restore_from(&staged_db, &target_db)?;
+
+    // 3. Settings (optional): atomic swap with sibling backup + rollback.
+    let mut restored_settings = false;
+    if let Some(raw) = validated_settings_raw {
         let target_settings = data_dir.join(SETTINGS_ENTRY);
         let tmp_settings = temp_sibling_path(&target_settings, "restore-tmp");
         std::fs::write(&tmp_settings, raw.as_bytes())?;
-        if target_settings.exists() {
-            let _ = std::fs::remove_file(&target_settings);
-        }
-        fs_util::rename_with_retry(&tmp_settings, &target_settings)?;
+        replace_file_with_backup(&tmp_settings, &target_settings)?;
         restored_settings = true;
     }
 
-    // 3. Audio files (optional): copy verified files into `recordings/` & `audio/`.
+    // 4. Audio files (optional): same-filesystem atomic swap into `recordings/` & `audio/`.
     let mut restored_audio_files = 0usize;
     for entry in &manifest.entries {
         if entry.path.starts_with("recordings/") || entry.path.starts_with("audio/") {
@@ -326,20 +340,16 @@ pub fn restore_backup(
             if let Some(parent) = dst.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            let tmp = temp_sibling_path(&dst, "restore-tmp");
-            std::fs::copy(&src, &tmp)?;
-            if dst.exists() {
-                let _ = std::fs::remove_file(&dst);
-            }
-            fs_util::rename_with_retry(&tmp, &dst)?;
+            replace_file_with_backup(&src, &dst)?;
             restored_audio_files += 1;
         }
     }
 
-    // 4. Open the restored store to run any forward schema migrations and verify
-    //    readability + FTS5 health.
+    // 5. Open the restored store to run forward migrations, remap cross-machine
+    //    audio paths into `data_dir`, and verify readability + FTS5 health.
     let store = Store::open(&target_db)?;
-    let transcript_count = store.list_transcripts()?.len();
+    let _ = store.remap_audio_paths(data_dir);
+    let transcript_count = store.transcript_count()?;
     drop(store);
 
     Ok(RestoreSummary {
@@ -351,16 +361,51 @@ pub fn restore_backup(
     })
 }
 
-fn validate_and_read_manifest<R: Read + io::Seek>(
+/// Atomically replaces `dst` with `src`, moving any existing `dst` to a sibling
+/// `.bak` first and rolling it back if the swap fails (zero data-loss window).
+fn replace_file_with_backup(src: &Path, dst: &Path) -> Result<(), SuramakError> {
+    let backup = if dst.exists() {
+        let bak = temp_sibling_path(dst, "bak");
+        fs_util::rename_with_retry(dst, &bak)?;
+        Some(bak)
+    } else {
+        None
+    };
+    match fs_util::rename_with_retry(src, dst) {
+        Ok(()) => {
+            if let Some(bak) = backup {
+                let _ = std::fs::remove_file(bak);
+            }
+            Ok(())
+        }
+        Err(err) => {
+            if let Some(bak) = backup {
+                let _ = fs_util::rename_with_retry(&bak, dst);
+            }
+            Err(err.into())
+        }
+    }
+}
+
+fn read_and_validate_manifest_header<R: Read + io::Seek>(
     archive: &mut ZipArchive<R>,
 ) -> Result<BackupManifest, SuramakError> {
     let manifest: BackupManifest = {
         let mut mf = archive
             .by_name(MANIFEST_ENTRY)
             .map_err(|_| SuramakError::Backup(format!("archive is missing {MANIFEST_ENTRY}")))?;
-        let mut raw = String::new();
-        mf.read_to_string(&mut raw)
+        let mut raw_bytes = Vec::new();
+        mf.by_ref()
+            .take(MAX_MANIFEST_BYTES.saturating_add(1))
+            .read_to_end(&mut raw_bytes)
             .map_err(|err| SuramakError::Backup(format!("cannot read {MANIFEST_ENTRY}: {err}")))?;
+        if (raw_bytes.len() as u64) > MAX_MANIFEST_BYTES {
+            return Err(SuramakError::Backup(format!(
+                "{MANIFEST_ENTRY} exceeds maximum size of {MAX_MANIFEST_BYTES} bytes"
+            )));
+        }
+        let raw = String::from_utf8(raw_bytes)
+            .map_err(|err| SuramakError::Backup(format!("malformed {MANIFEST_ENTRY}: {err}")))?;
         serde_json::from_str(&raw)
             .map_err(|err| SuramakError::Backup(format!("malformed {MANIFEST_ENTRY}: {err}")))?
     };
@@ -397,14 +442,37 @@ fn validate_and_read_manifest<R: Read + io::Seek>(
         if entry.path == DB_ENTRY {
             has_db = true;
         }
+    }
+
+    if !has_db {
+        return Err(SuramakError::Backup(format!(
+            "backup manifest does not include {DB_ENTRY}"
+        )));
+    }
+
+    Ok(manifest)
+}
+
+fn validate_and_read_manifest<R: Read + io::Seek>(
+    archive: &mut ZipArchive<R>,
+) -> Result<BackupManifest, SuramakError> {
+    let manifest = read_and_validate_manifest_header(archive)?;
+    for entry in &manifest.entries {
+        if entry.bytes > MAX_ENTRY_BYTES {
+            return Err(SuramakError::Backup(format!(
+                "archive entry {} exceeds maximum size limit ({} bytes)",
+                entry.path, entry.bytes
+            )));
+        }
         let mut zf = archive.by_name(&entry.path).map_err(|_| {
             SuramakError::Backup(format!(
                 "manifest lists {} but the archive does not contain it",
                 entry.path
             ))
         })?;
+        let mut limited = zf.by_ref().take(entry.bytes.saturating_add(1));
         let mut sink = io::sink();
-        let (bytes, sha) = stream_and_hash(&mut zf, &mut sink)?;
+        let (bytes, sha) = stream_and_hash(&mut limited, &mut sink)?;
         if bytes != entry.bytes {
             return Err(SuramakError::Backup(format!(
                 "entry {} size mismatch: manifest says {}, archive has {bytes}",
@@ -417,12 +485,6 @@ fn validate_and_read_manifest<R: Read + io::Seek>(
                 actual: sha,
             });
         }
-    }
-
-    if !has_db {
-        return Err(SuramakError::Backup(format!(
-            "backup manifest does not include {DB_ENTRY}"
-        )));
     }
 
     Ok(manifest)
@@ -775,5 +837,107 @@ mod tests {
         let err = restore_backup(&archive, src.path(), RestoreOptions::default())
             .expect_err("must refuse replacing existing library without force");
         assert!(err.to_string().contains("already exists"), "{err}");
+    }
+
+    #[test]
+    fn restore_rejects_entry_exceeding_declared_size_and_remaps_audio_paths() {
+        // 1. Zip-bomb / mismatched-size guard: declared bytes=4, actual entry has 16 bytes.
+        let dir = tempfile::tempdir().unwrap();
+        let bad_zip = dir.path().join("oversized.suramak-backup");
+        {
+            let file = File::create(&bad_zip).unwrap();
+            let mut zip = ZipWriter::new(file);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            let payload = b"0123456789abcdef";
+            let sha = format!("{:x}", Sha256::digest(payload));
+            let manifest = BackupManifest {
+                format: BACKUP_FORMAT.to_string(),
+                version: BACKUP_FORMAT_VERSION,
+                app_version: "0.12.1".to_string(),
+                schema_version: SCHEMA_VERSION,
+                created_at: Utc::now(),
+                include_audio: false,
+                transcript_count: 0,
+                entries: vec![BackupEntry {
+                    path: DB_ENTRY.to_string(),
+                    bytes: 4,
+                    sha256: sha,
+                }],
+            };
+            zip.start_file(MANIFEST_ENTRY, opts).unwrap();
+            zip.write_all(&serde_json::to_vec(&manifest).unwrap())
+                .unwrap();
+            zip.start_file(DB_ENTRY, opts).unwrap();
+            zip.write_all(payload).unwrap();
+            zip.finish().unwrap();
+        }
+        let target = tempfile::tempdir().unwrap();
+        let err = restore_backup(
+            &bad_zip,
+            target.path(),
+            RestoreOptions {
+                overwrite_existing: true,
+            },
+        )
+        .expect_err("oversized zip entry must be rejected");
+        assert!(
+            err.to_string().contains("exceeds declared size")
+                || err.to_string().contains("size mismatch"),
+            "{err}"
+        );
+
+        // 2. Cross-machine audio path remapping on restore.
+        let src = tempfile::tempdir().unwrap();
+        let rec_dir = src.path().join("recordings");
+        std::fs::create_dir_all(&rec_dir).unwrap();
+        let rec_file = rec_dir.join("meeting-remap.wav");
+        std::fs::write(&rec_file, b"RIFF0000WAVE").unwrap();
+        let store = Store::open(&src.path().join("suramak.db")).unwrap();
+        let t = Transcript::new(
+            "Remap".to_string(),
+            Source::File {
+                name: "meeting-remap.wav".to_string(),
+            },
+            "tiny".to_string(),
+            Some("en".to_string()),
+            Some(rec_file.clone()),
+            vec![Segment {
+                idx: 0,
+                start_ms: 0,
+                end_ms: 1_000,
+                text: "hello".to_string(),
+            }],
+        );
+        store.insert_transcript(&t).unwrap();
+        drop(store);
+
+        let archive = dir.path().join("portable.suramak-backup");
+        create_backup(
+            src.path(),
+            &archive,
+            BackupOptions {
+                include_audio: true,
+                overwrite: true,
+            },
+        )
+        .unwrap();
+
+        let dst = tempfile::tempdir().unwrap();
+        restore_backup(
+            &archive,
+            dst.path(),
+            RestoreOptions {
+                overwrite_existing: true,
+            },
+        )
+        .unwrap();
+        let restored = Store::open(&dst.path().join("suramak.db"))
+            .unwrap()
+            .get_transcript(t.id)
+            .unwrap();
+        assert_eq!(
+            restored.audio_path,
+            Some(dst.path().join("recordings").join("meeting-remap.wav"))
+        );
     }
 }

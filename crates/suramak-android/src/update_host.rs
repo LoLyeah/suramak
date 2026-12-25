@@ -128,6 +128,11 @@ impl AndroidUpdateHost {
         latest
     }
 
+    /// Whether a background release check is currently running.
+    pub fn is_in_flight(&self) -> bool {
+        self.in_flight.load(Ordering::Acquire)
+    }
+
     fn spawn_check(&mut self, manual: bool, checked_unix: i64) -> bool {
         if self
             .in_flight

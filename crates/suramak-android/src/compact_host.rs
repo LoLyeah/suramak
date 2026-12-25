@@ -131,8 +131,7 @@ impl CompactHost {
         };
         Store::open(&inner.dirs.db_path)
             .ok()
-            .and_then(|store| store.list_transcripts().ok())
-            .map(|items| items.len())
+            .and_then(|store| store.transcript_count().ok())
             .unwrap_or(0)
     }
 
@@ -143,8 +142,7 @@ impl CompactHost {
         };
         Store::open(&inner.dirs.db_path)
             .ok()
-            .and_then(|store| store.list_pending_recordings().ok())
-            .map(|items| items.len())
+            .and_then(|store| store.pending_recording_count().ok())
             .unwrap_or(0)
     }
 
@@ -173,6 +171,14 @@ impl CompactHost {
                 inner.app.set_update_status(status);
             }
         }
+    }
+
+    /// Whether a background release check is currently running.
+    pub fn is_checking_updates(&self) -> bool {
+        self.inner
+            .lock()
+            .map(|inner| inner.updates.is_in_flight())
+            .unwrap_or(false)
     }
 
     /// Runs one JSON command. Never panics on bad input.
@@ -628,6 +634,7 @@ impl Inner {
             }
         }
         self.app.on_saved();
+        crate::bump_library_generation();
         self.snapshot()
     }
 
@@ -940,6 +947,7 @@ impl Inner {
                     for part in rec.parts {
                         let _ = std::fs::remove_file(part.path);
                     }
+                    crate::bump_library_generation();
                     self.reload_library();
                     self.snapshot()
                 }

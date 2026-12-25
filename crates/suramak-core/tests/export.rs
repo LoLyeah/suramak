@@ -29,6 +29,7 @@ fn fixed_transcript() -> Transcript {
         },
         model: "turbo-q5-0".to_string(),
         language: Some("id".to_string()),
+        detected_language: None,
         audio_path: None,
         segments: vec![
             Segment {
@@ -194,6 +195,7 @@ fn transcript_with(cues: &[(i64, i64, &str)]) -> Transcript {
         },
         model: "turbo-q5-0".to_string(),
         language: Some("id".to_string()),
+        detected_language: None,
         audio_path: None,
         segments: cues
             .iter()
@@ -801,4 +803,22 @@ fn a_session_export_has_part_dividers_and_keeps_part_export_byte_identical() {
                     [00:00:00.000 → 00:00:02.400] Part one starts.\n\n";
     assert_eq!(per_part, expected);
     assert!(!per_part.contains("## Part 1 —"));
+}
+
+#[test]
+fn srt_and_vtt_collapse_blank_lines_and_escape_cue_markers() {
+    let t = transcript_with(&[(0, 2_000, "A --> B\n\nSecond <tag> & line")]);
+    let srt = to_srt(&t).unwrap();
+    // Blank line inside cue body must be collapsed so the cue is not split,
+    // and `-->` inside body text must not look like a timestamp separator.
+    assert!(!srt.contains("A --> B"), "raw arrow in SRT cue body: {srt}");
+    let srt_body_lines: Vec<&str> = srt.lines().skip(2).take_while(|l| !l.is_empty()).collect();
+    assert_eq!(srt_body_lines.len(), 2, "collapsed cue body lines: {srt}");
+
+    let vtt = to_vtt(&t).unwrap();
+    assert!(!vtt.contains("A --> B"), "raw arrow in VTT cue body: {vtt}");
+    assert!(
+        vtt.contains("&lt;tag&gt;") && vtt.contains("&amp;"),
+        "HTML entities must be escaped in VTT body: {vtt}"
+    );
 }

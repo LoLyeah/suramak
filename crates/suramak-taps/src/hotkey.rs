@@ -246,16 +246,19 @@ pub fn hotkey_runtime_supported() -> bool {
     match HotkeyPlatform::current() {
         HotkeyPlatform::MacOs | HotkeyPlatform::Windows => true,
         HotkeyPlatform::Linux => {
-            #[cfg(target_os = "linux")]
-            {
-                platform::detect_linux_session() != LinuxHotkeySession::Unsupported
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                let display = std::env::var("DISPLAY").ok();
-                let wayland = std::env::var("WAYLAND_DISPLAY").ok();
-                detect_x11_session(display.as_deref(), wayland.as_deref())
-            }
+            static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *CACHED.get_or_init(|| {
+                #[cfg(target_os = "linux")]
+                {
+                    platform::detect_linux_session() != LinuxHotkeySession::Unsupported
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let display = std::env::var("DISPLAY").ok();
+                    let wayland = std::env::var("WAYLAND_DISPLAY").ok();
+                    detect_x11_session(display.as_deref(), wayland.as_deref())
+                }
+            })
         }
     }
 }
@@ -1387,7 +1390,7 @@ mod platform {
     use std::collections::HashMap;
     use std::panic::{catch_unwind, AssertUnwindSafe};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
     use std::thread::{self, JoinHandle};
 
     use x11rb::connection::Connection;
@@ -1480,8 +1483,7 @@ mod platform {
     }
 
     struct ActivePortalSession {
-        conn: Option<zbus::blocking::Connection>,
-        session_handle: String,
+        conn: Arc<Mutex<Option<(zbus::blocking::Connection, Option<String>)>>>,
         stop: Arc<AtomicBool>,
         join: Option<JoinHandle<()>>,
     }
@@ -1489,16 +1491,20 @@ mod platform {
     impl ActivePortalSession {
         fn teardown(&mut self) {
             self.stop.store(true, Ordering::SeqCst);
-            if let Some(conn) = self.conn.take() {
-                if let Ok(session_proxy) = zbus::blocking::Proxy::new(
-                    &conn,
-                    PORTAL_DEST,
-                    self.session_handle.as_str(),
-                    SESSION_IFACE,
-                ) {
-                    let _: Result<(), _> = session_proxy.call("Close", &());
+            if let Ok(mut guard) = self.conn.lock() {
+                if let Some((conn, session_handle)) = guard.take() {
+                    if let Some(handle) = session_handle {
+                        if let Ok(session_proxy) = zbus::blocking::Proxy::new(
+                            &conn,
+                            PORTAL_DEST,
+                            handle.as_str(),
+                            SESSION_IFACE,
+                        ) {
+                            let _: Result<(), _> = session_proxy.call("Close", &());
+                        }
+                    }
+                    let _ = conn.close();
                 }
-                let _ = conn.close();
             }
             if let Some(join) = self.join.take() {
                 let _ = join.join();
@@ -1629,97 +1635,115 @@ mod platform {
             call: "Connection::session",
             detail: err.to_string(),
         })?;
-        let portal = zbus::blocking::Proxy::new(&conn, PORTAL_DEST, PORTAL_PATH, PORTAL_IFACE)
+        // Run CreateSession + BindShortcuts + Activated listener entirely on the
+        // background worker thread so a Wayland compositor permission prompt
+        // never blocks the GUI main thread.
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let shared_conn: Arc<Mutex<Option<(zbus::blocking::Connection, Option<String>)>>> =
+            Arc::new(Mutex::new(Some((conn.clone(), None))));
+        let thread_conn = Arc::clone(&shared_conn);
+
+        let join = thread::Builder::new()
+            .name("suramak-hotkey-wayland".to_string())
+            .spawn(move || {
+                run_wayland_portal_worker(conn, chord, handler, thread_stop, thread_conn);
+            })
             .map_err(|err| HotkeyError::Portal {
-                call: "Proxy::new",
+                call: "thread::spawn",
                 detail: err.to_string(),
             })?;
+
+        Ok(ActivePortalSession {
+            conn: shared_conn,
+            stop,
+            join: Some(join),
+        })
+    }
+
+    fn run_wayland_portal_worker(
+        conn: zbus::blocking::Connection,
+        chord: HotkeyChord,
+        handler: HotkeyHandler,
+        stop: Arc<AtomicBool>,
+        shared_conn: Arc<Mutex<Option<(zbus::blocking::Connection, Option<String>)>>>,
+    ) {
+        let Ok(portal) = zbus::blocking::Proxy::new(&conn, PORTAL_DEST, PORTAL_PATH, PORTAL_IFACE)
+        else {
+            return;
+        };
 
         let pid = std::process::id();
         let seq = PORTAL_TOKEN_SEQ.fetch_add(1, Ordering::Relaxed);
         let create_token = format!("suramak_create_{pid}_{seq}");
         let session_token = format!("suramak_session_{pid}_{seq}");
-        let create_req_path = portal_request_path(&conn, &create_token)?;
+        let Ok(create_req_path) = portal_request_path(&conn, &create_token) else {
+            return;
+        };
 
-        // Subscribe to CreateSession Response before invoking the method.
-        let create_req =
+        let Ok(create_req) =
             zbus::blocking::Proxy::new(&conn, PORTAL_DEST, create_req_path.as_str(), REQUEST_IFACE)
-                .map_err(|err| HotkeyError::Portal {
-                    call: "Request proxy (CreateSession)",
-                    detail: err.to_string(),
-                })?;
-        let mut create_responses =
-            create_req
-                .receive_signal("Response")
-                .map_err(|err| HotkeyError::Portal {
-                    call: "receive_signal(CreateSession.Response)",
-                    detail: err.to_string(),
-                })?;
+        else {
+            return;
+        };
+        let Ok(mut create_responses) = create_req.receive_signal("Response") else {
+            return;
+        };
 
         let mut create_opts: HashMap<&str, Value<'_>> = HashMap::new();
         create_opts.insert("handle_token", Value::from(create_token.as_str()));
         create_opts.insert("session_handle_token", Value::from(session_token.as_str()));
 
-        let _: OwnedObjectPath = portal
-            .call("CreateSession", &(create_opts,))
-            .map_err(|err| HotkeyError::Portal {
-                call: "CreateSession",
-                detail: err.to_string(),
-            })?;
-
-        let create_msg = create_responses.next().ok_or_else(|| HotkeyError::Portal {
-            call: "CreateSession.Response",
-            detail: "portal closed before replying to CreateSession".to_string(),
-        })?;
-        let (code, results): (u32, HashMap<String, OwnedValue>) =
-            create_msg
-                .body()
-                .deserialize()
-                .map_err(|err| HotkeyError::Portal {
-                    call: "CreateSession.Response.deserialize",
-                    detail: err.to_string(),
-                })?;
-        if code != 0 {
-            return Err(HotkeyError::Portal {
-                call: "CreateSession",
-                detail: format!("portal refused session (response code {code})"),
-            });
+        if portal
+            .call::<_, _, OwnedObjectPath>("CreateSession", &(create_opts,))
+            .is_err()
+        {
+            return;
         }
-        let session_handle =
-            extract_session_handle(&results).ok_or_else(|| HotkeyError::Portal {
-                call: "CreateSession",
-                detail: "portal reply omitted session_handle".to_string(),
-            })?;
-        let session_obj_path =
-            ObjectPath::try_from(session_handle.as_str()).map_err(|err| HotkeyError::Portal {
-                call: "session_handle",
-                detail: err.to_string(),
-            })?;
 
-        // Subscribe to Activated before binding shortcuts so early presses are not missed.
-        let mut activated =
-            portal
-                .receive_signal("Activated")
-                .map_err(|err| HotkeyError::Portal {
-                    call: "receive_signal(Activated)",
-                    detail: err.to_string(),
-                })?;
+        let Some(create_msg) = create_responses.next() else {
+            return;
+        };
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        let Ok((code, results)) = create_msg
+            .body()
+            .deserialize::<(u32, HashMap<String, OwnedValue>)>()
+        else {
+            return;
+        };
+        if code != 0 {
+            return;
+        }
+        let Some(session_handle) = extract_session_handle(&results) else {
+            return;
+        };
+        if let Ok(mut guard) = shared_conn.lock() {
+            if let Some((_, ref mut slot)) = guard.as_mut() {
+                *slot = Some(session_handle.clone());
+            }
+        }
+        let Ok(session_obj_path) = ObjectPath::try_from(session_handle.as_str()) else {
+            return;
+        };
+
+        let Ok(mut activated) = portal.receive_signal("Activated") else {
+            return;
+        };
 
         let bind_token = format!("suramak_bind_{pid}_{seq}");
-        let bind_req_path = portal_request_path(&conn, &bind_token)?;
-        let bind_req =
+        let Ok(bind_req_path) = portal_request_path(&conn, &bind_token) else {
+            return;
+        };
+        let Ok(bind_req) =
             zbus::blocking::Proxy::new(&conn, PORTAL_DEST, bind_req_path.as_str(), REQUEST_IFACE)
-                .map_err(|err| HotkeyError::Portal {
-                call: "Request proxy (BindShortcuts)",
-                detail: err.to_string(),
-            })?;
-        let mut bind_responses =
-            bind_req
-                .receive_signal("Response")
-                .map_err(|err| HotkeyError::Portal {
-                    call: "receive_signal(BindShortcuts.Response)",
-                    detail: err.to_string(),
-                })?;
+        else {
+            return;
+        };
+        let Ok(mut bind_responses) = bind_req.receive_signal("Response") else {
+            return;
+        };
 
         let trigger = xdg_portal_trigger(chord);
         let mut shortcut_opts: HashMap<&str, Value<'_>> = HashMap::new();
@@ -1729,27 +1753,28 @@ mod platform {
         let mut bind_opts: HashMap<&str, Value<'_>> = HashMap::new();
         bind_opts.insert("handle_token", Value::from(bind_token.as_str()));
 
-        let _: OwnedObjectPath = portal
-            .call(
+        if portal
+            .call::<_, _, OwnedObjectPath>(
                 "BindShortcuts",
                 &(session_obj_path, shortcuts, "", bind_opts),
             )
-            .map_err(|err| HotkeyError::Portal {
-                call: "BindShortcuts",
-                detail: err.to_string(),
-            })?;
+            .is_err()
+        {
+            return;
+        }
 
-        let bind_msg = bind_responses.next().ok_or_else(|| HotkeyError::Portal {
-            call: "BindShortcuts.Response",
-            detail: "portal closed before replying to BindShortcuts".to_string(),
-        })?;
-        let (bind_code, _): (u32, HashMap<String, OwnedValue>) = bind_msg
+        let Some(bind_msg) = bind_responses.next() else {
+            return;
+        };
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        let Ok((bind_code, _)) = bind_msg
             .body()
-            .deserialize()
-            .map_err(|err| HotkeyError::Portal {
-                call: "BindShortcuts.Response.deserialize",
-                detail: err.to_string(),
-            })?;
+            .deserialize::<(u32, HashMap<String, OwnedValue>)>()
+        else {
+            return;
+        };
         if bind_code != 0 {
             if let Ok(session_proxy) = zbus::blocking::Proxy::new(
                 &conn,
@@ -1759,49 +1784,22 @@ mod platform {
             ) {
                 let _: Result<(), _> = session_proxy.call("Close", &());
             }
-            let detail = if bind_code == 1 {
-                "user denied or cancelled the desktop shortcut permission prompt".to_string()
-            } else {
-                format!("portal rejected shortcut binding (response code {bind_code})")
-            };
-            return Err(HotkeyError::Portal {
-                call: "BindShortcuts",
-                detail,
-            });
+            return;
         }
 
-        let stop = Arc::new(AtomicBool::new(false));
-        let thread_stop = Arc::clone(&stop);
-        let expected_session = session_handle.clone();
-        let join = thread::Builder::new()
-            .name("suramak-hotkey-wayland".to_string())
-            .spawn(move || {
-                for msg in activated.by_ref() {
-                    if thread_stop.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    if let Ok((sig_session, shortcut_id, _timestamp, _options)) = msg
-                        .body()
-                        .deserialize::<(OwnedObjectPath, String, u64, HashMap<String, OwnedValue>)>(
-                        )
-                    {
-                        if sig_session.as_str() == expected_session && shortcut_id == SHORTCUT_ID {
-                            let _ = catch_unwind(AssertUnwindSafe(|| handler()));
-                        }
-                    }
+        for msg in activated.by_ref() {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            if let Ok((sig_session, shortcut_id, _timestamp, _options)) =
+                msg.body()
+                    .deserialize::<(OwnedObjectPath, String, u64, HashMap<String, OwnedValue>)>()
+            {
+                if sig_session.as_str() == session_handle && shortcut_id == SHORTCUT_ID {
+                    let _ = catch_unwind(AssertUnwindSafe(|| handler()));
                 }
-            })
-            .map_err(|err| HotkeyError::Portal {
-                call: "thread::spawn",
-                detail: err.to_string(),
-            })?;
-
-        Ok(ActivePortalSession {
-            conn: Some(conn),
-            session_handle,
-            stop,
-            join: Some(join),
-        })
+            }
+        }
     }
 
     fn register_x11(

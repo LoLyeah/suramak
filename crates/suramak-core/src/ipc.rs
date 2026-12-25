@@ -37,6 +37,12 @@ const IO_TIMEOUT: Duration = Duration::from_secs(5);
 /// Maximum accepted NDJSON line size (16 MiB — covers large returned transcripts).
 const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
 
+/// Maximum number of completed/failed/cancelled IPC statuses retained in memory.
+const MAX_TERMINAL_STATUSES: usize = 32;
+
+/// Accept poll interval so `IpcServer::shutdown()` finishes well under 250 ms.
+const ACCEPT_POLL: Duration = Duration::from_millis(50);
+
 /// On-disk endpoint descriptor written to `<data_dir>/ipc.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IpcEndpoint {
@@ -263,6 +269,7 @@ impl IpcServer {
         wake: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Result<Self, SuramakError> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
+        let _ = listener.set_nonblocking(true);
         let port = listener.local_addr()?.port();
         let endpoint = IpcEndpoint {
             port,
@@ -319,15 +326,24 @@ impl IpcServer {
     /// Replaces the stored status snapshot for `status.job_id`.
     pub fn update_status(&self, status: IpcJobStatus) {
         if let Ok(mut guard) = self.statuses.lock() {
+            let terminal = status.state.is_terminal();
             guard.insert(status.job_id.clone(), status);
+            if terminal {
+                prune_terminal_statuses(&mut guard);
+            }
         }
     }
 
     /// Updates an existing job status in place (no-op if `job_id` is unknown).
     pub fn mutate_status(&self, job_id: &str, f: impl FnOnce(&mut IpcJobStatus)) {
         if let Ok(mut guard) = self.statuses.lock() {
+            let mut became_terminal = false;
             if let Some(entry) = guard.get_mut(job_id) {
                 f(entry);
+                became_terminal = entry.state.is_terminal();
+            }
+            if became_terminal {
+                prune_terminal_statuses(&mut guard);
             }
         }
     }
@@ -351,6 +367,22 @@ impl Drop for IpcServer {
     }
 }
 
+fn prune_terminal_statuses(statuses: &mut HashMap<String, IpcJobStatus>) {
+    let mut terminal_ids: Vec<String> = statuses
+        .iter()
+        .filter(|(_, status)| status.state.is_terminal())
+        .map(|(id, _)| id.clone())
+        .collect();
+    if terminal_ids.len() <= MAX_TERMINAL_STATUSES {
+        return;
+    }
+    terminal_ids.sort();
+    let drop_count = terminal_ids.len() - MAX_TERMINAL_STATUSES;
+    for id in terminal_ids.into_iter().take(drop_count) {
+        statuses.remove(&id);
+    }
+}
+
 fn serve_loop(
     listener: TcpListener,
     expected_token: &str,
@@ -360,20 +392,52 @@ fn serve_loop(
     stop: &Arc<AtomicBool>,
     wake: Option<&(dyn Fn() + Send + Sync)>,
 ) {
-    for incoming in listener.incoming() {
+    let expected_token = Arc::<str>::from(expected_token);
+    loop {
         if stop.load(Ordering::SeqCst) {
             break;
         }
-        let Ok(mut stream) = incoming else {
-            continue;
-        };
-        if stop.load(Ordering::SeqCst) {
-            break;
+        match listener.accept() {
+            Ok((mut stream, _)) => {
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
+                let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+                // Handle each client on a short-lived worker thread so an idle
+                // or slow peer can never stall `OpenFiles` or `IpcServer::shutdown()`.
+                let token = Arc::clone(&expected_token);
+                let tx = cmd_tx.clone();
+                let st = Arc::clone(statuses);
+                let wake_cb = wake.map(|_| ());
+                if wake_cb.is_none() {
+                    let _ = thread::Builder::new()
+                        .name("suramak-ipc-conn".to_string())
+                        .spawn(move || {
+                            let response = handle_connection(&stream, &token, pid, &tx, &st, None);
+                            let _ = write_json_line(&mut stream, &response);
+                        });
+                } else {
+                    // When a wake callback is present, use a short bounded read
+                    // timeout so shutdown still finishes within ~250 ms.
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+                    let response =
+                        handle_connection(&stream, &expected_token, pid, cmd_tx, statuses, wake);
+                    let _ = write_json_line(&mut stream, &response);
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(ACCEPT_POLL);
+            }
+            Err(_) => {
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                thread::sleep(ACCEPT_POLL);
+            }
         }
-        let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
-        let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
-        let response = handle_connection(&stream, expected_token, pid, cmd_tx, statuses, wake);
-        let _ = write_json_line(&mut stream, &response);
     }
 }
 
@@ -897,6 +961,52 @@ mod tests {
         assert_eq!(
             collected[0].file_name().and_then(|s| s.to_str()),
             Some("voice.opus")
+        );
+    }
+
+    #[test]
+    fn shutdown_returns_quickly_with_idle_open_client_socket() {
+        let (dir, ipc_path) = temp_ipc_path("idle-shutdown");
+        let mut server = IpcServer::bind(ipc_path.clone()).expect("bind ipc");
+        let endpoint = read_endpoint_file(&ipc_path).expect("endpoint");
+        // Hold a connected TCP socket open without sending any bytes.
+        let _idle_socket = std::net::TcpStream::connect(("127.0.0.1", endpoint.port))
+            .expect("connect idle socket");
+
+        let started = std::time::Instant::now();
+        server.shutdown();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "shutdown should not block on an idle socket, took {elapsed:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn terminal_statuses_are_pruned_at_cap() {
+        let mut map = HashMap::new();
+        for i in 0..40 {
+            let id = format!("job-{i:02}");
+            map.insert(
+                id.clone(),
+                IpcJobStatus {
+                    job_id: id,
+                    input: PathBuf::from("a.wav"),
+                    state: IpcJobState::Done,
+                    pct: 100,
+                    transcript_id: None,
+                    transcript: None,
+                    engine: None,
+                    error: None,
+                },
+            );
+        }
+        prune_terminal_statuses(&mut map);
+        assert!(
+            map.len() <= MAX_TERMINAL_STATUSES,
+            "expected <= {MAX_TERMINAL_STATUSES}, got {}",
+            map.len()
         );
     }
 }

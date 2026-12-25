@@ -1091,7 +1091,13 @@ class MainActivity : GameActivity() {
             return
         }
         pendingRecordStart = false
-        val model = ModelChoice.forJob(this, "auto")
+        val uiState = runCatching { UiBridge.route() }.getOrNull()
+        val saveForLater = uiState?.optString("after_recording") == "save_for_later"
+        val model = if (saveForLater) {
+            "save_for_later"
+        } else {
+            ModelChoice.forJob(this, "auto")
+        }
         if (model == null) {
             Toast.makeText(this, getString(R.string.transcribe_no_model_body), Toast.LENGTH_LONG)
                 .show()

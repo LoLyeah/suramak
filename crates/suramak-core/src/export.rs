@@ -147,7 +147,7 @@ pub fn to_session_markdown(
     writeln!(out, "- Language: {}", language.unwrap_or("auto")).unwrap();
     writeln!(out, "- Parts: {}", timeline.parts.len()).unwrap();
     writeln!(out).unwrap();
-    for part in &timeline.parts {
+    for (part_pos, part) in timeline.parts.iter().enumerate() {
         writeln!(
             out,
             "## Part {} — {}",
@@ -158,11 +158,16 @@ pub fn to_session_markdown(
         writeln!(out).unwrap();
         let start = part.offset_ms;
         let end = part.offset_ms + part.duration_ms;
-        for segment in timeline
-            .segments
-            .iter()
-            .filter(|segment| segment.start_ms >= start && segment.start_ms < end)
-        {
+        let is_last = part_pos + 1 == timeline.parts.len();
+        for segment in timeline.segments.iter().filter(|segment| {
+            if is_last {
+                segment.start_ms >= start
+            } else if part.duration_ms == 0 {
+                segment.start_ms == start
+            } else {
+                segment.start_ms >= start && segment.start_ms < end
+            }
+        }) {
             writeln!(
                 out,
                 "[{} → {}] {}",
@@ -235,6 +240,30 @@ pub fn to_srt(t: &Transcript) -> Result<String, SuramakError> {
     to_srt_with_speakers(t, None)
 }
 
+fn sanitize_srt_cue_text(raw: &str) -> String {
+    let lines: Vec<String> = raw
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(|line| line.replace("-->", "->"))
+        .collect();
+    lines.join("\n")
+}
+
+fn sanitize_vtt_cue_text(raw: &str) -> String {
+    let lines: Vec<String> = raw
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(escape_vtt_text)
+        .collect();
+    lines.join("\n")
+}
+
 /// SRT with an optional `Speaker 1: ` prefix per cue. `None` is byte-for-byte
 /// [`to_srt`].
 pub fn to_srt_with_speakers(
@@ -253,7 +282,7 @@ pub fn to_srt_with_speakers(
             .and_then(Option::as_deref)
             .map(srt_prefix)
             .unwrap_or_default();
-        writeln!(out, "{}{}", prefix, seg.text.trim()).unwrap();
+        writeln!(out, "{}{}", prefix, sanitize_srt_cue_text(&seg.text)).unwrap();
         writeln!(out).unwrap();
     }
     Ok(out)
@@ -307,7 +336,7 @@ pub fn to_vtt_with_speakers(
             .and_then(Option::as_deref)
             .map(|label| format!("<v {}>", escape_vtt_text(label)))
             .unwrap_or_default();
-        writeln!(out, "{}{}", prefix, seg.text.trim()).unwrap();
+        writeln!(out, "{}{}", prefix, sanitize_vtt_cue_text(&seg.text)).unwrap();
         writeln!(out).unwrap();
     }
     Ok(out)
