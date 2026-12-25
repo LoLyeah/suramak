@@ -106,18 +106,25 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p target/release/deps
-          rm -f target/release/deps/libonnxruntime*.so* target/release/deps/libsherpa*.so* || true
-          cargo check -p suramak-ui --features capture,parakeet
+          rm -f target/release/libonnxruntime*.so* target/release/libsherpa*.so* \
+                target/release/deps/libonnxruntime*.so* target/release/deps/libsherpa*.so* || true
+          LIB="$(find "$HOME/.cache/sherpa-rs" -name 'libonnxruntime*.so*' -size +1M 2>/dev/null | head -1 || true)"
+          if [ -z "$LIB" ]; then
+            echo "sherpa-rs cache missing libonnxruntime*.so* — cleaning sherpa-rs-sys so cargo re-fetches" >&2
+            cargo clean -p sherpa-rs-sys --release || true
+          fi
           for attempt in 1 2; do
-            if cargo build --release -p suramak-cli --features capture,parakeet; then
+            if cargo build --release -p suramak-cli --features capture,parakeet && \
+               cargo check --release -p suramak-ui --features capture,parakeet; then
               break
             fi
             if [ "$attempt" -eq 1 ]; then
-              echo "Linux parakeet CLI build attempt 1 failed; refreshing sherpa-rs cache and retrying once" >&2
+              echo "Linux parakeet build attempt 1 failed; refreshing sherpa-rs cache and retrying once" >&2
               rm -rf "$HOME/.cache/sherpa-rs"
               cargo clean -p sherpa-rs-sys --release || true
               mkdir -p target/release/deps
-              rm -f target/release/deps/libonnxruntime*.so* target/release/deps/libsherpa*.so* || true
+              rm -f target/release/libonnxruntime*.so* target/release/libsherpa*.so* \
+                    target/release/deps/libonnxruntime*.so* target/release/deps/libsherpa*.so* || true
               sleep 5
             else
               exit 1

@@ -147,7 +147,13 @@ jobs:
       - name: Prepare sherpa-rs shared library destination
         run: |
           mkdir -p target/release/deps
-          rm -f target/release/deps/libonnxruntime*.so* target/release/deps/libsherpa*.so* || true
+          rm -f target/release/libonnxruntime*.so* target/release/libsherpa*.so* \
+                target/release/deps/libonnxruntime*.so* target/release/deps/libsherpa*.so* || true
+          LIB="$(find "$HOME/.cache/sherpa-rs" -name 'libonnxruntime*.so*' -size +1M 2>/dev/null | head -1 || true)"
+          if [ -z "$LIB" ]; then
+            echo "sherpa-rs cache missing libonnxruntime*.so* — cleaning sherpa-rs-sys so cargo re-fetches" >&2
+            cargo clean -p sherpa-rs-sys --release || true
+          fi
 
       - name: Build (app + CLI, capture + Parakeet/diarization)
         run: |
@@ -162,7 +168,8 @@ jobs:
               rm -rf "$HOME/.cache/sherpa-rs"
               cargo clean -p sherpa-rs-sys --release || true
               mkdir -p target/release/deps
-              rm -f target/release/deps/libonnxruntime*.so* target/release/deps/libsherpa*.so* || true
+              rm -f target/release/libonnxruntime*.so* target/release/libsherpa*.so* \
+                    target/release/deps/libonnxruntime*.so* target/release/deps/libsherpa*.so* || true
               sleep 5
             fi
           done
