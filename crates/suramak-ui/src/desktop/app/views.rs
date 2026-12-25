@@ -39,6 +39,10 @@ pub const PANE_PAD_X: f32 = 26.0;
 
 /// The round Record button in the editor.
 pub const RECORD_ROUND: f32 = 44.0;
+/// Its distance from the window's right edge and from whatever is below it.
+pub const RECORD_INSET: f32 = 18.0;
+/// Its width while it says "Stop".
+const RECORD_STOP: f32 = 96.0;
 
 /// Paints the whole shell for one frame and returns the effects it requested.
 /// How much of a window this wide the navigation takes on the left.
@@ -73,16 +77,15 @@ pub fn record_rect(
     let snap = |value: f32| (value * ppp).round() / ppp;
     if record_is_round(state.route) {
         let recording = matches!(state.record, super::RecordState::Recording(_));
-        // While recording it also shows the clock.
-        let width = if recording { 124.0 } else { RECORD_ROUND };
-        let player = if state.route == Route::Editor {
-            super::player::HEIGHT
+        let width = if recording { RECORD_STOP } else { RECORD_ROUND };
+        let player = if state.route == Route::Editor && state.editor.is_some() {
+            super::player::height(state)
         } else {
             0.0
         };
-        let bottom = window.1 - player - 14.0;
+        let bottom = window.1 - player - RECORD_INSET;
         return suramak_glass::FloatRect::new(
-            snap((window.0 - 18.0 - width).max(0.0)),
+            snap((window.0 - RECORD_INSET - width).max(0.0)),
             snap((bottom - RECORD_ROUND).max(0.0)),
             snap(width),
             snap(RECORD_ROUND),
@@ -387,8 +390,8 @@ fn titlebar(ui: &mut egui::Ui, tokens: &Tokens) {
 /// The floating record control (M8.5): bottom-center of the window content,
 /// above every route — THE record entry point.
 ///
-/// One rect, two consumers: the painter below draws the crisp glyph/label/live
-/// clock (and owns all input — no hit-test juggling), while `suramak-ui` hands
+/// One rect, two consumers: the painter below draws the crisp glyph and label
+/// (and owns all input — no hit-test juggling), while `suramak-ui` hands
 /// the same rect to `suramak-glass` so on macOS 26+ a real `NSGlassEffectView`
 /// provides the material behind exactly these pixels. Everywhere else — and
 /// until that glass exists — the painter draws the fallback pill.
@@ -462,7 +465,7 @@ fn float_control(
                 );
             }
 
-            // The morph: 0 = idle (dot + "Record"), 1 = recording (stop + clock).
+            // The morph: 0 = idle (dot + "Record"), 1 = recording (stop + "Stop").
             let morph = motion.factor(
                 ctx,
                 egui::Id::new("suramak-pill-morph"),
@@ -507,26 +510,13 @@ fn float_control(
             if !state.float_glass {
                 // The fallback material: a frosted pill — translucent fill,
                 // hairline, subtle shadow. Not a Liquid Glass imitation.
-                painter.add(
-                    egui::epaint::Shadow {
-                        offset: [0, 6],
-                        blur: 18,
-                        spread: 0,
-                        color: Color32::from_black_alpha(96),
-                    }
-                    .as_shape(body, radius),
-                );
-                // The recording state carries a faint red cast (morph colour).
-                let fill = motion::lerp_color(
-                    tokens.float_fill,
-                    motion::tint_over(
-                        tokens.float_fill,
-                        Color32::from_rgba_unmultiplied(0xff, 0x45, 0x3a, 34),
-                        1.0,
-                    ),
-                    morph,
-                );
-                painter.rect_filled(body, radius, fill);
+                painter.add(tokens.card_shadow.as_shape(body, radius));
+                painter.rect_filled(body, radius, tokens.float_fill);
+                if morph > 0.01 {
+                    // The recording state carries a faint red cast.
+                    let cast = Color32::from_rgba_unmultiplied(0xff, 0x45, 0x3a, 20);
+                    painter.rect_filled(body, radius, cast.gamma_multiply(morph));
+                }
                 if tokens.rim_specular.a() > 0 {
                     // Subtle top specular highlight along the pill edge.
                     let inset = (body.height() * 0.42).min(body.width() * 0.35);
@@ -602,24 +592,26 @@ fn float_control(
                 );
             }
             if record_alpha > 0.01 {
-                // Stop affordance + the live clock. M9c: the pill's clock is the
-                // sanctioned **elapsed hh:mm:ss** recording format — the same
-                // clock the record view's timer shows (the old mm:ss is gone).
-                let elapsed = match &state.record {
-                    super::RecordState::Recording(rec) => rec.elapsed,
-                    _ => std::time::Duration::ZERO,
+                // The button names what it does. The time is on the recording
+                // page, and in the sidebar everywhere else.
+                let label = match (stopping, round) {
+                    (true, _) => "Saving…",
+                    (false, true) => "Stop",
+                    (false, false) => "Stop recording",
                 };
-                let clock = super::format_elapsed(elapsed);
+                let font = if round { ty::body_strong() } else { ty::pill() };
+                let ink = if stopping || !interactive {
+                    tokens.ink_soft
+                } else {
+                    tokens.ink
+                };
                 let galley = painter.layout_no_wrap(
-                    clock,
-                    egui::FontId::new(
-                        if round { ty::body() } else { ty::pill_clock() }.size * scale,
-                        FontFamily::Monospace,
-                    ),
-                    alpha(tokens.ink, record_alpha),
+                    label.to_owned(),
+                    egui::FontId::new(font.size * scale, font.family),
+                    alpha(ink, record_alpha),
                 );
                 let glyph_size = 16.0 * scale;
-                let gap = if round { 8.0 } else { 12.0 } * scale;
+                let gap = if round { 6.0 } else { 8.0 } * scale;
                 let total = glyph_size + gap + galley.size().x;
                 let left = body.center().x - total / 2.0;
                 let glyph_color = if stopping || !interactive {
@@ -639,7 +631,7 @@ fn float_control(
                 painter.galley(
                     pos2(left + glyph_size + gap, center_y - galley.size().y / 2.0),
                     galley,
-                    alpha(tokens.ink, record_alpha),
+                    alpha(ink, record_alpha),
                 );
             }
 
@@ -650,11 +642,61 @@ fn float_control(
                 let date = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
                 effects.extend(state.toggle_record(Instant::now(), &date));
             }
-            if round && !recording {
-                response.on_hover_text("Record");
+            if round {
+                response.on_hover_text(if recording {
+                    "Stop recording"
+                } else {
+                    "Record"
+                });
             }
         });
     rect.top()
+}
+
+/// Where "‹ Home" stands on every page that has it: the top left corner, with
+/// the chevron on the page's text edge.
+pub fn home_rect(page: Rect) -> Rect {
+    // The control's own padding stands left of its chevron.
+    const LEAD: f32 = 17.0;
+    Rect::from_min_size(page.min + vec2(PANE_PAD_X - LEAD, 9.0), vec2(84.0, 26.0))
+}
+
+/// Draws "‹ Home" in its place on `page`; returns whether it was pressed.
+pub fn home_link(ui: &mut egui::Ui, tokens: &Tokens, motion: &Motion, page: Rect) -> bool {
+    ui.scope_builder(egui::UiBuilder::new().max_rect(home_rect(page)), |ui| {
+        super::controls::nav_home(ui, tokens, motion, "home-link").clicked()
+    })
+    .inner
+}
+
+/// The top of a page: "‹ Home", the title under it, then `caption`. Returns
+/// whether Home was pressed. What follows starts at the ui's cursor.
+pub fn page_header(
+    ui: &mut egui::Ui,
+    tokens: &Tokens,
+    motion: &Motion,
+    title: &str,
+    caption: impl FnOnce(&mut egui::Ui),
+) -> bool {
+    let page = ui.max_rect();
+    let home = home_link(ui, tokens, motion, page);
+    let text = Rect::from_min_max(
+        pos2(page.left() + PANE_PAD_X, home_rect(page).bottom() + 4.0),
+        pos2(page.right() - PANE_PAD_X, page.bottom()),
+    );
+    ui.scope_builder(egui::UiBuilder::new().max_rect(text), |ui| {
+        ui.spacing_mut().item_spacing.y = tokens.space.xs;
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(title)
+                    .font(ty::display())
+                    .color(tokens.ink),
+            )
+            .truncate(),
+        );
+        caption(ui);
+    });
+    home
 }
 
 /// Studio sans pane title (26 px semibold).
@@ -1138,10 +1180,97 @@ mod tests {
         state.route = Route::Editor;
         let round = record_rect(&state, window, 1.0);
         assert_eq!((round.width, round.height), (RECORD_ROUND, RECORD_ROUND));
-        assert!(round.y + round.height <= window.1 - super::super::player::HEIGHT);
+        assert_eq!(window.0 - round.x - round.width, RECORD_INSET);
+        assert_eq!(window.1 - round.y - round.height, RECORD_INSET);
+        state.on_transcript_loaded(suramak_core::transcript::Transcript::new(
+            "Standup".to_owned(),
+            suramak_core::transcript::Source::File {
+                name: "standup.wav".to_owned(),
+            },
+            "tiny".to_owned(),
+            None,
+            None,
+            Vec::new(),
+        ));
+        state.route = Route::Editor;
+        let round = record_rect(&state, window, 1.0);
+        let player = window.1 - super::super::player::height(&state);
+        assert_eq!(player - round.y - round.height, RECORD_INSET);
         // A narrow window has a rail instead of the sidebar.
         assert_eq!(nav_width(859.0, &state.ui_prefs), RAIL_WIDTH);
         assert!((240.0..=320.0).contains(&nav_width(900.0, &state.ui_prefs)));
+    }
+
+    fn painted_texts(state: &mut AppState) -> Vec<(String, Rect)> {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        let mut texts = Vec::new();
+        for step in 0..4 {
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0))),
+                    time: Some(f64::from(step) * 0.5),
+                    ..Default::default()
+                },
+                |ctx| {
+                    draw(ctx, state);
+                },
+            );
+            texts = output
+                .shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) => Some((
+                        text.galley.text().to_owned(),
+                        clipped.shape.visual_bounding_rect(),
+                    )),
+                    _ => None,
+                })
+                .collect();
+        }
+        texts
+    }
+
+    /// The time is written once on the recording page, and still somewhere on
+    /// every other page.
+    #[test]
+    fn the_recording_clock_is_shown_once_and_the_button_says_stop() {
+        let mut state = AppState::new();
+        state.seed_demo_recording();
+        let crate::app::RecordState::Recording(recording) = &state.record else {
+            panic!("a recording");
+        };
+        let clock = crate::app::format_elapsed(recording.elapsed);
+        for (route, stop) in [
+            (Route::Record, "Stop recording"),
+            (Route::Models, "Stop recording"),
+            (Route::Settings, "Stop"),
+        ] {
+            state.route = route;
+            let texts = painted_texts(&mut state);
+            let count = |wanted: &str| texts.iter().filter(|(text, _)| text == wanted).count();
+            assert_eq!(count(&clock), 1, "{route:?}: {texts:?}");
+            assert_eq!(count(stop), 1, "{route:?}: {texts:?}");
+        }
+    }
+
+    #[test]
+    fn home_is_in_the_same_place_on_every_page() {
+        let mut state = AppState::new();
+        let mut places = Vec::new();
+        for route in [
+            Route::Editor,
+            Route::Models,
+            Route::Settings,
+            Route::Transcribe,
+            Route::Record,
+        ] {
+            state.route = route;
+            let texts = painted_texts(&mut state);
+            let home = texts.iter().find(|(text, _)| text == "Home");
+            places.push(home.unwrap_or_else(|| panic!("{route:?}: {texts:?}")).1);
+        }
+        assert!(places.iter().all(|place| *place == places[0]), "{places:?}");
     }
 
     #[test]

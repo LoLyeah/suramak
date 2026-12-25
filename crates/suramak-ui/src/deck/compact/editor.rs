@@ -375,18 +375,22 @@ pub fn ui(
             } else {
                 tokens.surface_hover.gamma_multiply(hover)
             };
+            let radius = CornerRadius::same(tokens.radius.control);
             if fill.a() > 0 {
-                ui.painter()
-                    .rect_filled(rect, CornerRadius::same(tokens.radius.control), fill);
+                ui.painter().rect_filled(rect, radius, fill);
             }
-            if selected || is_playing_row {
-                // Clean left accent bar (matches desktop editor; no harsh box border).
-                let accent_bar = Rect::from_min_max(
-                    pos2(rect.left() + 2.0, rect.top() + 8.0),
-                    pos2(rect.left() + 5.5, rect.bottom() - 8.0),
+            // The same fine accent outline the desktop's active row has.
+            let outline = if selected { 1.0 } else { highlight };
+            if outline > 0.01 {
+                ui.painter().rect_stroke(
+                    rect,
+                    radius,
+                    egui::Stroke::new(
+                        tokens.stroke.hairline,
+                        tokens.accent.gamma_multiply(0.4 * outline),
+                    ),
+                    egui::StrokeKind::Inside,
                 );
-                ui.painter()
-                    .rect_filled(accent_bar, CornerRadius::same(2), tokens.accent);
             }
 
             // M23A: the 4 px turn rail down the row's leading edge. It is the

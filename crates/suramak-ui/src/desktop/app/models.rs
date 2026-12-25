@@ -12,7 +12,7 @@ use crate::theme::Tokens;
 use super::model_manager::{
     display_name, human_size, DownloadState, EncoderState, InstallState, ModelRow,
 };
-use super::views::{pane_caption, pane_title, progress_bar, PANE_PAD_X, PILL_CLEARANCE};
+use super::views::{page_header, pane_caption, progress_bar, PANE_PAD_X, PILL_CLEARANCE};
 use super::{menu, AppState, Effect, LocalSlmLoadState, SlmRowState};
 
 const MAX_WIDTH: f32 = 720.0;
@@ -83,24 +83,17 @@ pub fn ui(
     let rect = ui.max_rect();
     let left = rect.left() + PANE_PAD_X;
     let right = rect.right() - PANE_PAD_X;
-    ui.horizontal(|ui| {
-        ui.add_space(PANE_PAD_X);
-        ui.vertical(|ui| {
-            pane_title(ui, "Models", tokens);
-            pane_caption(
-                ui,
-                "A speech model turns sound into text on this computer. One is enough.",
-                tokens,
-                false,
-            );
-        });
-        ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
-            ui.add_space(PANE_PAD_X - 8.0);
-            if controls::nav_home(ui, tokens, motion, "models-nav").clicked() {
-                effects.extend(state.back_home());
-            }
-        });
+    let home = page_header(ui, tokens, motion, "Models", |ui| {
+        pane_caption(
+            ui,
+            "A speech model turns sound into text on this computer. One is enough.",
+            tokens,
+            false,
+        );
     });
+    if home {
+        effects.extend(state.back_home());
+    }
     let top = ui.cursor().top() + tokens.space.m;
     let body = Rect::from_min_max(egui::pos2(left, top), egui::pos2(right, rect.bottom()));
     ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {

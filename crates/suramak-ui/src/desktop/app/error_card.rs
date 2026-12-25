@@ -14,7 +14,9 @@ use suramak_ui::deck::type_scale::desktop as ty;
 pub enum Fix {
     /// Run the same thing again.
     Retry,
-    /// Install or replace a speech model.
+    /// Nothing is installed: get the first speech model.
+    GetModel,
+    /// Replace a speech model.
     OpenModels,
     /// The file is gone or unreadable: pick another one.
     ChooseFile,
@@ -28,6 +30,13 @@ pub struct Explained {
     pub fix: Fix,
 }
 
+impl Explained {
+    /// The same in one line, for a status.
+    pub fn line(&self) -> String {
+        format!("{}. {}", self.title, self.why)
+    }
+}
+
 /// Turns an engine's message into something a person can act on. A message
 /// nobody anticipated keeps its own words, minus any terminal command.
 ///
@@ -37,6 +46,7 @@ pub fn explain(message: &str) -> Explained {
     let has = |needles: &[&str]| needles.iter().any(|needle| lower.contains(needle));
     if has(&[
         "no speech model",
+        "no whisper model",
         "model file not found",
         "model is not installed",
     ]) {
@@ -100,11 +110,10 @@ pub fn explain(message: &str) -> Explained {
 
 fn no_model() -> Explained {
     Explained {
-        title: "No speech model installed",
-        why: "Suramak needs a speech model to transcribe. Download one in Models, then try this \
-              file again."
+        title: "Speech model needed",
+        why: "No speech model is installed yet. Download one to transcribe on this computer."
             .to_owned(),
-        fix: Fix::OpenModels,
+        fix: Fix::GetModel,
     }
 }
 
@@ -119,14 +128,42 @@ fn unreadable(message: &str) -> Explained {
     }
 }
 
-/// Drops "(run `…`)" hints: they are meant for the command-line tool.
+/// The command-line tool's name. No hint that mentions it reaches the screen.
+const CLI: &str = "suramak-cli";
+
+/// Drops hints such as "(run `suramak-cli …`)" or "- run 'suramak-cli …'": they
+/// are meant for the command-line tool.
 pub fn without_commands(message: &str) -> String {
     let mut text = message.trim().to_owned();
-    while let Some(start) = text.find("(run `") {
-        let end = text[start..]
-            .find(')')
-            .map_or(text.len(), |offset| start + offset + 1);
-        text.replace_range(start..end, "");
+    while let Some(at) = text.find(CLI) {
+        let (before, after) = (&text[..at], &text[at..]);
+        let bracket = before
+            .rfind('(')
+            .filter(|open| !before[*open..].contains(')'));
+        let (start, end) = if let Some(open) = bracket {
+            (
+                before[..open].trim_end().len(),
+                after.find(')').map(|close| at + close + 1),
+            )
+        } else {
+            // The clause around it: back to a separator, on to the closing
+            // quote or the end of the sentence.
+            let start = [" - ", " – ", " — ", "; ", ", ", ". ", ": "]
+                .iter()
+                .filter_map(|mark| before.rfind(mark))
+                .max()
+                .unwrap_or(0);
+            let quote = before
+                .chars()
+                .next_back()
+                .filter(|quote| matches!(quote, '`' | '\'' | '"'));
+            let end = match quote {
+                Some(quote) => after.find(quote).map(|close| at + close + 1),
+                None => after.find(". ").map(|stop| at + stop),
+            };
+            (start, end)
+        };
+        text.replace_range(start..end.unwrap_or(text.len()), "");
     }
     let mut text = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if let Some(first) = text.chars().next() {
@@ -219,13 +256,50 @@ mod tests {
         }
     }
 
+    /// Every way the engines say it leads to the same plain card.
+    #[test]
+    fn a_missing_model_is_never_a_command() {
+        for message in [
+            "No whisper model is installed - run 'suramak-cli models download tiny'.",
+            "no whisper model is installed - run `suramak-cli models download tiny`",
+            "no speech model is installed (looked in C:\\x) — open Models to download one",
+            "model not found: tiny",
+        ] {
+            let explained = explain(message);
+            assert_eq!(explained.fix, Fix::GetModel, "{message}");
+            assert_eq!(
+                explained.why,
+                "No speech model is installed yet. Download one to transcribe on this computer."
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_command_is_dropped_from_a_message() {
+        for (message, shown) in [
+            (
+                "The encoder is missing - run 'suramak-cli models download x'.",
+                "The encoder is missing.",
+            ),
+            (
+                "Encoder missing (run `suramak-cli models download x`), using the processor",
+                "Encoder missing, using the processor.",
+            ),
+            (
+                "It stopped. Run suramak-cli doctor. Nothing was lost",
+                "It stopped. Nothing was lost.",
+            ),
+            ("run `suramak-cli doctor`", ""),
+            ("décodé (ça va)", "Décodé (ça va)."),
+        ] {
+            assert_eq!(without_commands(message), shown);
+        }
+    }
+
     #[test]
     fn a_failure_offers_the_step_that_helps() {
         let fix = |message: &str| explain(message).fix;
-        assert_eq!(
-            fix("no speech model is installed (looked in C:\\x) — open Models to download one"),
-            Fix::OpenModels
-        );
+        assert_eq!(fix("failed to load whisper model"), Fix::OpenModels);
         assert_eq!(fix("file not found: talk.m4a"), Fix::ChooseFile);
         assert_eq!(fix("whisper inference failed: -6"), Fix::Retry);
     }
@@ -237,7 +311,7 @@ mod tests {
         let title = |error: SuramakError| explain(&error.to_string()).title;
         assert_eq!(
             title(SuramakError::ModelNotFound("tiny".to_owned())),
-            "No speech model installed"
+            "Speech model needed"
         );
         assert_eq!(
             title(SuramakError::TempDiskFull {

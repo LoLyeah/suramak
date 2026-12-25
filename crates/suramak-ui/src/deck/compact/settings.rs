@@ -639,9 +639,6 @@ pub fn ui(
             let banner_rect = Rect::from_min_size(pos2(x, next_row_y), vec2(width, ROW_H));
             ui.painter()
                 .rect_filled(banner_rect, CornerRadius::ZERO, tokens.accent_tint);
-            let accent_bar = Rect::from_min_size(banner_rect.min, vec2(3.0, banner_rect.height()));
-            ui.painter()
-                .rect_filled(accent_bar, CornerRadius::ZERO, tokens.accent);
             let title = format!("Update available — v{}", notice.version);
             let subtitle = format!(
                 "Open GitHub Releases · SHA-256 {}… ({})",
@@ -1130,25 +1127,12 @@ fn model_row(
     let radius = edges.radius(tokens.radius.card);
 
     // M20D2: the selected row is a FULL-BLEED tint band — the card's whole
-    // width, no inset, no inner border — with a 3 px accent bar on its leading
-    // edge. It groups with the card instead of reading as a pill nested in it.
+    // width, no inset — with a fine accent outline that follows the card's
+    // corners. It groups with the card instead of reading as a pill in it.
     if in_use {
-        ui.painter().rect_filled(rect, radius, tokens.accent_tint);
-        // The bar starts and ends where the card's rounded corner meets its
-        // straight edge: a 3 px rect cannot follow a 12 pt curve (egui clamps
-        // the radius to half its width), and letting it run to the square top
-        // pokes a nub outside the card on a first/last row.
-        let trim = tokens.radius.card as f32;
-        let bar_top = rect.top() + if edges.first { trim } else { 0.0 };
-        let bar_bottom = rect.bottom() - if edges.last { trim } else { 0.0 };
-        if bar_bottom > bar_top {
-            let bar = Rect::from_min_max(
-                pos2(rect.left(), bar_top),
-                pos2(rect.left() + 3.0, bar_bottom),
-            );
-            ui.painter()
-                .rect_filled(bar, CornerRadius::ZERO, tokens.accent);
-        }
+        ui.painter().add(crate::deck::material::selected_row(
+            tokens, rect, radius, 1.0,
+        ));
     } else if press.fill > 0.0 {
         ui.painter().rect_filled(
             visual,

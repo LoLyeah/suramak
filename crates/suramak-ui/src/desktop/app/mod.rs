@@ -2977,17 +2977,31 @@ impl AppState {
         effects
     }
 
+    /// Whether any speech model is installed.
+    pub fn has_speech_model(&self) -> bool {
+        self.model_manager
+            .rows
+            .iter()
+            .any(|row| row.install == model_manager::InstallState::Installed)
+    }
+
     /// Whether the first speech model is on its way: nothing is installed yet
     /// and a download is running.
     pub fn first_model_is_coming(&self) -> bool {
-        let rows = &self.model_manager.rows;
         self.model_manager
             .download
             .active_id()
-            .is_some_and(|id| rows.iter().any(|row| row.id == id))
-            && !rows
-                .iter()
-                .any(|row| row.install == model_manager::InstallState::Installed)
+            .is_some_and(|id| self.model_manager.rows.iter().any(|row| row.id == id))
+            && !self.has_speech_model()
+    }
+
+    /// The file could not start without a speech model: gets the recommended
+    /// one, unless one is already on its way, and lets the file wait for it.
+    pub fn get_model_for(&mut self, input: PathBuf) -> Vec<Effect> {
+        let mut effects = self.start_model_download(core_models::DESKTOP_DEFAULT_MODEL_ID);
+        self.dismiss_failed_job();
+        effects.extend(self.begin_imports(vec![input]));
+        effects
     }
 
     /// Files waiting for that model.
@@ -3547,13 +3561,19 @@ impl AppState {
             input: input.clone(),
             message: message.clone(),
         });
-        self.set_status(message.clone(), true);
+        let explained = error_card::explain(&message);
+        self.set_status(explained.line(), true);
         if self.queue.waiting_count() > 0 {
             self.job = Job::Idle;
             self.start_next_from_queue(true)
         } else {
             self.job = Job::Failed { input, message };
-            Vec::new()
+            // The card offers a model, so it has to know what is installed.
+            if explained.fix == error_card::Fix::GetModel {
+                vec![Effect::RefreshModels]
+            } else {
+                Vec::new()
+            }
         }
     }
 
@@ -3787,8 +3807,14 @@ impl AppState {
     /// successful refresh drops are kept as [`LeavingRow`]s (remove ease — the
     /// list shrinks their height and fades them out where they were). The
     /// first load renders statically; a refresh that errored animates nothing.
-    pub fn on_library_loaded(&mut self, items: Vec<Transcript>, error: Option<String>) {
+    pub fn on_library_loaded(&mut self, mut items: Vec<Transcript>, error: Option<String>) {
         let now = Instant::now();
+        // The list may have been read before a delete was written.
+        items.retain(|item| {
+            !self
+                .toasts
+                .is_deferred(toast::DeleteTarget::Transcript(item.id))
+        });
         if self.library.loaded_once && error.is_none() {
             let previous: Vec<Uuid> = self.library.items.iter().map(|item| item.id).collect();
             let live: Vec<Uuid> = items.iter().map(|item| item.id).collect();
@@ -7598,7 +7624,7 @@ mod tests {
             job_id: 2,
             message: "model file not found".to_string(),
         });
-        assert!(effects.is_empty());
+        assert!(matches!(effects.as_slice(), [Effect::RefreshModels]));
         assert!(matches!(state.job, Job::Failed { .. }));
         assert!(!state.busy());
     }

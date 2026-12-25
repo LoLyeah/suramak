@@ -21,8 +21,6 @@ use suramak_ui::deck::type_scale::desktop as ty;
 /// The header's height.
 pub const HEADER_HEIGHT: f32 = 44.0;
 const PAD_X: f32 = 18.0;
-/// Width of the "‹ Home" control.
-const NAV_SLOT: f32 = 84.0;
 /// The timecode column of the polish review.
 const GUTTER_WIDTH: f32 = 72.0;
 
@@ -147,7 +145,7 @@ pub fn ui(
             motion,
             state,
             effects,
-            super::views::RECORD_ROUND + tokens.space.xl,
+            super::views::RECORD_ROUND + super::views::RECORD_INSET * 2.0,
         );
     }
 }
@@ -168,15 +166,10 @@ fn header_bar(
         Stroke::new(tokens.stroke.hairline, tokens.hairline),
     );
     let inner = bar.shrink2(vec2(PAD_X, 0.0));
-    let nav = Rect::from_min_size(
-        pos2(inner.left() - 8.0, inner.center().y - 13.0),
-        vec2(NAV_SLOT, 26.0),
-    );
-    ui.scope_builder(egui::UiBuilder::new().max_rect(nav), |ui| {
-        if controls::nav_home(ui, tokens, motion, "editor-nav").clicked() {
-            effects.extend(state.back_home());
-        }
-    });
+    let nav = super::views::home_rect(bar);
+    if super::views::home_link(ui, tokens, motion, bar) {
+        effects.extend(state.back_home());
+    }
     if state.editor.is_none() {
         ui.painter().text(
             pos2(nav.right() + 8.0, bar.center().y),
@@ -1190,7 +1183,8 @@ mod tests {
         frame(&mut state, Vec::new());
         frame(&mut state, Vec::new());
         // The title sits right of "Home", in the header's upper line.
-        let at = pos2(PAD_X + NAV_SLOT + 8.0, 12.0);
+        let page = Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 600.0));
+        let at = pos2(super::super::views::home_rect(page).right() + 12.0, 12.0);
         let press = |pressed| egui::Event::PointerButton {
             pos: at,
             button: egui::PointerButton::Primary,

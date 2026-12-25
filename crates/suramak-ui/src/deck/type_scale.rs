@@ -211,11 +211,6 @@ pub mod desktop {
         FontId::new(15.0, FontFamily::Proportional)
     }
 
-    /// The clock inside the Record pill.
-    pub fn pill_clock() -> FontId {
-        FontId::new(19.0, FontFamily::Monospace)
-    }
-
     /// The recording clock: Display size with tabular digits.
     pub fn clock() -> FontId {
         FontId::new(28.0, FontFamily::Monospace)

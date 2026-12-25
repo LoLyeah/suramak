@@ -137,34 +137,25 @@ pub fn ui(
                 .inner_margin(egui::Margin::same(24))
                 .show(ui, |ui| {
                     ui.set_width(CARD_WIDTH.min(screen.width() - 32.0) - 48.0);
-                    let (number, title, text) = match first_run.step {
+                    let (step, title, text) = match first_run.step {
                         Step::Model => (
-                            1,
+                            "1 of 3",
                             "Choose a speech model",
                             "It turns speech into text on this computer. Your audio is never \
                              uploaded.",
                         ),
                         Step::Recording => (
-                            2,
+                            "2 of 3",
                             "After a recording",
                             "Choose what happens when you stop. You can change this in Settings.",
                         ),
                         Step::TryIt => (
-                            3,
+                            "3 of 3",
                             "Try it",
                             "Choose an audio or video file, or drop one on the window.",
                         ),
                     };
-                    ui.label(
-                        egui::RichText::new(format!("Step {number} of 3"))
-                            .font(ty::meta())
-                            .color(tokens.ink_soft),
-                    );
-                    ui.label(
-                        egui::RichText::new(title)
-                            .font(ty::title())
-                            .color(tokens.ink),
-                    );
+                    heading(ui, tokens, title, step);
                     ui.add_space(tokens.space.xs);
                     ui.add(
                         egui::Label::new(
@@ -222,6 +213,37 @@ pub fn ui(
     if done {
         effects.extend(state.complete_first_run());
     }
+}
+
+/// The step's title, with "1 of 3" at the far end of the same baseline.
+fn heading(ui: &mut egui::Ui, tokens: &Tokens, title: &str, step: &str) {
+    let painter = ui.painter().clone();
+    let baseline = |galley: &egui::Galley| {
+        galley
+            .rows
+            .first()
+            .and_then(|row| row.glyphs.first().map(|glyph| row.pos.y + glyph.pos.y))
+            .unwrap_or_default()
+    };
+    let name = painter.layout_no_wrap(title.to_owned(), ty::title(), tokens.ink);
+    let place = painter.layout_no_wrap(step.to_owned(), ty::meta(), tokens.ink_soft);
+    let (rect, response) = ui.allocate_exact_size(
+        vec2(ui.available_width(), name.size().y),
+        egui::Sense::hover(),
+    );
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Label,
+            true,
+            format!("{title}, step {step}"),
+        )
+    });
+    let at = pos2(
+        rect.right() - place.size().x,
+        rect.top() + baseline(&name) - baseline(&place),
+    );
+    painter.galley(at, place, tokens.ink_soft);
+    painter.galley(rect.min, name, tokens.ink);
 }
 
 /// The button that leads to the next step. On the model step it also starts the
@@ -388,14 +410,7 @@ fn download_line(ui: &mut egui::Ui, tokens: &Tokens, state: &AppState) {
             ),
             true,
         ),
-        _ if state
-            .model_manager
-            .rows
-            .iter()
-            .any(|row| row.install == InstallState::Installed) =>
-        {
-            note(ui, tokens, "The speech model is ready.", false)
-        }
+        _ if state.has_speech_model() => note(ui, tokens, "The speech model is ready.", false),
         _ => note(
             ui,
             tokens,

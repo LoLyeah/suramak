@@ -17,6 +17,7 @@ All notable changes to Suramak. Format: [Keep a Changelog](https://keepachangelo
 ### Changed
 - **Desktop redesign:** The transcript starts right under a slim header, with one player along the bottom and Export and Notes as side sheets. Home, Models, Settings and the first start were rebuilt around one clear next step each, in plain words. Small windows, Reduce Motion, keyboard use and screen-reader labels are covered by tests.
 - **Failures say what to do:** A full disk, a refused file, a damaged file or a missing model each get their own explanation and a button that helps.
+- **Calmer desktop pages:** Home is in the same corner on every page, selected rows have an even tint with a fine outline, and shadows are lighter. While recording, the button says **Stop recording**; the time is on the recording page, and in the sidebar everywhere else. A file that fails because no speech model is installed offers to download one and then starts by itself.
 - **Deletes can be undone for 10 seconds:** A deleted transcript leaves the list and search at once, and the disk when the time is up.
 - **Lighter on long work:** Editor frames stay well under 2 ms at 3,000 segments. A resumed download only needs space for what is still missing.
 - **Android jobs use the model you chose:** Background transcription takes the model from Settings when it is fully installed and fits the phone's memory, and the library refreshes when something changed instead of checking every second.

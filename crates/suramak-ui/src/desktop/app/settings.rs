@@ -17,7 +17,7 @@ use crate::theme::Tokens;
 use super::fields::{self, Field};
 use super::model_manager::DownloadState;
 use super::settings_form::{self, PolishBackendChoice, SettingsForm, LANGUAGES};
-use super::views::{pane_caption, pane_title, PANE_PAD_X};
+use super::views::{page_header, pane_caption, PANE_PAD_X};
 use super::{AppState, Effect, LocalSlmLoadState, SlmRowState};
 
 /// System-audio entries exist on macOS, Windows, and Linux builds (M16.5).
@@ -86,19 +86,12 @@ pub fn ui(
     let left = rect.left() + PANE_PAD_X;
     let right = rect.right() - PANE_PAD_X;
 
-    ui.horizontal(|ui| {
-        ui.add_space(PANE_PAD_X);
-        ui.vertical(|ui| {
-            pane_title(ui, "Settings", tokens);
-            save_status(ui, tokens, motion, state);
-        });
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-            ui.add_space(PANE_PAD_X - 8.0);
-            if controls::nav_home(ui, tokens, motion, "settings-nav").clicked() {
-                effects.extend(state.back_home());
-            }
-        });
+    let home = page_header(ui, tokens, motion, "Settings", |ui| {
+        save_status(ui, tokens, motion, state);
     });
+    if home {
+        effects.extend(state.back_home());
+    }
     let tabs = Rect::from_min_max(
         pos2(left, ui.cursor().top() + tokens.space.s),
         pos2(right, ui.cursor().top() + tokens.space.s + 30.0),
@@ -1961,8 +1954,8 @@ fn text_rules_section(
     row_caption(ui, tokens, &caption, !dictionary.rejected().is_empty());
 
     // ---- opt-ins ------------------------------------------------------------
-    ui.horizontal(|ui| {
-        ui.add_space(LABEL_W);
+    ui.add_space(tokens.space.xs);
+    row(ui, tokens, "Clean text", |ui| {
         if ui
             .checkbox(
                 &mut state.settings_form.normalize,
@@ -1975,8 +1968,7 @@ fn text_rules_section(
             state.refresh_prompt_plan();
         }
     });
-    ui.horizontal(|ui| {
-        ui.add_space(LABEL_W);
+    row(ui, tokens, "", |ui| {
         if ui
             .checkbox(
                 &mut state.settings_form.clean_dictionary,
@@ -1986,7 +1978,8 @@ fn text_rules_section(
         {
             dirty = true;
         }
-        ui.add_space(tokens.space.s);
+    });
+    row(ui, tokens, "", |ui| {
         if ui
             .checkbox(
                 &mut state.settings_form.clean_whitespace,

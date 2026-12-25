@@ -147,6 +147,27 @@ impl Plane {
     }
 }
 
+/// The one look of a selected or active row: an even accent tint with a fine
+/// accent outline. `amount` (0 to 1) fades it in.
+pub fn selected_row(
+    tokens: &Tokens,
+    rect: Rect,
+    radius: impl Into<CornerRadius>,
+    amount: f32,
+) -> egui::Shape {
+    egui::epaint::RectShape::new(
+        rect,
+        radius,
+        tokens.accent_tint.gamma_multiply(amount),
+        Stroke::new(
+            tokens.stroke.hairline,
+            tokens.accent.gamma_multiply(0.4 * amount),
+        ),
+        StrokeKind::Inside,
+    )
+    .into()
+}
+
 /// Paints one frosted panel: base fill, veil gradient, grain (Sheet/Dock),
 /// hairline rim, top specular arc, and the plane's shadow.
 ///

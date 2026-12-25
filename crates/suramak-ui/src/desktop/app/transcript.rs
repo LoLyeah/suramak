@@ -27,6 +27,7 @@ use super::views::PANE_PAD_X;
 use super::{menu, speakers, AppState, Effect};
 use crate::motion::{self, Motion};
 use crate::theme::Tokens;
+use suramak_ui::deck::material::selected_row;
 use suramak_ui::deck::type_scale::desktop as ty;
 
 /// Width of the timecode column.
@@ -840,8 +841,8 @@ fn clamp_ms(ms: i64) -> u32 {
     ms.clamp(0, i64::from(u32::MAX)) as u32
 }
 
-/// Hover, playback and focus states of a row. Playback also gets a bar, so the
-/// state never rests on the tint alone.
+/// Hover, playback and focus states of a row. Playback also gets an outline and
+/// an accent timecode, so the state never rests on the tint alone.
 #[allow(clippy::too_many_arguments)]
 fn row_backdrop(
     ui: &egui::Ui,
@@ -860,29 +861,13 @@ fn row_backdrop(
         active,
         motion::FAST,
     );
-    let fill = motion::tint_over(
-        if hovered && !focused {
-            tokens.surface_hover
-        } else {
-            Color32::TRANSPARENT
-        },
-        tokens.accent_tint,
-        active_f * 0.6,
-    );
     let radius = CornerRadius::same(tokens.radius.control);
     let mut shapes = Vec::new();
-    if fill.a() > 0 {
-        shapes.push(egui::Shape::rect_filled(rect, radius, fill));
+    if hovered && !focused {
+        shapes.push(egui::Shape::rect_filled(rect, radius, tokens.surface_hover));
     }
     if active_f > 0.01 {
-        shapes.push(egui::Shape::rect_filled(
-            Rect::from_min_size(
-                pos2(rect.left(), rect.top() + 5.0),
-                vec2(3.0, (rect.height() - 10.0).max(1.0)),
-            ),
-            CornerRadius::same(2),
-            tokens.accent.gamma_multiply(active_f),
-        ));
+        shapes.push(selected_row(tokens, rect, radius, active_f));
     }
     if focused {
         shapes.push(egui::Shape::rect_stroke(

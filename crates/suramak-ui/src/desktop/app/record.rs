@@ -7,12 +7,12 @@ use egui::{pos2, vec2, Align2, CornerRadius, Rect, Stroke};
 use suramak_core::settings::AfterRecording;
 use suramak_ui::deck::type_scale::desktop as ty;
 
-use crate::app::controls::{self, Tier};
+use crate::app::controls::Tier;
 use crate::motion::{self, Motion};
 use crate::theme::Tokens;
 
 use super::home::HAS_NATIVE_DIALOG;
-use super::views::{pane_caption, pane_title, PANE_PAD_X, PILL_CLEARANCE};
+use super::views::{home_link, home_rect, page_header, pane_caption, PANE_PAD_X, PILL_CLEARANCE};
 use super::{
     error_card, format_elapsed, part_status_line, AppState, Effect, RecordState, Recording,
     RecordingSource,
@@ -124,10 +124,10 @@ pub fn ui(
             failed(ui, tokens, motion, state, effects, &message);
         }
         RecordState::Idle => {
-            pane_title(ui, "Not recording", tokens);
-            pane_caption(ui, "Press Record to start.", tokens, false);
-            ui.add_space(tokens.space.l);
-            if controls::nav_home(ui, tokens, motion, "record-nav").clicked() {
+            let home = page_header(ui, tokens, motion, "Not recording", |ui| {
+                pane_caption(ui, "Press Record to start.", tokens, false);
+            });
+            if home {
                 effects.extend(state.back_home());
             }
         }
@@ -145,12 +145,20 @@ fn failed(
     message: &str,
 ) {
     let rect = ui.max_rect();
+    // Audio that is only in memory has to be dealt with before leaving.
+    if !state.unsaved_recording && home_link(ui, tokens, motion, rect) {
+        effects.extend(state.leave_record());
+        return;
+    }
     let body = Rect::from_min_max(
-        pos2(rect.left() + PANE_PAD_X, rect.top() + 24.0),
+        pos2(
+            rect.left() + PANE_PAD_X,
+            home_rect(rect).bottom() + tokens.space.m,
+        ),
         pos2(rect.right() - PANE_PAD_X, rect.bottom()),
     );
     ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
-        ui.set_max_width(640.0);
+        ui.set_max_width(ui.available_width().min(640.0));
         let why = error_card::without_commands(message);
         if state.unsaved_recording {
             let mut actions = vec![("Try again", Tier::Primary)];
@@ -188,7 +196,6 @@ fn failed(
                 Some(_) => effects.push(Effect::RevealPending { path: file }),
                 None => {}
             }
-            ui.add_space(tokens.space.m);
         } else {
             error_card::card(
                 ui,
@@ -199,10 +206,6 @@ fn failed(
                 &why,
                 &[],
             );
-            ui.add_space(tokens.space.m);
-        }
-        if controls::nav_home(ui, tokens, motion, "record-nav").clicked() {
-            effects.extend(state.leave_record());
         }
     });
 }

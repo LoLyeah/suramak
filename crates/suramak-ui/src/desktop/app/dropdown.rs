@@ -169,7 +169,7 @@ pub fn dropdown(
             ui.painter().rect_stroke(
                 rect,
                 CornerRadius::same(tokens.radius.card),
-                Stroke::new(tokens.stroke.hairline, tokens.hairline),
+                Stroke::new(tokens.stroke.hairline, tokens.hairline_strong),
                 StrokeKind::Inside,
             );
 
@@ -210,15 +210,18 @@ pub fn dropdown(
                     tokens.ink,
                 );
                 if selected_row {
-                    // A painted marker, not a glyph: the bundled fonts have no
-                    // check mark (a "✓" painted as nothing — the visual pass
-                    // caught it), and a 3 pt accent bar is the quieter cue.
-                    let mark = Rect::from_min_size(
-                        pos2(row.right() - 6.0, row.center().y - 7.0),
-                        vec2(3.0, 14.0),
+                    // Painted, because the bundled fonts have no "✓". The same
+                    // mark the menus use.
+                    let mark = Rect::from_center_size(
+                        pos2(row.right() - 14.0, row.center().y),
+                        vec2(16.0, 16.0),
                     );
-                    ui.painter()
-                        .rect_filled(mark, CornerRadius::same(2), tokens.accent);
+                    controls::paint_glyph(
+                        ui.painter(),
+                        mark,
+                        controls::Glyph::Check,
+                        tokens.accent,
+                    );
                 }
                 if response.hovered() {
                     ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -338,10 +341,12 @@ mod tests {
                 if rect.fill == tokens.sheet {
                     sheet = Some(rect.rect);
                 }
-                // The selected row's marker: a narrow accent bar (the fonts
-                // have no check mark — this is painted, not typed).
-                if rect.fill == tokens.accent && rect.rect.width() <= 4.0 {
-                    marker = Some(rect.rect);
+            }
+            // The selected row's check is painted, not typed (the fonts have
+            // no check mark).
+            if let egui::Shape::LineSegment { stroke, .. } = &clipped.shape {
+                if stroke.color == tokens.accent {
+                    marker = Some(clipped.shape.visual_bounding_rect());
                 }
             }
         }

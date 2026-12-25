@@ -14,7 +14,7 @@ use crate::motion::{self, Motion};
 use crate::theme::Tokens;
 
 use super::views::{paint_card, pane_title, PANE_PAD_X, PILL_CLEARANCE};
-use super::{error_card, fields, AppState, Effect, Job};
+use super::{error_card, fields, model_manager, AppState, Effect, Job};
 
 /// macOS/Windows: native open dialog (rfd). Linux: `None` — the path field is
 /// the affordance there (avoids the zbus/portal dependency chain).
@@ -269,40 +269,72 @@ pub fn failed_job(
     explained: &error_card::Explained,
 ) {
     use error_card::Fix;
-    let help = match explained.fix {
-        Fix::Retry => "Try again",
-        Fix::OpenModels => "Open Models",
-        Fix::ChooseFile if HAS_NATIVE_DIALOG => "Choose another file…",
-        Fix::ChooseFile => "Try again",
-    };
-    let title = format!("{}: {}", super::file_label(input), explained.title);
-    let pressed = error_card::card(
-        ui,
-        tokens,
-        motion,
-        "failed-job",
-        &title,
-        &explained.why,
-        &[(help, Tier::Primary), ("Dismiss", Tier::Tertiary)],
-    );
-    match pressed {
-        Some(0) => match explained.fix {
-            Fix::OpenModels => effects.extend(state.open_models()),
-            Fix::ChooseFile if HAS_NATIVE_DIALOG => {
-                let paths = pick_media_files();
-                if !paths.is_empty() {
-                    effects.extend(state.begin_imports(paths));
-                }
-            }
-            Fix::Retry | Fix::ChooseFile => {
-                effects.extend(state.begin_imports(vec![input.to_path_buf()]));
-            }
-        },
-        Some(_) => {
-            state.dismiss_failed_job();
+    #[derive(Clone, Copy)]
+    enum Do {
+        Retry,
+        ChooseFile,
+        GetModel,
+        OpenModels,
+        Dismiss,
+    }
+    let get = format!("Get Balanced ({})", default_model_size());
+    let mut why = explained.why.as_str();
+    let (mut buttons, mut does) = match explained.fix {
+        Fix::OpenModels => (vec![("Open Models", Tier::Primary)], vec![Do::OpenModels]),
+        Fix::ChooseFile if HAS_NATIVE_DIALOG => (
+            vec![("Choose another file…", Tier::Primary)],
+            vec![Do::ChooseFile],
+        ),
+        // One was installed since: the file can simply run again.
+        Fix::GetModel if state.has_speech_model() => {
+            why = "A speech model is installed now. Try this file again.";
+            (
+                vec![
+                    ("Try again", Tier::Primary),
+                    ("Open Models", Tier::Secondary),
+                ],
+                vec![Do::Retry, Do::OpenModels],
+            )
         }
+        Fix::GetModel => {
+            let first = if state.first_model_is_coming() {
+                why = "A speech model is downloading. The file can start when it is ready.";
+                "Transcribe when ready"
+            } else {
+                get.as_str()
+            };
+            (
+                vec![(first, Tier::Primary), ("Choose another", Tier::Secondary)],
+                vec![Do::GetModel, Do::OpenModels],
+            )
+        }
+        Fix::Retry | Fix::ChooseFile => (vec![("Try again", Tier::Primary)], vec![Do::Retry]),
+    };
+    buttons.push(("Dismiss", Tier::Tertiary));
+    does.push(Do::Dismiss);
+    let title = format!("{}: {}", super::file_label(input), explained.title);
+    let pressed = error_card::card(ui, tokens, motion, "failed-job", &title, why, &buttons);
+    match pressed.map(|index| does[index]) {
+        Some(Do::Retry) => effects.extend(state.begin_imports(vec![input.to_path_buf()])),
+        Some(Do::ChooseFile) => {
+            let paths = pick_media_files();
+            if !paths.is_empty() {
+                effects.extend(state.begin_imports(paths));
+            }
+        }
+        Some(Do::GetModel) => effects.extend(state.get_model_for(input.to_path_buf())),
+        Some(Do::OpenModels) => effects.extend(state.open_models()),
+        Some(Do::Dismiss) => state.dismiss_failed_job(),
         None => {}
     }
+}
+
+/// The recommended model's download size: "574 MB".
+fn default_model_size() -> String {
+    use suramak_core::models;
+    models::find_model(models::DESKTOP_DEFAULT_MODEL_ID).map_or_else(String::new, |info| {
+        model_manager::human_size(info.size_bytes).replace(".0 ", " ")
+    })
 }
 
 /// The transcript that was made last.
@@ -436,11 +468,36 @@ mod tests {
             message: "no speech model is installed (looked in C:\\models)".to_owned(),
         };
         let texts = texts(&mut state, vec2(640.0, 560.0));
-        assert!(
-            texts.iter().any(|(text, _)| text == "Open Models"),
-            "{texts:?}"
-        );
+        for button in ["Get Balanced (574 MB)", "Choose another", "Dismiss"] {
+            assert!(texts.iter().any(|(text, _)| text == button), "{texts:?}");
+        }
         state.dismiss_failed_job();
         assert_eq!(state.job, Job::Idle);
+    }
+
+    /// One press gets the model, and the file starts by itself afterwards.
+    #[test]
+    fn getting_the_model_keeps_the_file_waiting_for_it() {
+        let file = std::env::temp_dir().join(format!("suramak-get-{}.wav", uuid::Uuid::new_v4()));
+        std::fs::write(&file, b"RIFF").expect("wav");
+        let nowhere = std::env::temp_dir().join(format!("suramak-get-{}", uuid::Uuid::new_v4()));
+        let default = suramak_core::models::DESKTOP_DEFAULT_MODEL_ID;
+        let mut state = AppState::new();
+        state.on_models_loaded(model_manager::rows(&nowhere, default));
+        state.begin_import(file.clone());
+        state.job_failed(
+            "No whisper model is installed - run 'suramak-cli models download tiny'.".to_owned(),
+        );
+        let status = state.status.as_ref().expect("a status").text.clone();
+        assert!(!status.contains("suramak-cli"), "{status}");
+
+        let effects = state.get_model_for(file.clone());
+        assert!(
+            matches!(effects.as_slice(), [Effect::DownloadModel { id }] if id == default),
+            "{effects:?}"
+        );
+        assert_eq!(state.job, Job::Idle);
+        assert_eq!(state.waiting_for_model(), std::slice::from_ref(&file));
+        let _ = std::fs::remove_file(file);
     }
 }

@@ -272,7 +272,7 @@ fn raster_triangle(
         .iter()
         .map(|pos| pos.x)
         .fold(f32::NEG_INFINITY, f32::max)
-        .min(clip.right().min(width as f32 - 1.0));
+        .min(clip.right().min(width as f32));
     let min_y = p
         .iter()
         .map(|pos| pos.y)
@@ -282,7 +282,7 @@ fn raster_triangle(
         .iter()
         .map(|pos| pos.y)
         .fold(f32::NEG_INFINITY, f32::max)
-        .min(clip.bottom().min(height as f32 - 1.0));
+        .min(clip.bottom().min(height as f32));
     if !(min_x <= max_x && min_y <= max_y) {
         return;
     }
@@ -301,7 +301,10 @@ fn raster_triangle(
             let w0 = edge(p[1], p[2], point) / area;
             let w1 = edge(p[2], p[0], point) / area;
             let w2 = edge(p[0], p[1], point) / area;
-            if w0 < -0.0001 || w1 < -0.0001 || w2 < -0.0001 {
+            if !(covers(w0, p[1], p[2], area)
+                && covers(w1, p[2], p[0], area)
+                && covers(w2, p[0], p[1], area))
+            {
                 continue;
             }
             let uv = Pos2::new(
@@ -343,8 +346,26 @@ fn raster_triangle(
     }
 }
 
+/// Twice the signed area of `a`, `b`, `c`. Always computed from the same end of
+/// the edge, so the two triangles that share it get exactly opposite values.
 fn edge(a: Pos2, b: Pos2, c: Pos2) -> f32 {
-    (c.x - a.x) * (b.y - a.y) - (c.y - a.y) * (b.x - a.x)
+    let area = |a: Pos2, b: Pos2| (c.x - a.x) * (b.y - a.y) - (c.y - a.y) * (b.x - a.x);
+    if (b.x, b.y) < (a.x, a.y) {
+        -area(b, a)
+    } else {
+        area(a, b)
+    }
+}
+
+/// The GPU's top-left fill rule: a pixel centre exactly on an edge belongs to
+/// one of the two triangles that share it. Without it, a translucent rectangle
+/// is blended twice along its diagonal, which reads as a dotted seam.
+fn covers(weight: f32, a: Pos2, b: Pos2, area: f32) -> bool {
+    if weight != 0.0 {
+        return weight > 0.0;
+    }
+    let along = (b - a) * area.signum();
+    along.y > 0.0 || (along.y == 0.0 && along.x < 0.0)
 }
 
 /// Writes a shot as a PNG (8-bit sRGB, no compression — a small, dependency-free
@@ -600,6 +621,26 @@ mod tests {
         );
         assert_eq!(shot.width, 40);
         assert!(shot.painted_fraction(Color32::BLACK) < 0.001);
+    }
+
+    /// A dimmed page is one even tone: no seam where the two triangles of the
+    /// scrim meet. The 8:5 shape puts pixel centres exactly on the diagonal.
+    #[test]
+    fn a_translucent_fill_has_no_diagonal_seam() {
+        let ctx = Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(320.0, 200.0));
+        let shot = render(&ctx, screen, 1.0, |ctx| {
+            let painter = ctx.layer_painter(egui::LayerId::background());
+            painter.rect_filled(screen, 0.0, Color32::from_rgb(243, 241, 236));
+            painter.rect_filled(screen, 0.0, Color32::from_black_alpha(60));
+        });
+        let tone = shot.pixel(1, 100);
+        assert_ne!(tone, Color32::from_rgb(243, 241, 236), "it is dimmed");
+        for y in 0..shot.height {
+            for x in 0..shot.width {
+                assert_eq!(shot.pixel(x, y), tone, "seam at {x},{y}");
+            }
+        }
     }
 
     #[test]

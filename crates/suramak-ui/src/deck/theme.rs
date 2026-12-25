@@ -124,6 +124,23 @@ pub const STROKES: Strokes = Strokes {
     focus: 2.0,
 };
 
+/// The one elevation on light paper: 9 % black, close under the edge. The
+/// hairline draws the edge; the shadow only lifts it.
+const LIGHT_SHADOW: Shadow = Shadow {
+    offset: [0, 3],
+    blur: 12,
+    spread: 0,
+    color: Color32::from_black_alpha(22),
+};
+
+/// The same elevation on graphite, where a shadow needs more weight to show.
+const DARK_SHADOW: Shadow = Shadow {
+    offset: [0, 4],
+    blur: 14,
+    spread: 0,
+    color: Color32::from_black_alpha(90),
+};
+
 /// The one material ladder + ink + state deltas, for one appearance.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Tokens {
@@ -317,12 +334,7 @@ pub fn macos_ladder(theme: AppTheme) -> Tokens {
             // TRANSPARENT here (the real material shows through), and a scrim
             // has to be paintable when the backend is forced to PaintedFrost.
             dock_scrim_bottom: Color32::from_rgba_unmultiplied(0xf3, 0xf1, 0xec, percent(92.0)),
-            card_shadow: Shadow {
-                offset: [0, 8],
-                blur: 20,
-                spread: 0,
-                color: Color32::from_black_alpha(40),
-            },
+            card_shadow: LIGHT_SHADOW,
             control_fill: Color32::from_white_alpha(140),
             control_fill_hover: Color32::from_white_alpha(184),
             control_fill_active: Color32::from_white_alpha(96),
@@ -375,12 +387,7 @@ pub fn macos_ladder(theme: AppTheme) -> Tokens {
             frost_grain_alpha: 0.018,
             dock_scrim_top: Color32::TRANSPARENT,
             dock_scrim_bottom: Color32::from_rgba_unmultiplied(0x14, 0x14, 0x16, percent(92.0)),
-            card_shadow: Shadow {
-                offset: [0, 10],
-                blur: 24,
-                spread: 0,
-                color: Color32::from_black_alpha(120),
-            },
+            card_shadow: DARK_SHADOW,
             control_fill: Color32::from_white_alpha(24),
             control_fill_hover: Color32::from_white_alpha(40),
             control_fill_active: Color32::from_white_alpha(52),
@@ -447,12 +454,7 @@ pub fn desktop_ladder(theme: AppTheme) -> Tokens {
             frost_grain_alpha: 0.012,
             dock_scrim_top: Color32::TRANSPARENT,
             dock_scrim_bottom: Color32::from_rgba_unmultiplied(0xf3, 0xf1, 0xec, percent(92.0)),
-            card_shadow: Shadow {
-                offset: [0, 8],
-                blur: 20,
-                spread: 0,
-                color: Color32::from_black_alpha(38),
-            },
+            card_shadow: LIGHT_SHADOW,
             control_fill: Color32::from_rgb(0xff, 0xff, 0xff),
             control_fill_hover: Color32::from_rgb(0xf1, 0xef, 0xea),
             control_fill_active: Color32::from_rgb(0xe5, 0xe2, 0xdb),
@@ -505,12 +507,7 @@ pub fn desktop_ladder(theme: AppTheme) -> Tokens {
             frost_grain_alpha: 0.018,
             dock_scrim_top: Color32::TRANSPARENT,
             dock_scrim_bottom: Color32::from_rgba_unmultiplied(0x14, 0x14, 0x16, percent(92.0)),
-            card_shadow: Shadow {
-                offset: [0, 10],
-                blur: 24,
-                spread: 0,
-                color: Color32::from_black_alpha(140),
-            },
+            card_shadow: DARK_SHADOW,
             control_fill: Color32::from_rgb(0x2b, 0x2b, 0x31),
             control_fill_hover: Color32::from_rgb(0x35, 0x35, 0x3d),
             control_fill_active: Color32::from_rgb(0x40, 0x40, 0x4a),

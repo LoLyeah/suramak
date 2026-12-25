@@ -2,8 +2,8 @@
 //! `WorkerEvent::Progress`, the engine line from M1.5's outcome reporting, and
 //! the failure state.
 //!
-//! M9a: tokens, the unified control system and the one navigation pattern
-//! (Home, top-right) only — the composition is unchanged.
+//! M9a: tokens, the unified control system and the one page header (Home, then
+//! the title) only — the composition is unchanged.
 
 use egui::{pos2, vec2, Align2, Rect};
 use suramak_ui::deck::type_scale::desktop as ty;
@@ -12,7 +12,7 @@ use crate::app::controls::{self, Tier};
 use crate::motion::Motion;
 use crate::theme::Tokens;
 
-use super::views::{paint_bar, paint_card, pane_caption, pane_title, PANE_PAD_X};
+use super::views::{page_header, paint_bar, paint_card, pane_caption, PANE_PAD_X};
 use super::{AppState, Effect, Job, JobStage};
 
 /// The queue card's fixed geometry (Deck density): four rows visible, the rest
@@ -120,41 +120,35 @@ pub fn ui(
         _ => None,
     };
 
-    ui.horizontal(|ui| {
-        ui.add_space(PANE_PAD_X);
-        ui.vertical(|ui| {
-            pane_title(ui, &file_name, tokens);
-            let caption = match (&failure, cancelling) {
-                (Some(_), _) => "Not transcribed".to_string(),
-                // M9e (P2-2): the cancel was pressed — the worker answers at
-                // its next stage boundary; the card says what is happening.
-                (None, true) => "Cancelling…".to_string(),
-                // M16.1: the per-item state machine is visible. `decoding` is
-                // the honest label until the engine actually starts.
-                (None, false) => match stage {
-                    Some(JobStage::Decoding) => "Reading the audio…".to_string(),
-                    _ => "Transcribing on this computer…".to_string(),
-                },
-            };
-            // M22A2: a job the journal resumed says so on the same caption line
-            // (no new sheet, no layout change).
-            let caption = if resumed {
-                format!("Continued after a restart · {caption}")
-            } else {
-                caption
-            };
-            pane_caption(ui, &caption, tokens, failure.is_some());
-        });
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-            ui.add_space(PANE_PAD_X - 8.0);
-            if controls::nav_home(ui, tokens, motion, "transcribe-nav").clicked() {
-                effects.extend(state.back_home());
-            }
-        });
+    let home = page_header(ui, tokens, motion, &file_name, |ui| {
+        let caption = match (&failure, cancelling) {
+            (Some(_), _) => "Not transcribed".to_string(),
+            // M9e (P2-2): the cancel was pressed — the worker answers at
+            // its next stage boundary; the card says what is happening.
+            (None, true) => "Cancelling…".to_string(),
+            // M16.1: the per-item state machine is visible. `decoding` is
+            // the honest label until the engine actually starts.
+            (None, false) => match stage {
+                Some(JobStage::Decoding) => "Reading the audio…".to_string(),
+                _ => "Transcribing on this computer…".to_string(),
+            },
+        };
+        // M22A2: a job the journal resumed says so on the same caption line
+        // (no new sheet, no layout change).
+        let caption = if resumed {
+            format!("Continued after a restart · {caption}")
+        } else {
+            caption
+        };
+        pane_caption(ui, &caption, tokens, failure.is_some());
     });
+    if home {
+        effects.extend(state.back_home());
+    }
+    let top = ui.cursor().top() + tokens.space.m;
 
     if failure.is_some() || !running {
-        let body = Rect::from_min_max(pos2(left, rect.top() + 96.0), pos2(right, rect.bottom()));
+        let body = Rect::from_min_max(pos2(left, top), pos2(right, rect.bottom()));
         ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
             if let (Job::Failed { input, .. }, Some(message)) = (&state.job, &failure) {
                 let input = input.clone();
@@ -170,7 +164,7 @@ pub fn ui(
     }
 
     // ---- progress card ------------------------------------------------------
-    let card = Rect::from_min_size(pos2(left, rect.top() + 96.0), vec2(right - left, 104.0));
+    let card = Rect::from_min_size(pos2(left, top), vec2(right - left, 104.0));
     let painter = ui.painter();
     paint_card(painter, card, tokens);
 

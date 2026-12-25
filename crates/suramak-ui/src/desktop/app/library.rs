@@ -13,6 +13,7 @@ use chrono::{Datelike, NaiveDate};
 use egui::{pos2, vec2, Align2, Color32, CornerRadius, FontId, Rect};
 use suramak_core::store::PendingRecordingStatus;
 use suramak_ui::deck::icons::{self, Icon};
+use suramak_ui::deck::material::selected_row;
 use suramak_ui::deck::type_scale::desktop as ty;
 
 use crate::app::controls::{self, Tier};
@@ -69,6 +70,8 @@ enum Opens {
 struct Unfinished {
     title: String,
     detail: String,
+    /// `detail` is a running clock, set in fixed-width digits.
+    clock: bool,
     fraction: Option<f32>,
     opens: Opens,
 }
@@ -79,13 +82,18 @@ const WAITING_SHOWN: usize = 3;
 fn unfinished(state: &AppState) -> Vec<Unfinished> {
     let mut rows = Vec::new();
     if let RecordState::Recording(recording) = &state.record {
+        // The recording page shows the time itself.
+        let clock = !recording.stopping && state.route != super::Route::Record;
         rows.push(Unfinished {
             title: recording.title.clone(),
             detail: if recording.stopping {
                 "Saving…".to_owned()
+            } else if clock {
+                super::format_elapsed(recording.elapsed)
             } else {
                 "Recording".to_owned()
             },
+            clock,
             fraction: None,
             opens: Opens::Recording,
         });
@@ -95,6 +103,7 @@ fn unfinished(state: &AppState) -> Vec<Unfinished> {
         rows.push(Unfinished {
             title: "Speech model".to_owned(),
             detail: percent.map_or_else(|| "Not downloaded".to_owned(), |pct| format!("{pct}%")),
+            clock: false,
             fraction: percent.map(|pct| f32::from(pct) / 100.0),
             opens: Opens::Models,
         });
@@ -104,6 +113,7 @@ fn unfinished(state: &AppState) -> Vec<Unfinished> {
         rows.push(Unfinished {
             title: super::file_label(&run.input),
             detail: progress.label,
+            clock: false,
             fraction: Some(progress.fraction),
             opens: Opens::Jobs,
         });
@@ -124,6 +134,7 @@ fn unfinished(state: &AppState) -> Vec<Unfinished> {
         rows.push(Unfinished {
             title: name,
             detail: "Waiting".to_owned(),
+            clock: false,
             fraction: None,
             opens: Opens::Jobs,
         });
@@ -132,6 +143,7 @@ fn unfinished(state: &AppState) -> Vec<Unfinished> {
         rows.push(Unfinished {
             title: format!("{more} more waiting"),
             detail: String::new(),
+            clock: false,
             fraction: None,
             opens: Opens::Jobs,
         });
@@ -171,7 +183,7 @@ pub fn in_progress(
             pos2(rect.right() - 8.0, rect.top() + 14.0),
             Align2::RIGHT_CENTER,
             &row.detail,
-            ty::meta(),
+            if row.clock { ty::mono() } else { ty::meta() },
             tokens.ink_soft,
         );
         let left = rect.left() + 8.0;
@@ -232,7 +244,7 @@ fn row_backdrop(
 ) {
     let radius = CornerRadius::same(tokens.radius.row);
     if selected {
-        ui.painter().rect_filled(rect, radius, tokens.accent_tint);
+        ui.painter().add(selected_row(tokens, rect, radius, 1.0));
     } else if response.hovered() {
         ui.painter().rect_filled(rect, radius, tokens.surface_hover);
     }
@@ -627,11 +639,8 @@ fn sidebar_footer(
             motion::FAST,
         );
         if active {
-            ui.painter().rect_filled(
-                target_rect,
-                CornerRadius::same(tokens.radius.row),
-                tokens.accent_tint,
-            );
+            ui.painter()
+                .add(selected_row(tokens, target_rect, tokens.radius.row, 1.0));
         } else if hover > 0.01 {
             ui.painter().rect_filled(
                 target_rect,
@@ -844,16 +853,12 @@ fn search_row(
             egui::StrokeKind::Inside,
         );
     }
-    let fill = if response.hovered() && !selected {
-        tokens.surface_hover
-    } else if selected {
-        tokens.accent_tint
-    } else {
-        Color32::TRANSPARENT
-    };
-    if fill.a() > 0 {
+    if selected {
         ui.painter()
-            .rect_filled(rect, CornerRadius::same(tokens.radius.row), fill);
+            .add(selected_row(tokens, rect, tokens.radius.row, 1.0));
+    } else if response.hovered() {
+        ui.painter()
+            .rect_filled(rect, tokens.radius.row, tokens.surface_hover);
     }
 
     // Left slot: the segment's start (or the corpus kind), in the accent ink so
@@ -1028,25 +1033,16 @@ fn sidebar_row(ui: &mut egui::Ui, tokens: &Tokens, motion: &Motion, row: &Sideba
         motion::FAST,
     );
     let painter = ui.painter();
-    let fill = motion::tint_over(
-        motion::tint_over(egui::Color32::TRANSPARENT, tokens.surface_hover, hover),
-        tokens.accent_tint,
-        tint,
-    );
-    if fill.a() > 0 {
-        painter.rect_filled(rect, CornerRadius::same(tokens.radius.control), fill);
+    if hover > 0.01 {
+        painter.rect_filled(
+            rect,
+            tokens.radius.control,
+            tokens.surface_hover.gamma_multiply(hover),
+        );
     }
     if tint > 0.01 {
-        // The selected row also carries the accent edge bar (same active-row
-        // language as the transcript).
-        painter.rect_filled(
-            Rect::from_min_size(
-                pos2(rect.left() + 2.0, rect.top() + 9.0),
-                vec2(3.0, rect.height() - 18.0),
-            ),
-            CornerRadius::same(2),
-            tokens.accent.gamma_multiply(tint),
-        );
+        // The same active-row look as the transcript.
+        painter.add(selected_row(tokens, rect, tokens.radius.control, tint));
     }
     let rise = motion::rise(arrival, 3.0);
     let text_left = rect.left() + 12.0;
@@ -1360,11 +1356,23 @@ mod tests {
             Vec::new(),
         );
         let target = DeleteTarget::Transcript(item.id);
-        state.on_library_loaded(vec![item.clone()], None);
+        let other = suramak_core::transcript::Transcript::new(
+            "Interview".to_owned(),
+            suramak_core::transcript::Source::File {
+                name: "interview.wav".to_owned(),
+            },
+            "tiny".to_owned(),
+            None,
+            None,
+            Vec::new(),
+        );
+        let all = vec![item, other];
+        state.on_library_loaded(all.clone(), None);
+        // Whether the row is there, and the number beside "Library".
         let painted = |state: &mut AppState| {
             let ctx = egui::Context::default();
             crate::theme::install_fonts(&ctx);
-            let mut found = false;
+            let mut texts = Vec::new();
             for time in [0.0, 0.5] {
                 let output = ctx.run(
                     egui::RawInput {
@@ -1382,24 +1390,45 @@ mod tests {
                             });
                     },
                 );
-                found = output.shapes.iter().any(|clipped| {
-                    matches!(&clipped.shape, egui::Shape::Text(text) if text.galley.text() == "Standup")
-                });
+                texts = output
+                    .shapes
+                    .iter()
+                    .filter_map(|clipped| match &clipped.shape {
+                        egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
             }
-            found
+            let count = texts
+                .iter()
+                .skip_while(|text| *text != "Library")
+                .nth(1)
+                .cloned();
+            (
+                texts.iter().any(|text| text == "Standup"),
+                count.unwrap_or_default(),
+            )
         };
-        assert!(painted(&mut state));
+        assert_eq!(painted(&mut state), (true, "2".to_owned()));
         let _ = state.defer_delete(target, "Standup", Instant::now());
-        assert!(
-            !painted(&mut state),
-            "hidden while the delete can be undone"
+        assert_eq!(
+            painted(&mut state),
+            (false, "1".to_owned()),
+            "hidden and not counted while the delete can be undone"
         );
+        // A list read before the delete was written still has the row.
+        state.on_library_loaded(all.clone(), None);
+        assert_eq!(painted(&mut state), (false, "1".to_owned()));
         let _ = state.undo_delete(target);
         assert!(matches!(
             state.on_transcript_restored(Ok(())).as_slice(),
             [Effect::RefreshLibrary]
         ));
-        state.on_library_loaded(vec![item], None);
-        assert!(painted(&mut state), "back where it was");
+        state.on_library_loaded(all, None);
+        assert_eq!(
+            painted(&mut state),
+            (true, "2".to_owned()),
+            "back where it was"
+        );
     }
 }
