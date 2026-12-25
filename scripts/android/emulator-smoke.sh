@@ -1324,6 +1324,10 @@ else
   # Run 2 — the finished transcript. The 9 s fixture says the fox sentence;
   # its first segment must appear in the notification body.
   share_voice_note "smoke-voice-note.wav" "en" "ready"
+  if [ -n "$CANCELLED" ]; then
+    "$ADB" shell am start -a app.suramak.action.VOICE_NOTE_ACCEPT -n "$ACTIVITY" \
+      >"$OUT/voice-note-ready-accept.txt" 2>&1 || fail "the second accept intent was refused"
+  fi
   # `small` on a 2-vCPU emulator with llvmpipe is slow: 90 s of audio can take
   # several minutes, and a 3-minute wait read "no Transcript ready" as a stall
   # (run 43803861459 shows the job entering Transcribing and still working).
@@ -1335,7 +1339,9 @@ else
   done
   grep -q "Transcript ready" "$OUT/voice-note-ready.txt" \
     || fail "the finished voice note never posted a 'Transcript ready' notification"
-  grep -q "quick brown fox" "$OUT/voice-note-ready.txt" \
+  # Whisper `tiny` may title-case the pangram ("The Quick Brown Fox…"), while
+  # `small` emits lowercase — match case-insensitively.
+  grep -qi "quick brown fox" "$OUT/voice-note-ready.txt" \
     || fail "the notification does not carry the first segment's words ('quick brown fox')"
   echo "   finish:   'Transcript ready' notification carries the transcript"
   echo "   cancel:   the notification's Cancel path was exercised on run 1"
