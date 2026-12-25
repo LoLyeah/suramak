@@ -328,6 +328,23 @@ pub fn segments_with_model(
     Ok(normalize_segments(segments, samples.len()))
 }
 
+/// Returns whether a short live window contains any voiced speech under the
+/// Silero v5 VAD (M29.5).
+///
+/// Reuses [`segments_with_model`] so every call honours the 512-sample feed
+/// invariant ([`FEED_SAMPLES`]). Intended strictly for gating provisional live
+/// partials in [`crate::live`]; the final Stop pass is never gated by VAD.
+pub fn window_has_speech(
+    model_path: &Path,
+    samples: &[f32],
+    config: &VadConfig,
+) -> Result<bool, VadError> {
+    if samples.is_empty() {
+        return Ok(false);
+    }
+    Ok(!segments_with_model(model_path, samples, config)?.is_empty())
+}
+
 /// Orders, de-overlaps and clamps the VAD's spans.
 ///
 /// sherpa-onnx emits segments in stream order and disjoint, but the chunker's

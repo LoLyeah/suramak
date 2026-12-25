@@ -4,6 +4,10 @@ All notable changes to Suramak. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+### Added
+- **VAD-paced provisional live partials (M29.5):** Added `LiveVadMode` (`Off`, zero-dependency 512-sample frame-RMS `Energy`, and opt-in `vad-chunking` `Silero` reusing `suramak_asr::vad::window_has_speech` with automatic energy fallback), `LiveConfig::vad_paced()`, and separate `silent_windows_skipped()` accounting in `suramak-asr::live`. Desktop live recording (`Runtime::start_live`) now skips silent windows before hitting Whisper while keeping 1.5 s pre-roll overlap for the next spoken window and leaving the authoritative full-file Stop pass untouched.
+- **M29.4 macro-window re-gate report (`docs/reports/M29d-macro-windows-gate.md`):** Re-evaluated `macro_pipeline` under an asymmetric WER gate (`macro <= single + 0.5 pt`) across `tiny`, `small`, and `turbo-q5-0` on EN and ID 31–121 min clips (`Windows 11`, Vulkan GPU) and verified flat Whisper working set (`≤ +2.2 MB` across 31 → 121 min) alongside a `turbo-q5-0` C1 mid-sentence overlap drop (`+36.42 pt` EN WER) and Indonesian loop/parity misses. `MACRO_WINDOWS_ENABLED` remains `false` (honest HOLD/STOP).
+
 ## [0.12.1] - 2026-12-25
 
 ### Added

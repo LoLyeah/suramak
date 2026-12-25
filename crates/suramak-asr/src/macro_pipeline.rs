@@ -40,6 +40,12 @@ pub struct WindowReport {
     pub cut_ms: Option<i64>,
     pub overlap_ms: i64,
     pub cut_without_pause: bool,
+    /// Segments / words returned by whisper before seam/midpoint filtering.
+    pub raw_segments: usize,
+    pub raw_words: usize,
+    /// Segments / words kept after seam/midpoint filtering.
+    pub kept_segments: usize,
+    pub kept_words: usize,
     /// Tokens the firewall passed to the next window (0 when it refused).
     pub carried_tokens: usize,
     /// Why the firewall refused the tail, if it did.
@@ -60,16 +66,27 @@ pub struct MacroOutcome {
 
 /// Whether the macro path is enabled in production.
 ///
-/// **`false`: the M26C gate did not pass.** On the 64.8-minute natural corpus
-/// the macro path moved WER by −0.62 pt (better, but the gate is symmetric
-/// ±0.5), the segment count by −7.1 % (the gate allows 2 %), and the 90-minute
-/// tiny peak was 553 MB (the gate allows 450 MB, although it was flat to
-/// −0.6 MB against the 30-minute run). The repeated clip produced no loop.
-/// `docs/reports/M26c-macro-windows.md` holds the numbers and the STOP
-/// decision. The implementation stays in the tree, exercised by
-/// `tests/m26c_macro_windows.rs`, so a later slice can retry without
-/// rediscovering the mechanism — but production keeps the single call and the
-/// M26A Phase-1 duration cap until a run passes all four gates.
+/// **`false`: both the M26C gate and the M29.4 asymmetric re-gate stopped.**
+///
+/// * **M26C (`docs/reports/M26c-macro-windows.md`):** On the 64.8-minute
+///   LibriSpeech `dev-clean` EN corpus (`tiny`, CPU), macro-windows improved
+///   WER by −0.62 pt (7.89 % → 7.27 %) and held flat VmHWM (−0.6 MB between
+///   30 min and 90 min), but tripped the symmetric |ΔWER| ≤ 0.5 pt gate,
+///   −7.12 % segment count (702 → 652; word count +0.27 %), and the 450 MB
+///   absolute ceiling (552.8 MB).
+/// * **M29.4 (`docs/reports/M29d-macro-windows-gate.md`):** Re-evaluating
+///   under an asymmetric WER gate (`macro <= single + 0.5 pt`) across `tiny`,
+///   `small`, and `turbo-q5-0` on EN and ID 31–121 min clips (Windows 11,
+///   Vulkan GPU) confirmed flat whisper working set (`≤ +2.2 MB` across
+///   31 → 121 min) and clean `tiny`/`small` EN parity, **but uncovered a
+///   critical `turbo-q5-0` failure** (+36.42 pt WER / 38–70 % dropped words on
+///   EN; +0.84 pt WER and a 5× 4-gram repetition loop on ID) plus a +0.54 pt
+///   WER miss on `small` ID. Isolation traced the `turbo-q5-0` drop to C1's
+///   1.5 s overlap rewinding Window 1+ mid-sentence before a silence pause.
+///
+/// Production therefore keeps the single call and the M26A Phase-1 duration cap
+/// until C1 pause-only cut alignment, natural EN+ID corpus re-gating, and
+/// Windows chunked PCM streaming pass every criterion.
 pub const MACRO_WINDOWS_ENABLED: bool = false;
 
 /// True when this slice must take the macro path.
@@ -350,6 +367,10 @@ pub fn transcribe_macro(
         for segment in &window_segments {
             on_segment(segment.clone());
         }
+        let raw_segments = outcome.segments.len();
+        let raw_words = outcome.words.len();
+        let kept_segments = window_segments.len();
+        let kept_words = window_words.len();
         previous_words = window_words.clone();
         segments.extend(window_segments);
         words.extend(window_words);
@@ -368,6 +389,10 @@ pub fn transcribe_macro(
                 .map(|cut| (start_sample / SAMPLES_PER_MS) as i64 + cut),
             overlap_ms: previous_overlap_ms,
             cut_without_pause: window.cut_without_pause,
+            raw_segments,
+            raw_words,
+            kept_segments,
+            kept_words,
             carried_tokens: carried,
             prompt_reject,
             first_carried_token: first_carried,

@@ -57,7 +57,10 @@ pub mod worker;
 
 pub use cancel::CancelToken;
 pub use engine::{resolve_engine, resolve_for, EngineAvailability, EngineDecision, EngineId};
-pub use live::{LiveConfig, LiveDecodeSettings, LiveDecoder, LiveResult, LiveSession, LiveWindow};
+pub use live::{
+    energy_window_has_speech, LiveConfig, LiveDecodeSettings, LiveDecoder, LiveResult, LiveSession,
+    LiveVadMode, LiveWindow,
+};
 pub use parakeet::{ParakeetCache, ParakeetRecognizer, ParakeetResult};
 pub use pipeline::{model_id_from_path, parse_lang, transcribe_file, PipelineOutcome};
 pub use prompt_budget::{measure_model, ModelTokenizer};

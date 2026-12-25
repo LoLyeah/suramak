@@ -2712,6 +2712,33 @@ impl Runtime {
         }
     }
 
+    /// Builds the M7 + M29.5 live partial configuration for desktop recording.
+    ///
+    /// Uses VAD pacing so silent windows skip redundant Whisper decodes while
+    /// keeping the full-file Stop pass 100 % untouched. When built with
+    /// `vad-chunking` and a local `silero_vad.onnx` model exists, upgrades the
+    /// provisional gate to Silero v5 (with automatic fallback to frame-RMS).
+    fn live_config(&self) -> live::LiveConfig {
+        let config = live::LiveConfig::vad_paced();
+        #[cfg(feature = "vad-chunking")]
+        {
+            let silero_path = std::env::var_os("SURAMAK_VAD_MODEL_PATH")
+                .map(PathBuf::from)
+                .filter(|path| path.is_file())
+                .or_else(|| {
+                    let candidate = self.models_dir.join("silero_vad.onnx");
+                    candidate.is_file().then_some(candidate)
+                });
+            if let Some(model_path) = silero_path {
+                return config.with_vad_mode(live::LiveVadMode::Silero {
+                    model_path,
+                    config: suramak_asr::vad::VadConfig::default(),
+                });
+            }
+        }
+        config
+    }
+
     /// Starts the live transcription machinery for the session just opened (M7).
     ///
     /// Best-effort by design: a recording without live partials is still a
@@ -2719,7 +2746,7 @@ impl Runtime {
     /// problems are logged, never fatal. The decode thread loads the model
     /// lazily on the first window (~`step_ms` into the recording).
     fn start_live(&mut self) {
-        let config = live::LiveConfig::default();
+        let config = self.live_config();
         let session = match live::LiveSession::new(config.clone()) {
             Ok(session) => session,
             Err(err) => {
@@ -2762,6 +2789,7 @@ impl Runtime {
             step_ms = config.step_ms,
             overlap_ms = config.overlap_ms,
             max_queued = config.max_queued,
+            vad_pacing = config.vad_mode.label(),
             "live transcription armed for this recording"
         );
         self.live = Some(LiveCapture {
@@ -4100,6 +4128,7 @@ impl LiveCapture {
         let rotations = usize::from(self.rotator.push(&mixed).is_some());
 
         let skipped_before = self.session.skipped_windows();
+        let silent_before = self.session.silent_windows_skipped();
         let busy = self.decoder.is_decoding();
         for window in self.session.push_audio(&mixed, busy) {
             if let Some(evicted) = self.decoder.submit(window) {
@@ -4109,6 +4138,13 @@ impl LiveCapture {
                     "live: dropped the oldest window (the decoder queue is full)"
                 );
             }
+        }
+        let silent_skipped = self.session.silent_windows_skipped();
+        if silent_skipped != silent_before {
+            tracing::debug!(
+                silent_skipped,
+                "live: skipped silent window (VAD-paced provisional gate)"
+            );
         }
         let skipped = self.session.skipped_windows();
         if skipped != skipped_before {

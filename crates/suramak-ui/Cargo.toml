@@ -109,6 +109,10 @@ capture = ["suramak-asr/capture"]
 parakeet = ["suramak-asr/parakeet"]
 # M29.1: Vulkan GPU backend for whisper.cpp on Windows/Linux (default OFF).
 vulkan = ["suramak-asr/vulkan"]
+# M29.5: Silero v5 ONNX VAD pacing for provisional live partials (forwards to
+# suramak-asr's `vad-chunking` feature; default OFF — desktop live partials
+# already use the zero-dependency frame-RMS VAD gate out of the box).
+vad-chunking = ["suramak-asr/vad-chunking"]
 # M10B: Apple SpeechTranscriber (forwards to suramak-asr's `speech-transcriber`
 # feature). OFF by default; macOS 26+ builds only (the `speech` crate is a Swift
 # bridge). The Settings "Fast engine (experimental)" toggle drives it.

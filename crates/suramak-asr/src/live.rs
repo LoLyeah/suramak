@@ -88,13 +88,136 @@ pub const MAX_QUEUED_RANGE: std::ops::RangeInclusive<usize> = 1..=8;
 /// timestamps are centiseconds; 50 ms is below any word).
 pub const MERGE_TOLERANCE_MS: i64 = 50;
 
-/// Live window cadence and backlog policy (M7).
+/// Frame width for the zero-dependency live energy VAD gate: 512 samples
+/// (32 ms at 16 kHz, matching Silero v5's native `vad::FEED_SAMPLES` window).
+pub const VAD_FRAME_SAMPLES: usize = 512;
+
+/// Default frame-RMS threshold for [`LiveVadMode::Energy`] (~−42 dBFS):
+/// suppresses digital silence and quiet room hum while admitting quiet speech.
+pub const DEFAULT_VAD_RMS_THRESHOLD: f32 = 0.008;
+
+/// Default minimum total voiced audio inside a closed live window for
+/// [`LiveVadMode::Energy`] (120 ms ≈ four 32 ms frames): filters isolated
+/// keyboard clicks while preserving short 200–300 ms interjections.
+pub const DEFAULT_VAD_MIN_SPEECH_MS: u32 = 120;
+
+/// Pure, zero-dependency speech detector over 16 kHz mono PCM (M29.5).
+///
+/// Splits `samples` into [`VAD_FRAME_SAMPLES`] (512-sample / 32 ms) frames and
+/// checks whether the total duration of frames whose RMS reaches
+/// `rms_threshold` meets `min_speech_ms`. Used strictly to skip redundant
+/// silence windows during provisional live partials; never touches the final
+/// Stop pass.
+pub fn energy_window_has_speech(
+    samples: &[f32],
+    sample_rate: u32,
+    rms_threshold: f32,
+    min_speech_ms: u32,
+) -> bool {
+    if samples.is_empty() || sample_rate == 0 || !rms_threshold.is_finite() || rms_threshold < 0.0 {
+        return false;
+    }
+    let threshold_sq = f64::from(rms_threshold) * f64::from(rms_threshold);
+    let min_samples = ms_to_samples(min_speech_ms, sample_rate).max(1);
+    let mut voiced_samples = 0usize;
+    for frame in samples.chunks(VAD_FRAME_SAMPLES) {
+        let mut sum_sq = 0.0f64;
+        for &sample in frame {
+            let value = f64::from(sample);
+            sum_sq += value * value;
+        }
+        let mean_sq = sum_sq / frame.len() as f64;
+        if mean_sq >= threshold_sq {
+            voiced_samples += frame.len();
+            if voiced_samples >= min_samples {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Speech gate applied to closed provisional live windows (M29.5).
+///
+/// Governs only whether a closed window is sent to Whisper for a provisional
+/// partial update; the full-file Stop pass is completely unaffected.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LiveVadMode {
+    /// Classic M7 fixed cadence: emit every closed window regardless of energy.
+    Off,
+    /// Pure 512-sample (32 ms) frame-RMS gate (zero extra dependencies).
+    Energy {
+        rms_threshold: f32,
+        min_speech_ms: u32,
+    },
+    /// Silero v5 VAD (`crate::vad::window_has_speech`) with automatic fallback
+    /// to [`LiveVadMode::default_energy`] if the model is missing or fails to
+    /// load, so live capture never stalls or errors.
+    #[cfg(feature = "vad-chunking")]
+    Silero {
+        model_path: PathBuf,
+        config: crate::vad::VadConfig,
+    },
+}
+
+impl LiveVadMode {
+    /// Default zero-dependency energy gate for desktop live partials.
+    pub fn default_energy() -> Self {
+        Self::Energy {
+            rms_threshold: DEFAULT_VAD_RMS_THRESHOLD,
+            min_speech_ms: DEFAULT_VAD_MIN_SPEECH_MS,
+        }
+    }
+
+    /// Short human/log label describing the active VAD pacing mode.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Energy { .. } => "energy",
+            #[cfg(feature = "vad-chunking")]
+            Self::Silero { .. } => "silero",
+        }
+    }
+
+    /// Whether a closed window's new audio contains speech worth decoding.
+    pub fn window_has_speech(&self, new_samples: &[f32], sample_rate: u32) -> bool {
+        match self {
+            Self::Off => true,
+            Self::Energy {
+                rms_threshold,
+                min_speech_ms,
+            } => energy_window_has_speech(new_samples, sample_rate, *rms_threshold, *min_speech_ms),
+            #[cfg(feature = "vad-chunking")]
+            Self::Silero { model_path, config } => {
+                match crate::vad::window_has_speech(model_path, new_samples, config) {
+                    Ok(has_speech) => has_speech,
+                    Err(err) => {
+                        tracing::debug!(
+                            error = %err,
+                            "live VAD: Silero unavailable, falling back to energy gate"
+                        );
+                        energy_window_has_speech(
+                            new_samples,
+                            sample_rate,
+                            DEFAULT_VAD_RMS_THRESHOLD,
+                            DEFAULT_VAD_MIN_SPEECH_MS,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Live window cadence and backlog policy (M7 + M29.5 VAD pacing).
 ///
 /// The defaults sit inside the workorder bounds (cadence 4–6 s, overlap
 /// 1–2 s): a window closes every 4 s of new audio and carries the previous
 /// 1.5 s of context into its head, so words spoken across a boundary decode
-/// with their context.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// with their context. [`LiveConfig::default`] keeps `vad_mode = Off` for
+/// deterministic M7 cadence compatibility; [`LiveConfig::vad_paced`] enables
+/// provisional silence gating for real recordings.
+#[derive(Debug, Clone, PartialEq)]
 pub struct LiveConfig {
     /// Sample rate of the live stream — the one recording rate (16 kHz).
     pub sample_rate: u32,
@@ -104,6 +227,8 @@ pub struct LiveConfig {
     pub overlap_ms: u32,
     /// Bound of the decoder's window queue (drop-oldest past this).
     pub max_queued: usize,
+    /// Provisional silence gate (M29.5).
+    pub vad_mode: LiveVadMode,
 }
 
 impl Default for LiveConfig {
@@ -113,11 +238,28 @@ impl Default for LiveConfig {
             step_ms: 4_000,
             overlap_ms: 1_500,
             max_queued: 2,
+            vad_mode: LiveVadMode::Off,
         }
     }
 }
 
 impl LiveConfig {
+    /// Default live configuration with M29.5 VAD pacing enabled (zero-dep
+    /// frame-RMS gate). Silent windows are skipped before Whisper sees them
+    /// while the full-file Stop pass stays untouched.
+    pub fn vad_paced() -> Self {
+        Self {
+            vad_mode: LiveVadMode::default_energy(),
+            ..Self::default()
+        }
+    }
+
+    /// Replaces the VAD pacing mode on this config.
+    pub fn with_vad_mode(mut self, vad_mode: LiveVadMode) -> Self {
+        self.vad_mode = vad_mode;
+        self
+    }
+
     /// Checks the config against the documented bounds.
     pub fn validate(&self) -> Result<(), String> {
         if self.sample_rate != TARGET_RATE {
@@ -152,6 +294,13 @@ impl LiveConfig {
                 MAX_QUEUED_RANGE.start(),
                 MAX_QUEUED_RANGE.end()
             ));
+        }
+        if let LiveVadMode::Energy { rms_threshold, .. } = &self.vad_mode {
+            if !rms_threshold.is_finite() || *rms_threshold < 0.0 {
+                return Err(format!(
+                    "VAD RMS threshold {rms_threshold} must be finite and non-negative"
+                ));
+            }
         }
         Ok(())
     }
@@ -242,6 +391,7 @@ pub struct LiveScheduler {
     /// Session index at which the pending window closes.
     next_boundary: usize,
     skipped: u64,
+    silent_skipped: u64,
     emitted: u64,
 }
 
@@ -258,6 +408,7 @@ impl LiveScheduler {
             window_start: 0,
             next_boundary: step,
             skipped: 0,
+            silent_skipped: 0,
             emitted: 0,
         })
     }
@@ -270,6 +421,13 @@ impl LiveScheduler {
     /// up (a single `push` may therefore return several windows when a long
     /// stall is followed by an idle decoder — the queue bound handles the
     /// rest).
+    ///
+    /// When [`LiveConfig::vad_mode`] is active (M29.5) and the decoder is idle,
+    /// a closed window whose new audio contains no speech is skipped without
+    /// hitting Whisper and counted separately in
+    /// [`LiveScheduler::silent_windows_skipped`] (never inflating backlog
+    /// [`LiveScheduler::skipped_windows`]); the overlap tail is preserved so
+    /// the next spoken window still receives full pre-roll context.
     pub fn push(&mut self, samples: &[f32], decoder_busy: bool) -> Vec<LiveWindow> {
         self.buffer.extend_from_slice(samples);
         self.frontier += samples.len();
@@ -285,9 +443,23 @@ impl LiveScheduler {
                 self.next_boundary += step;
                 continue;
             }
+            let new_lo = self.window_start - self.buffer_start;
+            let hi = self.next_boundary - self.buffer_start;
+            if !self
+                .config
+                .vad_mode
+                .window_has_speech(&self.buffer[new_lo..hi], self.config.sample_rate)
+            {
+                // M29.5: provisional silence gate — advance past this silent
+                // span without wasting a Whisper pass, keeping the overlap tail
+                // for the next spoken window.
+                self.silent_skipped += 1;
+                self.window_start = self.next_boundary;
+                self.next_boundary += step;
+                continue;
+            }
             let window_start = self.window_start.saturating_sub(overlap);
             let lo = window_start - self.buffer_start;
-            let hi = self.next_boundary - self.buffer_start;
             windows.push(LiveWindow {
                 seq: self.emitted,
                 start_sample: window_start,
@@ -313,6 +485,12 @@ impl LiveScheduler {
     /// Windows skipped by the backlog guard this session.
     pub fn skipped_windows(&self) -> u64 {
         self.skipped
+    }
+
+    /// Silent windows skipped by M29.5 VAD pacing this session (kept separate
+    /// from backlog [`Self::skipped_windows`]).
+    pub fn silent_windows_skipped(&self) -> u64 {
+        self.silent_skipped
     }
 
     /// Windows emitted for decode this session.
@@ -511,6 +689,12 @@ impl LiveSession {
     /// Windows skipped by the backlog guard this session.
     pub fn skipped_windows(&self) -> u64 {
         self.scheduler.skipped_windows()
+    }
+
+    /// Silent windows skipped by M29.5 VAD pacing this session (separate from
+    /// backlog skips).
+    pub fn silent_windows_skipped(&self) -> u64 {
+        self.scheduler.silent_windows_skipped()
     }
 
     /// Windows emitted for decode this session.
@@ -1290,5 +1474,181 @@ mod tests {
         assert!(decoder.submit(window(0, 0, 0, 16_000)).is_some());
         assert!(decoder.take_results().is_empty());
         drop(decoder);
+    }
+
+    // ---- M29.5: VAD-paced provisional live partials -------------------------
+
+    fn silence_tick() -> Vec<f32> {
+        vec![0.0; 1_600]
+    }
+
+    fn voiced_tick(amplitude: f32) -> Vec<f32> {
+        (0..1_600)
+            .map(|i| amplitude * (2.0 * std::f32::consts::PI * 220.0 * i as f32 / 16_000.0).sin())
+            .collect()
+    }
+
+    #[test]
+    fn energy_vad_rejects_silence_and_brief_clicks_but_admits_speech() {
+        let silence = vec![0.0f32; 64_000];
+        assert!(!energy_window_has_speech(
+            &silence,
+            TARGET_RATE,
+            DEFAULT_VAD_RMS_THRESHOLD,
+            DEFAULT_VAD_MIN_SPEECH_MS,
+        ));
+
+        // Low room hum (~0.001 RMS) stays below the 0.008 threshold.
+        let hum = vec![0.001f32; 64_000];
+        assert!(!energy_window_has_speech(
+            &hum,
+            TARGET_RATE,
+            DEFAULT_VAD_RMS_THRESHOLD,
+            DEFAULT_VAD_MIN_SPEECH_MS,
+        ));
+
+        // A single 32 ms click (512 samples) is shorter than 120 ms → rejected.
+        let mut click = vec![0.0f32; 64_000];
+        for sample in &mut click[10_000..10_512] {
+            *sample = 0.5;
+        }
+        assert!(!energy_window_has_speech(
+            &click,
+            TARGET_RATE,
+            DEFAULT_VAD_RMS_THRESHOLD,
+            DEFAULT_VAD_MIN_SPEECH_MS,
+        ));
+
+        // A 300 ms voiced interjection (4,800 samples) is admitted.
+        let mut cue = vec![0.0f32; 64_000];
+        for (i, sample) in cue[16_000..20_800].iter_mut().enumerate() {
+            *sample = 0.08 * (2.0 * std::f32::consts::PI * 220.0 * i as f32 / 16_000.0).sin();
+        }
+        assert!(energy_window_has_speech(
+            &cue,
+            TARGET_RATE,
+            DEFAULT_VAD_RMS_THRESHOLD,
+            DEFAULT_VAD_MIN_SPEECH_MS,
+        ));
+    }
+
+    #[test]
+    fn vad_paced_pure_silence_emits_zero_windows_and_never_inflates_backlog() {
+        let mut session = LiveSession::new(LiveConfig::vad_paced()).expect("valid vad config");
+        let mut emitted = Vec::new();
+        // 16 s of pure silence (4 cadence windows).
+        for _ in 0..160 {
+            emitted.extend(session.push_audio(&silence_tick(), false));
+        }
+        assert!(emitted.is_empty(), "silent windows must not hit Whisper");
+        assert_eq!(session.emitted_windows(), 0);
+        assert_eq!(session.silent_windows_skipped(), 4);
+        assert_eq!(
+            session.skipped_windows(),
+            0,
+            "VAD silence skips must never inflate backlog skipped_windows"
+        );
+    }
+
+    #[test]
+    fn vad_paced_alternating_speech_and_silence_keeps_pre_roll_context() {
+        let config = LiveConfig::vad_paced();
+        let overlap = config.overlap_samples();
+        let mut session = LiveSession::new(config).expect("valid vad config");
+        let mut emitted = Vec::new();
+
+        // 0–4 s: speech → emitted (window 0, seq 0).
+        for _ in 0..40 {
+            emitted.extend(session.push_audio(&voiced_tick(0.1), false));
+        }
+        // 4–12 s: 8 s of silence → 2 silent windows skipped.
+        for _ in 0..80 {
+            emitted.extend(session.push_audio(&silence_tick(), false));
+        }
+        // 12–16 s: speech resumes → emitted (window 1, seq 1) with full 1.5 s pre-roll.
+        for _ in 0..40 {
+            emitted.extend(session.push_audio(&voiced_tick(0.1), false));
+        }
+
+        assert_eq!(emitted.len(), 2, "only the two voiced windows are decoded");
+        assert_eq!(session.emitted_windows(), 2);
+        assert_eq!(session.silent_windows_skipped(), 2);
+        assert_eq!(session.skipped_windows(), 0);
+
+        assert_eq!(
+            (
+                emitted[0].seq,
+                emitted[0].start_sample,
+                emitted[0].end_sample
+            ),
+            (0, 0, 64_000)
+        );
+        assert_eq!(
+            (
+                emitted[1].seq,
+                emitted[1].start_sample,
+                emitted[1].new_start_sample,
+                emitted[1].end_sample
+            ),
+            (1, 192_000 - overlap, 192_000, 256_000)
+        );
+        assert_eq!(
+            emitted[1].samples.len(),
+            64_000 + overlap,
+            "spoken window after silence still carries full 1.5 s pre-roll"
+        );
+    }
+
+    #[test]
+    fn vad_paced_backlog_guard_still_merges_busy_speech_without_starving_capture() {
+        let mut scheduler = LiveScheduler::new(LiveConfig::vad_paced()).expect("valid vad config");
+        let mut emitted = Vec::new();
+
+        // 0–4 s speech while decoder is busy → backlog skip (not a VAD skip).
+        for _ in 0..40 {
+            emitted.extend(scheduler.push(&voiced_tick(0.1), true));
+        }
+        assert!(emitted.is_empty());
+        assert_eq!(scheduler.skipped_windows(), 1);
+        assert_eq!(scheduler.silent_windows_skipped(), 0);
+
+        // 4–8 s speech while decoder is idle → one merged 0–8 s window.
+        for _ in 0..40 {
+            emitted.extend(scheduler.push(&voiced_tick(0.1), false));
+        }
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(
+            (emitted[0].start_sample, emitted[0].end_sample),
+            (0, 128_000)
+        );
+        assert_eq!(scheduler.skipped_windows(), 1);
+        assert_eq!(scheduler.silent_windows_skipped(), 0);
+    }
+
+    #[test]
+    fn default_config_preserves_classic_m7_cadence_and_validates_vad_threshold() {
+        let default_cfg = LiveConfig::default();
+        assert_eq!(default_cfg.vad_mode, LiveVadMode::Off);
+        let mut classic = LiveScheduler::new(default_cfg).expect("valid");
+        let mut emitted = Vec::new();
+        for _ in 0..40 {
+            emitted.extend(classic.push(&silence_tick(), false));
+        }
+        assert_eq!(
+            emitted.len(),
+            1,
+            "LiveConfig::default keeps M7 fixed cadence on silence"
+        );
+
+        let bad_neg = LiveConfig::default().with_vad_mode(LiveVadMode::Energy {
+            rms_threshold: -0.01,
+            min_speech_ms: 120,
+        });
+        assert!(bad_neg.validate().is_err());
+        let bad_nan = LiveConfig::default().with_vad_mode(LiveVadMode::Energy {
+            rms_threshold: f32::NAN,
+            min_speech_ms: 120,
+        });
+        assert!(bad_nan.validate().is_err());
     }
 }
