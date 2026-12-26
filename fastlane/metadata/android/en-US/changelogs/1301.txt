@@ -1,0 +1,4 @@
+• Fixed Light, Dark, and System appearance switching in Settings (including crisp Light Mode card rendering and OS night-mode sync)
+• Added two-tap delete for downloaded Whisper models in Settings with clean fallback when removing the active model
+• Fixed tapping Notes and Export in the transcript editor so both sheets open reliably
+• Locked background transcript scrolling while speaker-tag and other modal sheets are open

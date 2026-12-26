@@ -4,6 +4,15 @@ All notable changes to Suramak. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+## [0.13.1] - 2026-12-26
+
+### Fixed
+- **macOS launch crash on release bundles:** Scoped `CARGO_PROFILE_RELEASE_LTO=thin`, `CODEGEN_UNITS=1`, and `STRIP=symbols` in `.github/workflows/release.yml` away from `macos-app` so macOS bundles no longer strip ObjC/Swift runtime metadata across `objc2`/`winit`/Sparkle/`SpeechBridge`; hardened `scripts/make-app.sh` with `plutil -lint`, explicit signing of Sparkle's `Autoupdate` helper and `suramak-cli`, and `codesign --verify --deep --strict`; added a pre-packaging `SURAMAK_SMOKE_SECS=3` live GUI launch smoke gate on `macos-26`.
+- **Android Light / Dark mode switching & Light-mode frost rendering:** Wired compact Settings appearance chips and Android's `UI_MODE_NIGHT_MASK` to re-resolve `CompactApp::theme`, reinstall `egui::Visuals` immediately, and persist cleanly; switched Android's `wgpu` surface from linear `Rgba8UnormSrgb` to `egui_wgpu::preferred_framebuffer_format` (`Rgba8Unorm`/`Bgra8Unorm`) so Light Mode's white frosted cards and sheets render crisp warm paper instead of darkened gray.
+- **Android downloaded model deletion:** Added a two-tap delete control on downloaded Whisper models in compact Settings wired through `CompactShell` and `CompactHost` (`delete_model`), removing files from disk, refreshing disk truth, and falling back cleanly to another verified model (or blocking recording honestly) when the active model is deleted.
+- **Android Notes and Export sheets unpressable:** Deferred `open_notes_sheet` and `open_export_sheet` in the compact editor until after `state.editor` is restored for the frame so tapping **Notes** or **Export** opens its sheet reliably.
+- **Android speaker-tag sheets no longer scroll the background:** Mounted compact modal sheets on `egui::Order::Foreground` (with the Undo snackbar on `Order::Tooltip`), absorbed pointer clicks/drags across the full scrim, and locked underlying `ScrollArea`s (`ScrollSource::NONE`) while any sheet is open.
+
 ## [0.13.0] - 2026-12-25
 
 ### Added

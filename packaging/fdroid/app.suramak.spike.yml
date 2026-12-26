@@ -20,9 +20,9 @@ RepoType: git
 Repo: https://github.com/LoLyeah/suramak.git
 
 Builds:
-  - versionName: 0.13.0
-    versionCode: 1300
-    commit: v0.13.0
+  - versionName: 0.13.1
+    versionCode: 1301
+    commit: v0.13.1
     subdir: android
     gradle:
       - yes
@@ -41,5 +41,5 @@ Builds:
 
 AutoUpdateMode: Version v%v
 UpdateCheckMode: Tags ^v[0-9]+\.[0-9]+\.[0-9]+$
-CurrentVersion: 0.13.0
-CurrentVersionCode: 1300
+CurrentVersion: 0.13.1
+CurrentVersionCode: 1301
