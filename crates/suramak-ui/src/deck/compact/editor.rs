@@ -89,6 +89,8 @@ pub fn ui(
         },
     );
     let mut left_editor = false;
+    let mut open_notes = false;
+    let mut open_export = false;
     if back {
         state.back(now);
         left_editor = state.nav.current() != super::model::CompactRoute::Editor;
@@ -101,9 +103,7 @@ pub fn ui(
             editor.cancel_edit();
             actions.push(CompactAction::DismissKeyboard);
         }
-        if let Some(action) = state.open_notes_sheet(now) {
-            actions.push(action);
-        }
+        open_notes = true;
     }
 
     // --- meta line ---------------------------------------------------------
@@ -248,6 +248,9 @@ pub fn ui(
             .layout(Layout::top_down(Align::Min)),
     );
     let mut scroll = ScrollArea::vertical().auto_shrink([false, false]);
+    if state.sheet.is_some() {
+        scroll = scroll.scroll_source(egui::containers::scroll_area::ScrollSource::NONE);
+    }
     // M22C: a Library hit lands on its segment (the existing seek path), so
     // the first editor frame scrolls that row into view. The flag is consumed
     // once; later frames leave the reader's own scroll alone.
@@ -976,12 +979,20 @@ pub fn ui(
             editor.cancel_edit();
             actions.push(CompactAction::DismissKeyboard);
         }
-        state.open_export_sheet(now);
+        open_export = true;
     }
     a11y::record_button(ui, export_btn, "Export", true);
 
     if !left_editor {
         state.editor = Some(editor);
+        // Open sheets that read `state.editor` only after putting it back.
+        if open_notes {
+            if let Some(action) = state.open_notes_sheet(now) {
+                actions.push(action);
+            }
+        } else if open_export {
+            state.open_export_sheet(now);
+        }
     }
     actions
 }

@@ -601,4 +601,34 @@ mod tests {
         ));
         assert!(state.complete_first_run().is_empty(), "only once");
     }
+
+    #[test]
+    fn first_run_modal_draws_all_three_steps_without_panicking() {
+        let mut state = AppState::new();
+        state.on_models_loaded(rows());
+        state.open_first_run(AfterRecording::TranscribeNow);
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        for theme in [crate::theme::AppTheme::Dark, crate::theme::AppTheme::Light] {
+            state.theme = theme;
+            crate::theme::install(&ctx, theme, false);
+            for step in [Step::Model, Step::Recording, Step::TryIt] {
+                state.first_run.as_mut().expect("first_run").step = step;
+                let output = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0))),
+                        time: Some(1.0),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        let _ = crate::app::views::draw(ctx, &mut state);
+                    },
+                );
+                assert!(
+                    !output.shapes.is_empty(),
+                    "first_run step {step:?} in {theme:?} must render"
+                );
+            }
+        }
+    }
 }

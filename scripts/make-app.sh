@@ -49,6 +49,7 @@ cp "packaging/Info.plist" "$APP/Contents/Info.plist"
 # marketing version comes from the repo plist, kept in sync by scripts/bump_version.py.
 BUILD="$(git rev-list --count HEAD 2>/dev/null || echo 0)"
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD" "$APP/Contents/Info.plist"
+plutil -lint "$APP/Contents/Info.plist"
 
 # App icon: build AppIcon.icns from the generated iconset (iconutil, macOS) and bundle it.
 ICONSET="assets/logo/icons/macos/AppIcon.iconset"
@@ -94,12 +95,18 @@ fi
 # live inside Sparkle.framework, so they must be signed before the framework
 # itself, which must be signed before the app that seals it.
 if [[ -d "$APP/Contents/Frameworks" ]]; then
+  if [[ -f "$APP/Contents/Frameworks/Sparkle.framework/Versions/B/Autoupdate" ]]; then
+    codesign --force --sign - "$APP/Contents/Frameworks/Sparkle.framework/Versions/B/Autoupdate"
+  fi
   while IFS= read -r -d '' nested; do
     codesign --force --sign - "$nested"
   done < <(find "$APP/Contents/Frameworks" -depth \
     \( -name '*.xpc' -o -name '*.app' -o -name '*.dylib' -o -name '*.framework' \) -print0)
 fi
+if [[ -f "$APP/Contents/MacOS/suramak-cli" ]]; then
+  codesign --force --sign - "$APP/Contents/MacOS/suramak-cli"
+fi
 codesign --force --sign - "$APP"
-codesign --verify --verbose=2 "$APP"
+codesign --verify --deep --strict --verbose=2 "$APP"
 
 echo "built $APP"

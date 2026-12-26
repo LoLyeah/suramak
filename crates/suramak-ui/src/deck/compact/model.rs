@@ -21,8 +21,23 @@ use suramak_core::transcript::{Segment, Transcript, WordTiming};
 use uuid::Uuid;
 
 use crate::deck::nav::{BackOutcome, NavStack};
-use crate::deck::theme::AppTheme;
+use crate::deck::theme::{AppTheme, SystemTheme};
 use crate::notes_sheet::NotesSheet;
+
+/// Resolves the phone's effective theme from the user's Appearance setting and
+/// the OS-reported night mode. Defaults to Dark when the OS has not reported a
+/// theme yet so headless tests and first frames match the compact profile's
+/// established baseline.
+pub fn resolve_compact_theme(setting: Appearance, system: Option<SystemTheme>) -> AppTheme {
+    match setting {
+        Appearance::Light => AppTheme::Light,
+        Appearance::Dark => AppTheme::Dark,
+        Appearance::System => match system {
+            Some(SystemTheme::Light) => AppTheme::Light,
+            Some(SystemTheme::Dark) | None => AppTheme::Dark,
+        },
+    }
+}
 
 use super::motion::{ListAnim, ProgressAnim, SheetAnim};
 
@@ -1820,8 +1835,12 @@ pub struct CompactApp {
     /// the Android shell sets [`super::settings::ANDROID_MIN_CLEARANCE`].
     pub clearance_floor: f32,
     pub reduce_motion: bool,
+    /// The OS-reported light/dark mode on Android (`None` before reported).
+    pub system_theme: Option<SystemTheme>,
     /// The resolved token ladder (the host resolves System against the OS).
     pub theme: AppTheme,
+    /// Two-tap delete confirmation state for a downloaded model in Settings.
+    pub confirm_delete_model: Option<String>,
     pub version: String,
     /// Deep link that arrived before the library row could be loaded.
     pub pending_open: Option<Uuid>,
@@ -1884,6 +1903,7 @@ impl CompactApp {
     pub fn new(settings: CompactSettings) -> Self {
         let onboarding_mode = settings.after_recording;
         let pending_language = settings.language.clone();
+        let theme = resolve_compact_theme(settings.appearance, None);
         Self {
             nav: NavStack::new(CompactRoute::Library),
             transcripts: Vec::new(),
@@ -1938,7 +1958,9 @@ impl CompactApp {
             insets: Insets::default(),
             clearance_floor: 0.0,
             reduce_motion: false,
-            theme: AppTheme::Dark,
+            system_theme: None,
+            theme,
+            confirm_delete_model: None,
             version: env!("CARGO_PKG_VERSION").to_string(),
             pending_open: None,
             pending_recordings: Vec::new(),
@@ -2701,6 +2723,7 @@ impl CompactApp {
     /// Opens Settings (a push; back returns to the Library).
     pub fn open_settings(&mut self, now: f64) {
         self.sheet = None;
+        self.confirm_delete_model = None;
         self.nav.push(CompactRoute::Settings, now);
     }
 
@@ -2736,6 +2759,7 @@ impl CompactApp {
             self.status = None;
             return BackOutcome::Dismissed;
         }
+        self.confirm_delete_model = None;
         self.nav.back(false, now)
     }
 
@@ -2833,6 +2857,22 @@ impl CompactApp {
             || self.list_anim.is_animating()
             || !self.job_progress.is_done()
             || self.editor.as_ref().is_some_and(|editor| editor.playing)
+    }
+
+    /// Marks that state changed outside an input event so the host repaints once.
+    pub fn request_frame(&mut self) {
+        self.frame_request = true;
+    }
+
+    /// Updates the OS-reported light/dark theme and re-resolves `self.theme`
+    /// when `Appearance::System` is active.
+    pub fn set_system_theme(&mut self, system: Option<SystemTheme>) {
+        self.system_theme = system;
+        let next = resolve_compact_theme(self.settings.appearance, self.system_theme);
+        if self.theme != next {
+            self.theme = next;
+            self.frame_request = true;
+        }
     }
 
     /// A worker event (job progress, completion) asks the host to wake the
@@ -3423,7 +3463,14 @@ impl CompactApp {
                     .collect();
                 self.refresh_models(&installed);
             }
-            CompactSetting::Appearance(appearance) => self.settings.appearance = appearance,
+            CompactSetting::Appearance(appearance) => {
+                self.settings.appearance = appearance;
+                let next = resolve_compact_theme(appearance, self.system_theme);
+                if self.theme != next {
+                    self.theme = next;
+                    self.frame_request = true;
+                }
+            }
             CompactSetting::KeepAudio(keep) => self.settings.keep_audio = keep,
             CompactSetting::FirstRunSeen(seen) => self.first_run_seen = seen,
             CompactSetting::WatchEnabled(enabled) => {

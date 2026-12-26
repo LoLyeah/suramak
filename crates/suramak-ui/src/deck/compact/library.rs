@@ -336,12 +336,17 @@ pub fn ui(
                     .max_rect(list_rect)
                     .layout(Layout::top_down(Align::Min)),
             );
-            let output = ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .scroll_source(egui::containers::scroll_area::ScrollSource {
+            let scroll_source = if state.sheet.is_some() {
+                egui::containers::scroll_area::ScrollSource::NONE
+            } else {
+                egui::containers::scroll_area::ScrollSource {
                     drag: true,
                     ..Default::default()
-                })
+                }
+            };
+            let output = ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .scroll_source(scroll_source)
                 .show(&mut child, |ui| {
                     // M28: saved (untranscribed) recordings appear above transcripts.
                     if !pending_rows.is_empty() {
@@ -488,12 +493,17 @@ pub fn ui(
                     .max_rect(list_rect)
                     .layout(Layout::top_down(Align::Min)),
             );
-            ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .scroll_source(egui::containers::scroll_area::ScrollSource {
+            let scroll_source = if state.sheet.is_some() {
+                egui::containers::scroll_area::ScrollSource::NONE
+            } else {
+                egui::containers::scroll_area::ScrollSource {
                     drag: true,
                     ..Default::default()
-                })
+                }
+            };
+            ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .scroll_source(scroll_source)
                 .show(&mut child, |ui| {
                     for (index, row) in title_hits.iter().enumerate() {
                         let (rect, _) =

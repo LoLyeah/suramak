@@ -74,6 +74,7 @@ object UiBridge {
         report: app.suramak.models.DeviceMemory.Report,
         freeBytes: Long? = null,
         reduceMotion: Boolean? = null,
+        systemDark: Boolean? = null,
     ): JSONObject {
         val request = JSONObject()
             .put("op", "device")
@@ -83,8 +84,13 @@ object UiBridge {
             .put("arm64", report.arm64)
         freeBytes?.let { request.put("free_bytes", it) }
         reduceMotion?.let { request.put("reduce_motion", it) }
+        systemDark?.let { request.put("system_dark", it) }
         return dispatch(request)
     }
+
+    /** Reports the current Android system night mode so `Appearance::System` follows the OS. */
+    fun systemTheme(dark: Boolean): JSONObject =
+        dispatch(JSONObject().put("op", "system_theme").put("dark", dark))
 
     /**
      * Stages one export through the M15 serializer. The reply carries `job`,

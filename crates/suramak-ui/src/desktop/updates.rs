@@ -1318,6 +1318,66 @@ mod tests {
         );
     }
 
+    #[test]
+    fn macos_release_job_avoids_symbol_stripping_lto_and_runs_launch_smoke() {
+        let workflow = repo_file(".github/workflows/release.yml");
+        let jobs_start = workflow.find("\njobs:").expect("jobs section");
+        let top_header = &workflow[..jobs_start];
+        for forbidden in [
+            "CARGO_PROFILE_RELEASE_LTO",
+            "CARGO_PROFILE_RELEASE_CODEGEN_UNITS",
+            "CARGO_PROFILE_RELEASE_STRIP",
+        ] {
+            assert!(
+                !top_header.contains(forbidden),
+                "release.yml must not set {forbidden} globally (it breaks macOS objc2/Swift bundles)"
+            );
+        }
+        let macos_start = workflow.find("  macos-app:").expect("macos-app job");
+        let linux_start = workflow.find("  linux-app:").expect("linux-app job");
+        let macos_job = &workflow[macos_start..linux_start];
+        for forbidden in [
+            "CARGO_PROFILE_RELEASE_LTO:",
+            "CARGO_PROFILE_RELEASE_CODEGEN_UNITS:",
+            "CARGO_PROFILE_RELEASE_STRIP:",
+        ] {
+            assert!(
+                !macos_job.contains(forbidden),
+                "macos-app must stay on [profile.release] without {forbidden}"
+            );
+        }
+        assert!(
+            macos_job.contains("plutil -lint dist/Suramak.app/Contents/Info.plist"),
+            "macos-app must lint Info.plist before packaging"
+        );
+        assert!(
+            macos_job.contains("codesign --verify --deep --strict"),
+            "macos-app must run strict deep codesign verification before packaging"
+        );
+        assert!(
+            macos_job.contains("SURAMAK_SMOKE_SECS=3")
+                && macos_job.contains("Suramak.app/Contents/MacOS/suramak"),
+            "macos-app must run a live GUI launch smoke on the built Suramak.app before packaging"
+        );
+    }
+
+    #[test]
+    fn make_app_validates_plist_and_strict_codesign() {
+        let script = repo_file("scripts/make-app.sh");
+        assert!(
+            script.contains("plutil -lint \"$APP/Contents/Info.plist\""),
+            "make-app.sh must lint Info.plist after stamping CFBundleVersion"
+        );
+        assert!(
+            script.contains("codesign --force --sign - \"$APP/Contents/MacOS/suramak-cli\""),
+            "make-app.sh must sign suramak-cli before sealing the outer app bundle"
+        );
+        assert!(
+            script.contains("codesign --verify --deep --strict --verbose=2 \"$APP\""),
+            "make-app.sh must run strict deep codesign verification"
+        );
+    }
+
     // ---- the appcast step's logic (runs on Linux with a stub tool) ----------
 
     /// The real `generate_appcast` is a macOS tool, but the script's *logic* —

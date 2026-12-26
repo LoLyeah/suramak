@@ -3525,3 +3525,296 @@ fn editor_scrubber_seeks_and_has_no_duplicate_word_chips() {
         "tapping the scrubber bar must emit CompactAction::Seek: {actions:?}"
     );
 }
+
+#[test]
+fn tapping_appearance_chips_switches_theme_and_visuals_immediately() {
+    let mut app = seeded_app();
+    app.open_settings(0.0);
+    app.advance(10.0);
+    app.settings_scroll = Some(360.0);
+
+    let mut h = Harness::new(app);
+    h.frame();
+    h.frame();
+    assert_eq!(h.app.theme, AppTheme::Dark);
+    assert!(h.ctx.style().visuals.dark_mode);
+
+    let light_chip = h.control("Appearance: Light");
+    h.touch(1, egui::TouchPhase::Start, light_chip.center());
+    let actions = h.touch(1, egui::TouchPhase::End, light_chip.center());
+    assert_eq!(h.app.settings.appearance, Appearance::Light);
+    assert_eq!(h.app.theme, AppTheme::Light);
+    assert!(
+        actions.contains(&CompactAction::Setting(
+            compact::CompactSetting::Appearance(Appearance::Light)
+        )),
+        "tapping Light must emit Appearance::Light setting action: {actions:?}"
+    );
+    h.frame();
+    assert!(
+        !h.ctx.style().visuals.dark_mode,
+        "egui Visuals must update to light mode immediately"
+    );
+
+    let dark_chip = h.control("Appearance: Dark");
+    h.touch(2, egui::TouchPhase::Start, dark_chip.center());
+    let actions = h.touch(2, egui::TouchPhase::End, dark_chip.center());
+    assert_eq!(h.app.settings.appearance, Appearance::Dark);
+    assert_eq!(h.app.theme, AppTheme::Dark);
+    assert!(actions.contains(&CompactAction::Setting(
+        compact::CompactSetting::Appearance(Appearance::Dark)
+    )));
+    h.frame();
+    assert!(
+        h.ctx.style().visuals.dark_mode,
+        "egui Visuals must update back to dark mode immediately"
+    );
+
+    h.app.set_system_theme(Some(theme::SystemTheme::Light));
+    let system_chip = h.control("Appearance: System");
+    h.touch(3, egui::TouchPhase::Start, system_chip.center());
+    let _ = h.touch(3, egui::TouchPhase::End, system_chip.center());
+    assert_eq!(h.app.settings.appearance, Appearance::System);
+    assert_eq!(h.app.theme, AppTheme::Light);
+    h.frame();
+    assert!(
+        !h.ctx.style().visuals.dark_mode,
+        "Appearance::System must follow the reported OS light mode"
+    );
+}
+
+#[test]
+fn downloaded_model_delete_requires_two_taps_and_emits_delete_model() {
+    let mut app = seeded_app();
+    app.settings.model_id = "small".to_string();
+    app.seed_device(
+        DeviceProfile::new(16_000_000_000, 10_000_000_000, false, true),
+        &["small".to_string(), "base".to_string()],
+    );
+    app.open_settings(0.0);
+    app.advance(10.0);
+
+    let mut h = Harness::new(app);
+    h.frame();
+    h.frame();
+
+    // Uninstalled models must not render a delete control.
+    let labels: Vec<String> = a11y::controls(&h.ctx)
+        .into_iter()
+        .map(|c| c.label)
+        .collect();
+    assert!(
+        !labels.iter().any(|l| l == "Delete Whisper Tiny"),
+        "uninstalled model must not show a delete control: {labels:?}"
+    );
+    assert!(
+        labels.iter().any(|l| l == "Delete Whisper Base"),
+        "downloaded non-active model must show a delete control: {labels:?}"
+    );
+    assert!(
+        labels.iter().any(|l| l == "Delete Whisper Small"),
+        "downloaded active model must show a delete control: {labels:?}"
+    );
+
+    // First tap on Whisper Base arms confirmation without emitting DeleteModel.
+    let del_base = h.control("Delete Whisper Base");
+    assert!(
+        del_base.width() >= chrome::MIN_TOUCH && del_base.height() >= chrome::MIN_TOUCH,
+        "delete target must meet 48 dp touch floor: {del_base:?}"
+    );
+    h.touch(1, egui::TouchPhase::Start, del_base.center());
+    let actions = h.touch(1, egui::TouchPhase::End, del_base.center());
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, CompactAction::DeleteModel(_))),
+        "first tap must only arm confirmation: {actions:?}"
+    );
+    assert_eq!(h.app.confirm_delete_model.as_deref(), Some("base"));
+
+    // Second tap confirms deletion and emits CompactAction::DeleteModel("base").
+    h.frame();
+    let confirm_base = h.control("Confirm delete Whisper Base");
+    h.touch(2, egui::TouchPhase::Start, confirm_base.center());
+    let actions = h.touch(2, egui::TouchPhase::End, confirm_base.center());
+    assert!(
+        actions.contains(&CompactAction::DeleteModel("base".to_string())),
+        "second tap must emit DeleteModel: {actions:?}"
+    );
+    assert_eq!(h.app.confirm_delete_model, None);
+
+    // Active (InUse) model can also be deleted via two taps.
+    h.frame();
+    let del_small = h.control("Delete Whisper Small");
+    h.touch(3, egui::TouchPhase::Start, del_small.center());
+    let _ = h.touch(3, egui::TouchPhase::End, del_small.center());
+    assert_eq!(h.app.confirm_delete_model.as_deref(), Some("small"));
+    h.frame();
+    let confirm_small = h.control("Confirm delete Whisper Small");
+    h.touch(4, egui::TouchPhase::Start, confirm_small.center());
+    let actions = h.touch(4, egui::TouchPhase::End, confirm_small.center());
+    assert!(
+        actions.contains(&CompactAction::DeleteModel("small".to_string())),
+        "confirming delete on active model must emit DeleteModel: {actions:?}"
+    );
+}
+
+#[test]
+fn tapping_notes_and_export_in_editor_opens_sheets() {
+    let mut app = seeded_app();
+    let target = app.transcripts[0].clone();
+    let target_id = target.id;
+    app.open_editor(target, 0.0);
+    app.advance(10.0);
+
+    let mut h = Harness::new(app);
+    h.frame();
+    h.frame();
+
+    // Tapping Notes in the editor app bar must open Sheet::Notes and emit LoadNotes.
+    let notes_rect = h.control("Notes");
+    h.touch(1, egui::TouchPhase::Start, notes_rect.center());
+    let actions = h.touch(1, egui::TouchPhase::End, notes_rect.center());
+    assert_eq!(
+        h.app.sheet,
+        Some(Sheet::Notes),
+        "tapping Notes must open Sheet::Notes even though editor::ui takes state.editor"
+    );
+    assert!(
+        actions.iter().any(|a| matches!(
+            a,
+            CompactAction::LoadNotes { transcript, .. } if *transcript == target_id
+        )),
+        "tapping Notes must emit CompactAction::LoadNotes: {actions:?}"
+    );
+
+    // Dismiss Notes, settle, then tap Export in the bottom transport bar.
+    h.app.back(h.time);
+    h.app.advance(h.time + 1.0);
+    h.frame();
+    assert_eq!(h.app.sheet, None);
+
+    let export_rect = h.control("Export");
+    h.touch(2, egui::TouchPhase::Start, export_rect.center());
+    let _ = h.touch(2, egui::TouchPhase::End, export_rect.center());
+    assert_eq!(
+        h.app.sheet,
+        Some(Sheet::Export),
+        "tapping Export must open Sheet::Export"
+    );
+}
+
+#[test]
+fn dragging_while_speaker_sheet_is_open_does_not_scroll_background() {
+    let mut app = seeded_app();
+    let lines: Vec<String> = (0..24)
+        .map(|i| {
+            format!(
+                "Segment number {} with enough body text to force the transcript to overflow the viewport cleanly.",
+                i + 1
+            )
+        })
+        .collect();
+    let line_refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let long = transcript("Long discussion", "en", &line_refs, 0);
+    app.open_editor(long, 0.0);
+    app.advance(10.0);
+
+    let mut h = Harness::new(app);
+    h.frame();
+    h.frame();
+
+    let first_seg_top = |h: &Harness| -> f32 {
+        a11y::controls(&h.ctx)
+            .into_iter()
+            .find(|c| c.label.starts_with("Segment 1 ·"))
+            .expect("segment 1 present")
+            .rect
+            .top()
+    };
+
+    // Baseline: when no sheet is open, dragging vertically DOES scroll the transcript.
+    let before_baseline = first_seg_top(&h);
+    let screen = compact::phone_screen_rect();
+    let drag_x = screen.center().x;
+    h.touch(1, egui::TouchPhase::Start, egui::pos2(drag_x, 620.0));
+    for step in 1..=6 {
+        h.touch(
+            1,
+            egui::TouchPhase::Move,
+            egui::pos2(drag_x, 620.0 - step as f32 * 40.0),
+        );
+    }
+    h.touch(1, egui::TouchPhase::End, egui::pos2(drag_x, 380.0));
+    h.frame();
+    let after_baseline = first_seg_top(&h);
+    assert!(
+        after_baseline < before_baseline - 20.0,
+        "sanity check: dragging without a sheet must scroll the transcript ({before_baseline} -> {after_baseline})"
+    );
+
+    // Open the Speakers sheet by tapping Tag speakers.
+    let tag_btn = h.control("Tag speakers");
+    h.touch(2, egui::TouchPhase::Start, tag_btn.center());
+    let _ = h.touch(2, egui::TouchPhase::End, tag_btn.center());
+    assert_eq!(h.app.sheet, Some(Sheet::Speakers));
+    h.app.advance(h.time + 1.0);
+    h.frame();
+
+    let locked_top = first_seg_top(&h);
+
+    // Drag across the dimmed scrim above the sheet: background MUST NOT scroll.
+    h.touch(3, egui::TouchPhase::Start, egui::pos2(drag_x, 320.0));
+    for step in 1..=6 {
+        h.touch(
+            3,
+            egui::TouchPhase::Move,
+            egui::pos2(drag_x, 320.0 + step as f32 * 30.0),
+        );
+    }
+    h.touch(3, egui::TouchPhase::End, egui::pos2(drag_x, 500.0));
+    h.frame();
+    assert!(
+        (first_seg_top(&h) - locked_top).abs() < 0.5,
+        "dragging on scrim while Speakers sheet is open must not scroll background ({locked_top} -> {})",
+        first_seg_top(&h)
+    );
+
+    // Drag across the Speakers sheet body itself: background MUST NOT scroll.
+    h.touch(4, egui::TouchPhase::Start, egui::pos2(drag_x, 760.0));
+    for step in 1..=6 {
+        h.touch(
+            4,
+            egui::TouchPhase::Move,
+            egui::pos2(drag_x, 760.0 - step as f32 * 30.0),
+        );
+    }
+    h.touch(4, egui::TouchPhase::End, egui::pos2(drag_x, 580.0));
+    h.frame();
+    assert!(
+        (first_seg_top(&h) - locked_top).abs() < 0.5,
+        "dragging on Speakers sheet body must not scroll background ({locked_top} -> {})",
+        first_seg_top(&h)
+    );
+
+    // Same guarantee for the TurnStrip speaker-tag sheet.
+    h.app.open_turn_strip(0, h.time);
+    h.app.advance(h.time + 1.0);
+    h.frame();
+    let locked_turn_top = first_seg_top(&h);
+    h.touch(5, egui::TouchPhase::Start, egui::pos2(drag_x, 820.0));
+    for step in 1..=6 {
+        h.touch(
+            5,
+            egui::TouchPhase::Move,
+            egui::pos2(drag_x, 820.0 - step as f32 * 35.0),
+        );
+    }
+    h.touch(5, egui::TouchPhase::End, egui::pos2(drag_x, 610.0));
+    h.frame();
+    assert!(
+        (first_seg_top(&h) - locked_turn_top).abs() < 0.5,
+        "dragging while TurnStrip speaker sheet is open must not scroll background ({locked_turn_top} -> {})",
+        first_seg_top(&h)
+    );
+}

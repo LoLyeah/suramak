@@ -80,6 +80,14 @@ pub fn ui(ctx: &egui::Context, state: &mut CompactApp) -> Vec<CompactAction> {
         actions.push(action);
     }
     a11y::begin_frame(ctx);
+    let installed_theme_id = egui::Id::new("suramak-compact-installed-theme");
+    let initial_theme = (state.theme, state.reduce_motion);
+    let theme_needs_install = ctx
+        .data(|data| data.get_temp::<(AppTheme, bool)>(installed_theme_id) != Some(initial_theme));
+    if theme_needs_install {
+        theme::install(ctx, state.theme, state.reduce_motion);
+        ctx.data_mut(|data| data.insert_temp(installed_theme_id, initial_theme));
+    }
     let tokens = theme::tokens(state.theme);
     let motion = Motion::new(state.reduce_motion);
     let screen = ctx.content_rect();
@@ -144,9 +152,10 @@ pub fn ui(ctx: &egui::Context, state: &mut CompactApp) -> Vec<CompactAction> {
         actions.append(&mut route_actions);
     }
 
-    // The sheet layer rides above both screens and absorbs back first
-    // (`CompactApp::back`). Its present/dismiss animation is the slide + scrim
-    // pair; under Reduce Motion the travel is zero and only the fade runs.
+    // The sheet layer rides on `Order::Foreground` above both screens so its
+    // scrim and surface win pointer hit-testing over the background screen and
+    // absorb clicks/drags, while still letting back (`CompactApp::back`) close
+    // it first. Under Reduce Motion the travel is zero and only the fade runs.
     if let Some(sheet) = state.sheet {
         let fade = state.sheet_anim.value().max(0.001);
         // The plan's sheet motion is translateY(100% → 0): the body's slide is
@@ -157,7 +166,22 @@ pub fn ui(ctx: &egui::Context, state: &mut CompactApp) -> Vec<CompactAction> {
         } else {
             state.sheet_anim.value()
         };
-        let mut sheet_ui = layer_ui(&mut ui, screen, fade, 2, state.sheet_anim.is_present());
+        let sheet_layer_id = egui::Id::new("suramak-compact-sheet-layer");
+        let mut sheet_root = Ui::new(
+            ctx.clone(),
+            sheet_layer_id,
+            UiBuilder::new()
+                .layer_id(egui::LayerId::new(egui::Order::Foreground, sheet_layer_id))
+                .max_rect(screen)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        let mut sheet_ui = layer_ui(
+            &mut sheet_root,
+            screen,
+            fade,
+            2,
+            state.sheet_anim.is_present(),
+        );
         let top_guard = state.insets.top + 16.0;
         let ime = state.insets.ime_bottom.max(0.0);
         let sheet_rect = if sheet == Sheet::VoiceNote {
@@ -307,9 +331,9 @@ pub fn ui(ctx: &egui::Context, state: &mut CompactApp) -> Vec<CompactAction> {
         }
     }
 
-    // M23A: the Undo toast is a snackbar — above the sheet layer, so Undo is
-    // reachable while the Speakers sheet is still open and stays visible as
-    // the sheet slides away.
+    // M23A: the Undo toast is a snackbar — on `Order::Tooltip` above the sheet
+    // layer, so Undo is reachable while the Speakers sheet is still open and
+    // stays visible as the sheet slides away.
     if state.undo_toast.is_some() {
         let bands = chrome::bands(
             screen,
@@ -317,12 +341,30 @@ pub fn ui(ctx: &egui::Context, state: &mut CompactApp) -> Vec<CompactAction> {
             state.insets.bottom,
             Some(chrome::BOTTOM_BAR),
         );
+        let toast_layer_id = egui::Id::new("suramak-compact-undo-toast");
+        let mut toast_root = Ui::new(
+            ctx.clone(),
+            toast_layer_id,
+            UiBuilder::new()
+                .layer_id(egui::LayerId::new(egui::Order::Tooltip, toast_layer_id))
+                .max_rect(screen)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        let mut toast_ui = layer_ui(&mut toast_root, screen, 1.0, 3, true);
         actions.extend(speaker_sheets::undo_toast(
-            &mut ui,
+            &mut toast_ui,
             &tokens,
             state,
             bands.bottom_bar,
         ));
+    }
+
+    if (state.theme, state.reduce_motion) != initial_theme {
+        theme::install(ctx, state.theme, state.reduce_motion);
+        ctx.data_mut(|data| {
+            data.insert_temp(installed_theme_id, (state.theme, state.reduce_motion))
+        });
+        ctx.request_repaint();
     }
 
     actions

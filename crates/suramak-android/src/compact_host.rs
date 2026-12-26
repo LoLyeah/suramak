@@ -33,6 +33,7 @@ use suramak_ui::deck::compact::{
     CompactAction, CompactApp, CompactExportFormat, CompactRoute, CompactSetting, CompactSettings,
     CompactSpeakers, LibraryFacets, LibraryHit, Sheet, VoiceNoteView, WatchView,
 };
+use suramak_ui::deck::theme::{AppTheme, SystemTheme};
 
 use crate::export_job::ExportJobs;
 use crate::jobs::HostDirs;
@@ -240,8 +241,10 @@ impl CompactHost {
                 json!({ "ok": true, "foreground": foreground }).to_string()
             }
             "device" => inner.device(&value),
+            "system_theme" => inner.system_theme(&value),
             "download_state" => inner.download_state(),
             "refresh_models" => inner.refresh_models(),
+            "delete_model" => inner.delete_model(&value),
             "export" => inner.prepare_export(&value, false),
             "export_share" => inner.prepare_export(&value, true),
             "export_done" => inner.finish_export(&value),
@@ -459,6 +462,15 @@ impl Inner {
             "auto_transcribe_charging": self.app.settings.auto_transcribe_charging,
             "compress_saved_audio": self.app.settings.compress_saved_audio,
             "language": self.app.settings.language,
+            "appearance": match self.app.settings.appearance {
+                suramak_core::settings::Appearance::Light => "light",
+                suramak_core::settings::Appearance::Dark => "dark",
+                suramak_core::settings::Appearance::System => "system",
+            },
+            "theme": match self.app.theme {
+                AppTheme::Light => "light",
+                AppTheme::Dark => "dark",
+            },
             "pending_recordings": self.app.pending_recordings.len(),
             "recording": self.app.recording,
             "model_id": self.app.settings.model_id,
@@ -769,6 +781,32 @@ impl Inner {
         if let Some(reduce) = value.get("reduce_motion").and_then(Value::as_bool) {
             self.app.reduce_motion = reduce;
         }
+        if let Some(dark) = value.get("system_dark").and_then(Value::as_bool) {
+            let prev = self.app.theme;
+            self.app.set_system_theme(Some(if dark {
+                SystemTheme::Dark
+            } else {
+                SystemTheme::Light
+            }));
+            if self.app.theme != prev {
+                crate::bump_library_generation();
+            }
+        }
+        self.snapshot()
+    }
+
+    fn system_theme(&mut self, value: &Value) -> String {
+        if let Some(dark) = value.get("dark").and_then(Value::as_bool) {
+            let prev = self.app.theme;
+            self.app.set_system_theme(Some(if dark {
+                SystemTheme::Dark
+            } else {
+                SystemTheme::Light
+            }));
+            if self.app.theme != prev {
+                crate::bump_library_generation();
+            }
+        }
         self.snapshot()
     }
 
@@ -877,6 +915,97 @@ impl Inner {
                 self.app.clear_download();
             }
         }
+        self.snapshot()
+    }
+
+    /// Removes a downloaded model's files from `files/models`, refreshes the
+    /// disk truth, and falls back to another verified model when the deleted
+    /// model was active.
+    fn delete_model(&mut self, value: &Value) -> String {
+        let id = value
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let Some(info) = suramak_core::models::find_model(id) else {
+            return error(&format!("unknown model '{id}'"));
+        };
+        let downloading_this = self.app.download.as_ref().is_some_and(|download| {
+            download.model == info.id
+                && matches!(
+                    download.state,
+                    suramak_ui::deck::compact::DownloadState::Running
+                )
+        });
+        if downloading_this {
+            let msg = "Cancel the download before deleting this model";
+            self.app.status = Some((msg.to_string(), true));
+            self.app.request_frame();
+            return error(msg);
+        }
+        let transcribing_active = self.app.settings.model_id == info.id
+            && crate::jobs_host().is_some_and(|jobs| jobs.status().running);
+        if transcribing_active {
+            let msg = "Finish or cancel the active transcription before deleting this model";
+            self.app.status = Some((msg.to_string(), true));
+            self.app.request_frame();
+            return error(msg);
+        }
+
+        let removed = suramak_core::models::remove_model_files(&self.dirs.models_dir, info);
+        self.app.confirm_delete_model = None;
+        if self
+            .app
+            .download
+            .as_ref()
+            .is_some_and(|download| download.model == info.id)
+        {
+            self.app.clear_download();
+        }
+        let disk = self.model_disk_scan();
+        self.app.refresh_model_states(&disk);
+
+        if self.app.settings.model_id == info.id {
+            let fallback = self
+                .app
+                .models
+                .iter()
+                .find(|row| row.id != info.id && row.installed && row.offered && row.recommended)
+                .or_else(|| {
+                    self.app
+                        .models
+                        .iter()
+                        .find(|row| row.id != info.id && row.installed && row.offered)
+                })
+                .map(|row| row.id.clone());
+            let mut settings = Settings::load(&self.settings_path).unwrap_or_default();
+            settings.asr.model_explicitly_chosen = false;
+            if let Some(next_id) = fallback {
+                settings.asr.model_id = next_id.clone();
+                self.app.apply_setting(CompactSetting::Model(next_id));
+            }
+            if let Err(err) = settings.save(&self.settings_path) {
+                log::warn!("SURAMAK-MODEL delete_model settings save failed: {err}");
+            }
+            self.app.refresh_model_states(&disk);
+        }
+
+        let label = self
+            .app
+            .models
+            .iter()
+            .find(|row| row.id == info.id)
+            .map(|row| row.tier_name())
+            .unwrap_or(info.id);
+        self.app.status = Some((
+            if removed {
+                format!("Deleted {label}")
+            } else {
+                format!("{label} was already removed")
+            },
+            false,
+        ));
+        self.app.request_frame();
+        crate::bump_library_generation();
         self.snapshot()
     }
 
@@ -2698,6 +2827,116 @@ mod tests {
             host.with_app(|app| app.update_status.clone()),
             Some(suramak_ui::deck::compact::CompactUpdateStatus::Unconfigured)
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn appearance_setting_and_system_theme_persist_and_resolve_immediately() {
+        let dir = host_dir();
+        let host = CompactHost::new(&dir);
+        let light: Value = serde_json::from_str(
+            &host.dispatch(r#"{"op":"setting","setting":"appearance","value":"light"}"#),
+        )
+        .expect("json");
+        assert_eq!(light["ok"], true);
+        assert_eq!(light["appearance"], "light");
+        assert_eq!(light["theme"], "light");
+        assert_eq!(host.with_app(|app| app.theme), Some(AppTheme::Light));
+
+        // Persisted Light appearance loads immediately as Light on cold restart.
+        let reloaded = CompactHost::new(&dir);
+        assert_eq!(reloaded.with_app(|app| app.theme), Some(AppTheme::Light));
+        assert_eq!(
+            reloaded.with_app(|app| app.settings.appearance),
+            Some(suramak_core::settings::Appearance::Light)
+        );
+
+        let dark: Value = serde_json::from_str(
+            &reloaded.dispatch(r#"{"op":"setting","setting":"appearance","value":"dark"}"#),
+        )
+        .expect("json");
+        assert_eq!(dark["appearance"], "dark");
+        assert_eq!(dark["theme"], "dark");
+
+        // Appearance::System follows Android's reported night mode.
+        let sys: Value = serde_json::from_str(
+            &reloaded.dispatch(r#"{"op":"setting","setting":"appearance","value":"system"}"#),
+        )
+        .expect("json");
+        assert_eq!(sys["appearance"], "system");
+        let os_light: Value =
+            serde_json::from_str(&reloaded.dispatch(r#"{"op":"system_theme","dark":false}"#))
+                .expect("json");
+        assert_eq!(os_light["theme"], "light");
+        let os_dark: Value =
+            serde_json::from_str(&reloaded.dispatch(r#"{"op":"system_theme","dark":true}"#))
+                .expect("json");
+        assert_eq!(os_dark["theme"], "dark");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delete_model_removes_files_refreshes_state_and_handles_active_fallback() {
+        let dir = host_dir();
+        sparse_model(&dir, "small");
+        sparse_model(&dir, "base");
+        sparse_model(&dir, "tiny");
+        let host = CompactHost::new(&dir);
+        let init = device(&host, 8_000_000_000);
+        assert_eq!(init["model_id"], "small");
+        assert_eq!(model_row(&init, "small")["state"], "in_use");
+        assert_eq!(model_row(&init, "base")["state"], "installed");
+        assert_eq!(model_row(&init, "tiny")["state"], "installed");
+
+        // 1. Delete a non-active downloaded model (`base`).
+        let base_info = suramak_core::models::find_model("base").expect("base");
+        let base_path = dir.join("models").join(base_info.hf_file);
+        assert!(base_path.is_file());
+        let after_base: Value =
+            serde_json::from_str(&host.dispatch(r#"{"op":"delete_model","model":"base"}"#))
+                .expect("json");
+        assert_eq!(after_base["ok"], true, "{after_base}");
+        assert!(!base_path.exists(), "deleted model file must be removed");
+        assert_eq!(model_row(&after_base, "base")["state"], "not_downloaded");
+        assert_eq!(model_row(&after_base, "base")["installed"], false);
+        assert_eq!(after_base["model_id"], "small");
+        assert_eq!(model_row(&after_base, "small")["state"], "in_use");
+
+        // 2. Delete the currently active model (`small`) while `tiny` is still installed:
+        //    host removes `small` and cleanly switches active model to verified `tiny`.
+        let small_info = suramak_core::models::find_model("small").expect("small");
+        let small_path = dir.join("models").join(small_info.hf_file);
+        let after_small: Value =
+            serde_json::from_str(&host.dispatch(r#"{"op":"delete_model","model":"small"}"#))
+                .expect("json");
+        assert_eq!(after_small["ok"], true, "{after_small}");
+        assert!(!small_path.exists());
+        assert_eq!(model_row(&after_small, "small")["state"], "not_downloaded");
+        assert_eq!(after_small["model_id"], "tiny");
+        assert_eq!(model_row(&after_small, "tiny")["state"], "in_use");
+        assert_eq!(after_small["can_record"], true);
+        assert_eq!(
+            Settings::load(&dir.join("settings.toml"))
+                .expect("settings")
+                .asr
+                .model_id,
+            "tiny"
+        );
+
+        // 3. Delete the last remaining model (`tiny`): state updates to not_downloaded
+        //    and `can_record` becomes false.
+        let tiny_info = suramak_core::models::find_model("tiny").expect("tiny");
+        let tiny_path = dir.join("models").join(tiny_info.hf_file);
+        let after_tiny: Value =
+            serde_json::from_str(&host.dispatch(r#"{"op":"delete_model","model":"tiny"}"#))
+                .expect("json");
+        assert_eq!(after_tiny["ok"], true, "{after_tiny}");
+        assert!(!tiny_path.exists());
+        assert_eq!(model_row(&after_tiny, "tiny")["state"], "not_downloaded");
+        assert_eq!(after_tiny["can_record"], false);
+        assert_eq!(after_tiny["model_label"], "tiny · not downloaded");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

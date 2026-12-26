@@ -6,6 +6,7 @@ import android.app.PendingIntent
 import android.content.ClipData
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.net.Uri
 import android.graphics.Typeface
 import android.os.Build
@@ -425,6 +426,7 @@ class MainActivity : GameActivity() {
                 DeviceMemory.read(this),
                 freeBytes = DeviceMemory.freeBytes(this),
                 reduceMotion = reduceMotionEnabled(),
+                systemDark = systemDarkEnabled(),
             )
             nativeSetReduceMotion(reduceMotionEnabled())
         } catch (t: Throwable) {
@@ -494,6 +496,10 @@ class MainActivity : GameActivity() {
         return !ValueAnimator.areAnimatorsEnabled() || durations == 0f || transition == 0f
     }
 
+    private fun systemDarkEnabled(): Boolean =
+        (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+            Configuration.UI_MODE_NIGHT_YES
+
     /**
      * A second share/notification tap arrives here (the Activity is
      * `singleTask`): the same handler as `onCreate`, so there is one path.
@@ -532,6 +538,7 @@ class MainActivity : GameActivity() {
         // nothing would ever change, and the panel sat at zeroes.
         root?.let { ViewCompat.requestApplyInsets(it) }
         pushCurrentInsets()
+        UiBridge.systemTheme(systemDarkEnabled())
         // A recording may have been stopped by the notification, an
         // interruption or a process recovery while this Activity was away.
         // M13g3: the compact surface reads the host's status; there is no

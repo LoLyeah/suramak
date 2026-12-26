@@ -351,6 +351,9 @@ impl CompactShell {
             }
             self.playback.poll(app);
             actions = compact::ui(ctx, app);
+            if app.take_frame_request() {
+                ctx.request_repaint();
+            }
             // The gear's true position, once per Library visit (device pixels).
             // The Library records it while drawing; a tap in the smoke then
             // lands on the control itself, not on a dp guess.
@@ -700,6 +703,24 @@ impl CompactShell {
                 host.with_app(|app| app.clear_download());
                 let refresh = host.dispatch(r#"{"op":"refresh_models"}"#);
                 log_reply("cancel download refresh", &refresh);
+            }
+            CompactAction::DeleteModel(model) => {
+                // Keep `last_done_model` pinned to the deleted model so a stale
+                // `Phase::Done` still held by `ModelHost` from an earlier
+                // download is not replayed by `poll_download`. A subsequent
+                // `DownloadModel` clears it once the new transfer starts.
+                self.last_done_model = Some(model.clone());
+                if self.download_requested.as_deref() == Some(model.as_str()) {
+                    self.download_requested = None;
+                }
+                let reply = host.dispatch(
+                    &serde_json::json!({
+                        "op": "delete_model",
+                        "model": model,
+                    })
+                    .to_string(),
+                );
+                log_reply("delete model", &reply);
             }
             CompactAction::DismissKeyboard => {
                 send_intent(ACTION_HIDE_KEYBOARD, &[]);

@@ -7,7 +7,7 @@
 
 use egui::{
     pos2, vec2, Align, Align2, Color32, Context, CornerRadius, FontId, Layout, Rect, Response,
-    Stroke, StrokeKind, Ui, WidgetType,
+    Sense, Stroke, StrokeKind, Ui, WidgetType,
 };
 
 use crate::deck::controls::{self, Glyph};
@@ -948,6 +948,14 @@ pub fn sheet_sized_above(
     height: f32,
 ) -> Rect {
     material::scrim(ui, screen, tokens);
+    // Absorb pointer clicks and drags across the entire screen before painting
+    // sheet controls so interactions on the scrim or sheet never fall through
+    // to the background screen or scroll area.
+    let _ = ui.interact(
+        screen,
+        ui.id().with("compact-sheet-scrim-absorb"),
+        Sense::click_and_drag(),
+    );
     let bottom = (screen.bottom() - bottom_clearance.max(0.0)).max(screen.top() + 160.0);
     let max_height = (bottom - (screen.top() + top_clearance.max(0.0))).max(160.0);
     let height = height.clamp(160.0, max_height);
@@ -994,6 +1002,11 @@ pub fn micro_sheet_above(
     slide: f32,
 ) -> Rect {
     material::scrim(ui, screen, tokens);
+    let _ = ui.interact(
+        screen,
+        ui.id().with("compact-micro-sheet-scrim-absorb"),
+        Sense::click_and_drag(),
+    );
     let bottom = (screen.bottom() - bottom_clearance.max(0.0)).max(screen.top() + 120.0);
     let max_height = (bottom - (screen.top() + top_clearance.max(0.0))).max(120.0);
     let height = super::voice_note::MICRO_SHEET_HEIGHT.min(max_height);

@@ -95,8 +95,14 @@ pub fn ui(
             .max_rect(bands.content)
             .layout(Layout::top_down(Align::Min)),
     );
+    let scroll_source = if state.sheet.is_some() {
+        egui::containers::scroll_area::ScrollSource::NONE
+    } else {
+        egui::containers::scroll_area::ScrollSource::ALL
+    };
     ScrollArea::vertical()
         .auto_shrink([false, false])
+        .scroll_source(scroll_source)
         .show(&mut child, |ui| {
             let width = bands.content.width() - GUTTER * 2.0;
             let x = bands.content.left() + GUTTER;

@@ -113,13 +113,18 @@ pub fn ui(
             .layout(Layout::top_down(Align::Min)),
     );
     let mut clicks: Vec<CompactAction> = Vec::new();
+    let scroll_source = if state.sheet.is_some() {
+        egui::containers::scroll_area::ScrollSource::NONE
+    } else {
+        egui::containers::scroll_area::ScrollSource {
+            drag: true,
+            ..Default::default()
+        }
+    };
     let mut scroll = ScrollArea::vertical()
         .id_salt("compact-settings-scroll")
         .auto_shrink([false, false])
-        .scroll_source(egui::containers::scroll_area::ScrollSource {
-            drag: true,
-            ..Default::default()
-        });
+        .scroll_source(scroll_source);
     if let Some(offset) = state.take_settings_scroll() {
         scroll = scroll.vertical_scroll_offset(offset);
     }
@@ -247,7 +252,8 @@ pub fn ui(
                 first: index == 0,
                 last: index + 1 == offered.len(),
             };
-            let (row_clicked, action_clicked) = model_row(
+            let confirm_delete = state.confirm_delete_model.as_deref() == Some(row.id.as_str());
+            let tap = model_row(
                 ui,
                 tokens,
                 motion,
@@ -256,9 +262,19 @@ pub fn ui(
                 selected,
                 live.as_ref(),
                 row_state,
+                confirm_delete,
                 edges,
             );
-            if action_clicked && row.offered && row_state.is_actionable() {
+            if tap.delete && row.installed && live.is_none() {
+                if confirm_delete {
+                    state.confirm_delete_model = None;
+                    clicks.push(CompactAction::DeleteModel(row.id.clone()));
+                } else {
+                    state.confirm_delete_model = Some(row.id.clone());
+                }
+                ui.ctx().request_repaint();
+            } else if tap.action && row.offered && row_state.is_actionable() {
+                state.confirm_delete_model = None;
                 match row_state {
                     ModelState::Installed => {
                         state.apply_setting(CompactSetting::Model(row.id.clone()));
@@ -278,7 +294,8 @@ pub fn ui(
                     }
                     ModelState::InUse => {}
                 }
-            } else if row_clicked && row.offered && row_state.is_actionable() {
+            } else if tap.row && row.offered && row_state.is_actionable() {
+                state.confirm_delete_model = None;
                 // Tapping anywhere on a model row does the natural primary
                 // action: select an installed model, or download/resume a
                 // missing/stale/paused one. Live downloads still require an
@@ -298,6 +315,9 @@ pub fn ui(
                     }
                     ModelState::Downloading | ModelState::InUse => {}
                 }
+            } else if (tap.row || tap.action) && state.confirm_delete_model.is_some() {
+                state.confirm_delete_model = None;
+                ui.ctx().request_repaint();
             }
         }
         y = models_card.bottom();
@@ -545,7 +565,8 @@ pub fn ui(
                 motion::lerp_color(tokens.ink_soft, tokens.ink, t),
             );
             if response.clicked() && !selected {
-                state.settings.appearance = *appearance;
+                state.apply_setting(CompactSetting::Appearance(*appearance));
+                ui.ctx().request_repaint();
                 clicks.push(CompactAction::Setting(CompactSetting::Appearance(
                     *appearance,
                 )));
@@ -1062,6 +1083,12 @@ pub fn model_row_text(
     }
 }
 
+struct ModelRowTap {
+    row: bool,
+    action: bool,
+    delete: bool,
+}
+
 /// One model row in the grouped card (M20D2): the human tier name and size on
 /// the first line, the recommendation capsule beside it when this is the tier
 /// default, and one truthful second line (a job's progress, a stale-file
@@ -1069,9 +1096,9 @@ pub fn model_row_text(
 ///
 /// The raw manifest id is **not** painted here; Diagnostics owns it. The state
 /// action stays the M19B pill: `Get`, `Download`, `Resume`, `Cancel`,
-/// `Re-download`, `Use`, or `In use` (only ever with a verified file).
-///
-/// Returns `(row_clicked, action_clicked)`; the caller owns the state machine.
+/// `Re-download`, `Use`, or `In use` (only ever with a verified file). Verified
+/// downloaded models also carry a non-overlapping delete button (two-tap
+/// confirmation).
 #[allow(clippy::too_many_arguments)]
 fn model_row(
     ui: &mut Ui,
@@ -1082,17 +1109,38 @@ fn model_row(
     selected: bool,
     live: Option<&DownloadView>,
     row_state: ModelState,
+    confirm_delete: bool,
     edges: RowEdges,
-) -> (bool, bool) {
+) -> ModelRowTap {
     let in_use = row_state.is_in_use();
+    let can_delete = row.installed && live.is_none();
     let text = model_row_text(row, row_state, selected, live);
     let spoken = format!("{} model, {}", text.name, row_state.label());
-    // Split the row cleanly into two non-overlapping touch zones so the action
-    // pill and row body never fight over pointer clicks in egui.
-    let action_hit = Rect::from_min_max(
-        pos2(rect.right() - CARD_PAD - ACTION_W, rect.top()),
-        rect.max,
-    );
+    // Split the row cleanly into non-overlapping touch zones so the row body,
+    // action pill, and (when downloaded) delete button never fight over pointer
+    // clicks in egui.
+    let (delete_hit, delete_rect, action_hit, action_w) = if can_delete {
+        let delete_paint_w = if confirm_delete { 70.0 } else { 36.0 };
+        let delete_hit_w = (delete_paint_w + CARD_PAD).max(MIN_TOUCH);
+        let delete_hit =
+            Rect::from_min_max(pos2(rect.right() - delete_hit_w, rect.top()), rect.max);
+        let delete_rect = Rect::from_min_size(
+            pos2(rect.right() - CARD_PAD - delete_paint_w, rect.top() + 8.0),
+            vec2(delete_paint_w, ACTION_H),
+        );
+        let action_w = 72.0;
+        let action_hit = Rect::from_min_max(
+            pos2(delete_hit.left() - action_w - 6.0, rect.top()),
+            pos2(delete_hit.left(), rect.bottom()),
+        );
+        (Some(delete_hit), Some(delete_rect), action_hit, action_w)
+    } else {
+        let action_hit = Rect::from_min_max(
+            pos2(rect.right() - CARD_PAD - ACTION_W, rect.top()),
+            rect.max,
+        );
+        (None, None, action_hit, ACTION_W)
+    };
     let row_hit = Rect::from_min_max(rect.min, pos2(action_hit.left(), rect.bottom()));
     let response = a11y::touch(
         ui,
@@ -1112,6 +1160,22 @@ fn model_row(
         &format!("{} {}", text.action, text.name),
         row.offered && row_state.is_actionable(),
     );
+    let delete_response = delete_hit.map(|hit| {
+        let label = if confirm_delete {
+            format!("Confirm delete {}", text.name)
+        } else {
+            format!("Delete {}", text.name)
+        };
+        a11y::touch(
+            ui,
+            tokens,
+            hit,
+            ("model-delete", &row.id),
+            WidgetType::Button,
+            &label,
+            true,
+        )
+    });
     let base = ui.id().with(("model", &row.id));
     let press = chrome::press_frame(
         ui.ctx(),
@@ -1151,7 +1215,12 @@ fn model_row(
     };
     let name_token = chrome::scaled(&type_scale::row_title(), scale);
     let caption = chrome::scaled(&type_scale::caption(), scale);
-    let text_width = visual.width() - CARD_PAD * 2.0 - ACTION_W - 12.0;
+    let reserved_right = if can_delete {
+        rect.right() - action_hit.left() + 8.0
+    } else {
+        CARD_PAD + ACTION_W + 12.0
+    };
+    let text_width = (visual.width() - CARD_PAD - reserved_right).max(48.0);
 
     // Measure the badge first so the title can elide around it. The note line
     // below keeps the card's full width: losing a few points off the size on
@@ -1247,9 +1316,14 @@ fn model_row(
 
     // The action pill: 36 pt painted body centred inside the right-hand
     // non-overlapping `action_hit` zone.
+    let action_left = if let Some(del_rect) = delete_rect {
+        del_rect.left() - 6.0 - action_w
+    } else {
+        action_hit.left()
+    };
     let action_rect = Rect::from_min_size(
-        pos2(action_hit.left(), rect.top() + 8.0),
-        vec2(ACTION_W, ACTION_H * scale),
+        pos2(action_left, rect.top() + 8.0),
+        vec2(action_w, ACTION_H * scale),
     );
     let primary = row_state == ModelState::Installed
         || (row_state == ModelState::NotDownloaded && (selected || row.recommended));
@@ -1311,6 +1385,50 @@ fn model_row(
         );
     }
 
+    if let (Some(del_rect), Some(del_resp)) = (delete_rect, delete_response.as_ref()) {
+        let hot = del_resp.hovered() || del_resp.is_pointer_button_down_on();
+        let (del_fill, del_stroke, del_ink) = if confirm_delete {
+            (
+                tokens.record_red.gamma_multiply(0.14),
+                tokens.record_red_text,
+                tokens.record_red_text,
+            )
+        } else if hot {
+            (
+                tokens.control_fill_hover,
+                tokens.hairline_strong,
+                tokens.record_red_text,
+            )
+        } else {
+            (tokens.control_fill, tokens.hairline, tokens.ink_soft)
+        };
+        ui.painter().rect(
+            del_rect,
+            CornerRadius::same(tokens.radius.control),
+            del_fill,
+            Stroke::new(1.0_f32, del_stroke),
+            StrokeKind::Inside,
+        );
+        if confirm_delete {
+            paint_elided_centered(
+                ui.painter(),
+                del_rect,
+                "Delete?",
+                &type_scale::caption(),
+                del_ink,
+                del_rect.width() - 8.0,
+            );
+        } else {
+            icons::paint(
+                ui.painter(),
+                Rect::from_center_size(del_rect.center(), vec2(18.0, 18.0)),
+                Icon::Trash,
+                16.0,
+                del_ink,
+            );
+        }
+    }
+
     if !edges.last {
         ui.painter().line_segment(
             [
@@ -1320,7 +1438,11 @@ fn model_row(
             Stroke::new(1.0_f32, tokens.hairline),
         );
     }
-    (response.clicked(), action_response.clicked())
+    ModelRowTap {
+        row: response.clicked(),
+        action: action_response.clicked(),
+        delete: delete_response.is_some_and(|r| r.clicked()),
+    }
 }
 
 /// Paints `text` on one line, elided with `…` when it does not fit `width`.
