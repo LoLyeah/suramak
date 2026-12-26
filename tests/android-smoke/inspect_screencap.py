@@ -42,23 +42,27 @@ import struct
 import sys
 import zlib
 
-# The compact material ladder (crates/suramak-ui/src/deck/theme.rs): the
-# window / panel tones a full screen of compact chrome is painted in. Cards
-# are excluded on purpose — a white or near-black card alone is not the app.
-LIGHT_TONES = [(0xE9, 0xEB, 0xF0), (0xF4, 0xF6, 0xFA), (0xED, 0xEF, 0xF4)]
-DARK_TONES = [(0x0E, 0x15, 0x26), (0x17, 0x20, 0x3A), (0x12, 0x1A, 0x30)]
+# The compact material ladder (crates/suramak-ui/src/deck/theme.rs,
+# `desktop_ladder`): the window / panel tones a full screen of compact chrome
+# is painted in. Cards (#ffffff) and the near-white light panel (#f9f8f5) are
+# excluded on purpose — a plain white or near-black frame alone is not the app.
+LIGHT_TONES = [(0xF3, 0xF1, 0xEC), (0xEA, 0xE7, 0xE0)]
+DARK_TONES = [(0x14, 0x14, 0x16), (0x1D, 0x1D, 0x21), (0x19, 0x19, 0x1C)]
 APP_TONES = LIGHT_TONES + DARK_TONES
 
 MIN_WIDTH = 480
 MIN_HEIGHT = 800
-PALETTE_TOLERANCE = 14        # per-channel; the emulator dithers slightly
+# 4-bit quantization centres are at most 8 away per channel from the true RGB;
+# 11 leaves room for mild dithering while keeping pure black (8,8,8 -> dist 14)
+# and pure white (248,248,248 -> dist 12) strictly rejected.
+PALETTE_TOLERANCE = 11
 MODAL_MIN_SHARE = 0.20        # the window tone owns the screen
 MIN_DISTINCT_QUANTA = 24      # 4-bit-per-channel buckets
 MIN_STDDEV = 10.0
 MIN_BAND_DIFF = 8.0           # mean |ΔL| between the shot and the launcher
 MIN_CONTRAST_SHARE = 0.004    # 0.4% of a band is text/controls
-# The light ladder's app bar (#EDEFF4) and window (#E9EBF0) are three levels
-# apart, so a real Library yields 2 distinct band tones; a flat fill yields 1.
+# The light ladder's app bar (#F9F8F5) and window (#F3F1EC) yield >= 2 distinct
+# band tones alongside the dock/cards; a flat fill yields 1.
 MIN_DISTINCT_BANDS = 2
 # A status-bar crop may never remove more than half the frame (M19A2): beyond
 # that the "still frame" it is meant to rescue has no evidence left in it.

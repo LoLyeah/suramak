@@ -1442,4 +1442,52 @@ mod tests {
         assert!(contrast_ratio(Color32::from_rgb(0xe0, 0x35, 0x2b), card) < 4.5);
         assert!(contrast_ratio(Color32::from_rgb(0xc8, 0x28, 0x1e), card) >= 4.5);
     }
+
+    /// Pins the Android screencap inspector palette and swapchain format to
+    /// this module's `desktop_ladder` so Light/Dark mode rendering on Android
+    /// and the emulator screencap gate cannot silently drift apart.
+    #[test]
+    fn android_screencap_inspector_and_surface_format_stay_in_lockstep_with_theme() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("workspace root");
+        let inspector =
+            std::fs::read_to_string(root.join("tests/android-smoke/inspect_screencap.py"))
+                .expect("read inspect_screencap.py");
+        let light_win = desktop_ladder(AppTheme::Light).window;
+        let dark_win = desktop_ladder(AppTheme::Dark).window;
+        let light_tuple = format!(
+            "(0x{:02X}, 0x{:02X}, 0x{:02X})",
+            light_win.r(),
+            light_win.g(),
+            light_win.b()
+        );
+        let dark_tuple = format!(
+            "(0x{:02X}, 0x{:02X}, 0x{:02X})",
+            dark_win.r(),
+            dark_win.g(),
+            dark_win.b()
+        );
+        assert!(
+            inspector.contains(&light_tuple),
+            "inspect_screencap.py must include desktop_ladder(Light).window {light_tuple}"
+        );
+        assert!(
+            inspector.contains(&dark_tuple),
+            "inspect_screencap.py must include desktop_ladder(Dark).window {dark_tuple}"
+        );
+
+        let android_app =
+            std::fs::read_to_string(root.join("crates/suramak-android-spike/src/app.rs"))
+                .expect("read suramak-android-spike/src/app.rs");
+        assert!(
+            android_app.contains("egui_wgpu::preferred_framebuffer_format"),
+            "Android surface must prefer egui_wgpu non-sRGB framebuffer format so Light Mode frost blending stays accurate"
+        );
+        assert!(
+            !android_app.contains("wgpu::TextureFormat::is_srgb"),
+            "Android surface must not force an sRGB framebuffer format"
+        );
+    }
 }

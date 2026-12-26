@@ -1177,12 +1177,14 @@ impl Gpu {
                 "surface reported no texture formats".to_owned(),
             ));
         }
-        let format = caps
-            .formats
-            .iter()
-            .copied()
-            .find(wgpu::TextureFormat::is_srgb)
-            .unwrap_or(caps.formats[0]);
+        // egui blends premultiplied gamma-encoded sRGB vertex colours; picking
+        // an `is_srgb` framebuffer causes linear hardware blending to darken
+        // Light Mode's white frosted veil over white cards/sheets into muddy
+        // grey (~219). Use egui_wgpu's preferred non-sRGB format
+        // (`Rgba8Unorm`/`Bgra8Unorm`), falling back to the first format only
+        // if none is exposed.
+        let format = egui_wgpu::preferred_framebuffer_format(&caps.formats)
+            .map_err(|_| GpuInitError::Failed("surface reported no texture formats".to_owned()))?;
         let size = window.inner_size();
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,

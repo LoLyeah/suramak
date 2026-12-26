@@ -573,7 +573,27 @@ case "$APP_LOG_ALL" in
     ;;
 esac
 
-wait_for_library_ready || fail "the compact Library never drew (no 'compact library surface: ready' marker within ${LIBRARY_TIMEOUT}s) — the compact host never came up"
+wait_for_pid_log "$NEW_PID" "compact library surface: ready" || fail "the compact Library never drew on relaunch (pid $NEW_PID never logged 'compact library surface: ready' within ${LAUNCH_TIMEOUT}s)"
+
+# If the first launch exited early before BACK could dismiss the one-time
+# onboarding sheet (e.g. an Android boot-time overlay/config relaunch),
+# dismiss it on this launch so library.png and the Settings tap below see the
+# bare Library surface rather than the onboarding scrim.
+if pid_log_has "$NEW_PID" '"first_run_seen":false'; then
+  echo "   onboarding: still open on relaunch (pid $NEW_PID) — dismissing with BACK"
+  sleep 1
+  "$ADB" shell input keyevent 4 >/dev/null 2>&1 || true
+  sleep 2
+  if ! pid_log_has "$NEW_PID" "compact dismissed"; then
+    echo "   onboarding: BACK not observed by pid $NEW_PID — tapping Start button"
+    local_w="$("$ADB" shell wm size | tr -d '\r' | sed -n 's/.*: \([0-9]*\)x\([0-9]*\).*/\1/p' | tail -1)"
+    local_h="$("$ADB" shell wm size | tr -d '\r' | sed -n 's/.*: \([0-9]*\)x\([0-9]*\).*/\2/p' | tail -1)"
+    if [ -n "$local_w" ] && [ -n "$local_h" ]; then
+      "$ADB" shell input tap "$((local_w / 2))" "$((local_h * 94 / 100))" >/dev/null 2>&1 || true
+      sleep 2
+    fi
+  fi
+fi
 
 sleep 3
 

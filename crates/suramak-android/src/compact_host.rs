@@ -605,6 +605,9 @@ impl Inner {
         if self.app.take_onboarding_seen() {
             self.persist_first_run_seen(true);
         }
+        if outcome != suramak_ui::deck::nav::BackOutcome::Finish {
+            self.app.request_frame();
+        }
         self.app.nav.settle();
         let mut reply: Value =
             serde_json::from_str(&self.snapshot()).unwrap_or_else(|_| json!({ "ok": true }));
