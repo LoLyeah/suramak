@@ -1009,11 +1009,17 @@ LINE=""
 PREV=""
 STALE_ROUNDS=0
 for round in 1 2 3 4 5 6 7 8; do
-  for _ in 1 2 3; do
+  # Use 600 ms drags (matching the M19A movement swipe above), not 200 ms:
+  # on the software-rendered CI emulator each frame takes ~130-180 ms, so a
+  # 200 ms swipe often lands in only 2 frames (press+moves, then moves+release)
+  # with zero pure-drag middle frames where egui ScrollArea applies delta —
+  # run 52061245877 stalled at quit_bottom=924.0 for 6 consecutive 200 ms swipes
+  # while 127.7 pt of scrollable space still remained below Diagnostics.
+  for _ in 1 2; do
     "$ADB" shell input swipe \
       "$((SCREEN_W / 2))" "$((SCREEN_H * 72 / 100))" \
-      "$((SCREEN_W / 2))" "$((SCREEN_H * 28 / 100))" 200
-    sleep 0.3
+      "$((SCREEN_W / 2))" "$((SCREEN_H * 28 / 100))" 600
+    sleep 0.4
   done
   LINE="$(resting_layout_line)" || continue
   # REST IS NOT THE END. A fling ending mid-list also produces two identical
@@ -1021,11 +1027,11 @@ for round in 1 2 3 4 5 6 7 8; do
   # viewport and then failed the clearance check on a list it had not finished
   # scrolling (run 43409783628: quit_bottom 895.8 vs viewport 890.3, 5.5 pt —
   # the list had not reached its end after the settings grew two rows).
-  # A single stalled swipe batch under emulator load can also leave quit_bottom
-  # unchanged once (run 51592079229: 1069.9 pt twice in a row).
+  # Stalled swipe batches under emulator load can also leave quit_bottom
+  # unchanged across rounds (runs 51592079229 and 52061245877).
   #
   # Keep swiping while the last control is still below the viewport; stop when
-  # it clears, or when two consecutive rounds change nothing (the real end,
+  # it clears, or when three consecutive rounds change nothing (the real end,
   # which the clearance check below then judges).
   last_bottom="$(printf '%s' "$LINE" | sed -n 's/.*quit_bottom=\(-\?[0-9.]*\).*/\1/p')"
   viewport="$(printf '%s' "$LINE" | sed -n 's/.*viewport_bottom=\(-\?[0-9.]*\).*/\1/p')"
@@ -1034,7 +1040,7 @@ for round in 1 2 3 4 5 6 7 8; do
     [ "$clears" = yes ] && break
     if [ "$last_bottom" = "$PREV" ]; then
       STALE_ROUNDS=$((STALE_ROUNDS + 1))
-      if [ "$STALE_ROUNDS" -ge 2 ]; then
+      if [ "$STALE_ROUNDS" -ge 3 ]; then
         echo "   scroll:   the list is at its end and the last row still overflows — measuring it" >&2
         break
       fi
