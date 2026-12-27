@@ -11,7 +11,7 @@
 ;   iscc /DMyAppVersion=0.9.0 packaging\windows\suramak.iss
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.13.1"
+  #define MyAppVersion "0.13.2"
 #endif
 
 #define MyAppName "Suramak"

@@ -4,6 +4,14 @@ All notable changes to Suramak. Format: [Keep a Changelog](https://keepachangelo
 
 ## [Unreleased]
 
+## [0.13.2] - 2026-12-27
+
+### Fixed
+- **macOS cursor/interaction crash (`NSWindow.contentView` / `WinitView` type confusion):** Kept `winit`'s `WinitView` as `NSWindow.contentView` instead of swapping it out for `NSGlassEffectView` / `NSVisualEffectView`; inserted tagged AppKit backdrop and floating-pill material views into `winit_view.superview()` (`NSThemeFrame`) ordered `NSWindowOrderingMode::Below` `WinitView` with frame sync and idempotent re-apply.
+- **Desktop `settings.ui.glass` wiring:** Loaded `settings.ui.glass` before `Shell::new` and forwarded `GlassConfig::new(mode)` into `suramak_glass::apply` so `glass = "never"` disables AppKit glass cleanly and renders on the opaque Deck window background while keeping the Cmd-Q recording-protection veto active.
+- **macOS smoke coverage for `WindowDelegate::view()`:** Exercised `set_cursor_visible`, `set_cursor`, and `set_ime_allowed` on the live `NSWindow` during `SURAMAK_SMOKE_SECS` runs so any `NSWindow.contentView` mismatch fails CI and release smoke gates immediately.
+- **Android emulator smoke Settings scroll clearance flake:** Switched the bottom-clearance swipe loop in `scripts/android/emulator-smoke.sh` from 200 ms to 600 ms drags so each swipe spans multiple software-rendered frames on 2-vCPU CI emulators instead of dropping zero-delta two-frame swipes before reaching the end of Settings.
+
 ## [0.13.1] - 2026-12-26
 
 ### Fixed

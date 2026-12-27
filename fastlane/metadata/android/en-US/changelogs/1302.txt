@@ -1,0 +1,3 @@
+• Release parity bump to v0.13.2 (aligns Android versionCode 1302 with desktop hotfix release)
+• Hardened Android emulator Settings scroll clearance verification for multi-frame swipes on software-rendered runners
+• Includes all v0.13.1 Android Light/Dark mode, model deletion, Notes/Export sheet, and modal scroll-lock fixes
