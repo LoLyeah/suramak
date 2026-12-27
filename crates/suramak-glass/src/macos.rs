@@ -4,49 +4,49 @@
 //! Executed once, on the main thread, after `winit` created the window and
 //! before the first frame is presented:
 //!
-//! 1. `window.window_handle()` (rwh 0.6) → the AppKit handle. rwh 0.6 names the
-//!    field `ns_view` (winit's content `NSView`); the `NSWindow` is that view's
-//!    `window` property — PLAN §1 calls the field `ns_window`, which rwh 0.6 no
-//!    longer has.
-//! 2. `Retained::retain` → `Retained<NSWindow>`.
+//! 1. `window.window_handle()` (rwh 0.6) → the AppKit handle (`ns_view`,
+//!    winit's `WinitView` content view); the `NSWindow` is that view's `window`
+//!    property.
+//! 2. `Retained::retain` → `Retained<NSView>` and `Retained<NSWindow>`.
 //! 3. Non-opaque window: `setOpaque(false)`, clear background color.
 //! 4. Custom chrome: transparent titlebar, full-size content view, hidden title —
 //!    native traffic lights stay, the egui titlebar draws under/around them.
-//! 5. Material view sized to the content view's bounds:
+//! 5. Material view sized to `winit_view.frame()`:
 //!    macOS 26+ → `AnyClass::get("NSGlassEffectView")` present → typed wrapper;
 //!    otherwise `NSVisualEffectView` (`BehindWindow`, `UnderWindowBackground`,
 //!    `Active`).
-//! 6. The material wraps the render surface: the material is the window's
-//!    content view and winit's view goes inside the material's `contentView`
-//!    property — the only arrangement `NSGlassEffectView.h` documents as having
-//!    a z-order guarantee; content as a plain sibling above the glass does not
-//!    (and aborted with `AppKit/NSGlassEffectView.swift:736: Fatal error` once
-//!    the window ran modal machinery — the import open panel — on macOS 27,
-//!    2026-10-13). The pre-26 `NSVisualEffectView` fallback uses the classic
-//!    parent-with-child-view arrangement.
+//! 6. `winit`'s `WinitView` MUST remain `ns_window.contentView()` (winit's
+//!    `WindowDelegate::view()` performs an unchecked cast of
+//!    `-[NSWindow contentView]` to `Retained<WinitView>`). The base material
+//!    view is inserted into `winit_view.superview()` (`NSThemeFrame`) ordered
+//!    `NSWindowOrderingMode::Below` `winit_view` with width/height autoresizing,
+//!    with no subviews added inside the glass view itself.
 //!
 //! M8.5 adds the floating record control's material ([`Handle::set_float_rect`]):
-//! a second `NSGlassEffectView`, created lazily, that sits **between the base
-//! material and the winit view** — an ordered subview directly below the render
-//! surface inside a plain container (the base glass's `contentView`). It is
-//! never a `contentView` itself and never an arbitrary subview of the glass
-//! (the header only guarantees z-order for the `contentView` property).
+//! a second `NSGlassEffectView`, created lazily and inserted into the same
+//! `NSThemeFrame` superview ordered `NSWindowOrderingMode::Below` `winit_view`
+//! (so it sits between the base material and the transparent Metal render
+//! surface).
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Sel};
 use objc2::{ffi, sel, MainThreadMarker};
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
-    NSAutoresizingMaskOptions, NSColor, NSGlassEffectView, NSGlassEffectViewStyle, NSView,
-    NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
-    NSWindow, NSWindowOrderingMode, NSWindowStyleMask, NSWindowTitleVisibility, NSWorkspace,
+    NSAutoresizingMaskOptions, NSColor, NSGlassEffectView, NSGlassEffectViewStyle,
+    NSUserInterfaceItemIdentification, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
+    NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowOrderingMode, NSWindowStyleMask,
+    NSWindowTitleVisibility, NSWorkspace,
 };
-use objc2_foundation::{NSPoint, NSRect, NSSize};
+use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::sync::Mutex;
 use winit::window::Window;
 
 use crate::{FloatRect, GlassConfig, GlassError, GlassMode, ThemeMode};
+
+const BACKDROP_VIEW_ID: &str = "suramak.glass.backdrop";
+const FLOAT_VIEW_ID: &str = "suramak.glass.float";
 
 /// Applies PLAN §1 steps 1–6 and returns the handle that drives the floating
 /// record control's glass (M8.5). Must run on the main thread.
@@ -56,7 +56,6 @@ pub fn apply(window: &Window, config: GlassConfig) -> Result<Handle, GlassError>
     }
     let mtm = MainThreadMarker::new().ok_or(GlassError::NotMainThread)?;
 
-    // Steps 1–2: the rwh 0.6 AppKit handle carries winit's content NSView.
     let handle = window.window_handle().map_err(GlassError::NoWindowHandle)?;
     let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
         return Err(GlassError::UnsupportedHandle);
@@ -65,69 +64,73 @@ pub fn apply(window: &Window, config: GlassConfig) -> Result<Handle, GlassError>
         .ok_or(GlassError::NoWindow)?;
     let ns_window = winit_view.window().ok_or(GlassError::NoWindow)?;
 
-    // Steps 3–4: non-opaque window + transparent titlebar with full-size content.
     ns_window.setOpaque(false);
     ns_window.setBackgroundColor(Some(&NSColor::clearColor()));
     ns_window.setTitlebarAppearsTransparent(true);
     ns_window.setStyleMask(ns_window.styleMask() | NSWindowStyleMask::FullSizeContentView);
     ns_window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
+    let _ = ns_window.makeFirstResponder(Some(&winit_view));
+    if !winit_view.wantsLayer() {
+        winit_view.setWantsLayer(true);
+    }
 
-    // M9a: the M1 DarkAqua pin is gone — the window keeps no explicit
-    // appearance here and follows the system; `Handle::set_appearance` pins or
-    // clears it live when `settings.ui.appearance` changes.
+    let superview = unsafe { winit_view.superview() }.ok_or(GlassError::NoWindow)?;
+    remove_existing_material_views(&superview);
 
-    // Steps 5–6: the material wraps the render surface.
-    //
-    // `NSGlassEffectView.contentView` is the *only* documented way to place
-    // content on the material (NSGlassEffectView.h: "only guarantees the
-    // contentView will be placed inside the glass effect; arbitrary subviews
-    // aren't guaranteed specific behavior with regard to z-order"). A plain
-    // sibling above the glass is not supported — that arrangement aborted with
-    // `AppKit/NSGlassEffectView.swift:736: Fatal error` as soon as the window
-    // ran modal machinery (the import open panel) on macOS 27, 2026-10-13.
-    let bounds = winit_view.bounds();
-    winit_view.setFrame(bounds);
-    match make_material_view(mtm, bounds) {
+    let frame = winit_view.frame();
+    let backdrop_id = NSString::from_str(BACKDROP_VIEW_ID);
+    match make_material_view(mtm, frame) {
         Material::Glass(glass) => {
-            // M8.5: the render surface lives in a plain container that is the
-            // glass's `contentView`; the floating control's glass is ordered
-            // into that same container, directly below the render surface —
-            // between the base material and the winit view, never a content
-            // view itself. The window's content view stays the base material.
-            let host = NSView::new(mtm);
-            host.setFrame(bounds);
-            host.setAutoresizingMask(resize_both());
-            winit_view.setAutoresizingMask(resize_both());
-            host.addSubview(&winit_view);
-            glass.setContentView(Some(&host));
+            glass.setIdentifier(Some(&backdrop_id));
             glass.setAutoresizingMask(resize_both());
-            ns_window.setContentView(Some(&glass));
+            superview.addSubview_positioned_relativeTo(
+                &glass,
+                NSWindowOrderingMode::Below,
+                Some(&winit_view),
+            );
             Ok(Handle {
                 placement: Some(Placement {
-                    host,
-                    surface: winit_view,
+                    host: superview,
+                    surface: winit_view.clone(),
                 }),
                 float: None,
                 mtm: Some(mtm),
                 window: Some(ns_window),
+                surface: Some(winit_view),
                 base: Some(BaseView::Glass(glass)),
+                appearance: ThemeMode::System,
             })
         }
         Material::Visual(effect) => {
-            // Pre-26 fallback: no `NSGlassEffectView` class exists, so there is
-            // no floating glass to place — the UI paints its pill (M8.5). The
-            // classic parent-with-child-view arrangement is unchanged.
+            effect.setIdentifier(Some(&backdrop_id));
             effect.setAutoresizingMask(resize_both());
-            effect.addSubview(&winit_view);
-            winit_view.setAutoresizingMask(resize_both());
-            ns_window.setContentView(Some(&effect));
+            superview.addSubview_positioned_relativeTo(
+                &effect,
+                NSWindowOrderingMode::Below,
+                Some(&winit_view),
+            );
             Ok(Handle {
                 placement: None,
                 float: None,
                 mtm: Some(mtm),
                 window: Some(ns_window),
+                surface: Some(winit_view),
                 base: Some(BaseView::Visual(effect)),
+                appearance: ThemeMode::System,
             })
+        }
+    }
+}
+
+fn remove_existing_material_views(superview: &NSView) {
+    let backdrop_id = NSString::from_str(BACKDROP_VIEW_ID);
+    let float_id = NSString::from_str(FLOAT_VIEW_ID);
+    for subview in superview.subviews().to_vec() {
+        let Some(id) = subview.identifier() else {
+            continue;
+        };
+        if *id == *backdrop_id || *id == *float_id {
+            subview.removeFromSuperview();
         }
     }
 }
@@ -247,10 +250,10 @@ pub fn set_terminate_veto(callback: Option<Box<dyn Fn() -> bool + Send + Sync>>)
 
 /// The handle `suramak-ui` drives the floating record control through (M8.5).
 pub struct Handle {
-    /// Where the float glass goes and what it must render below: the container
-    /// that holds the render surface. `None` when the material was not applied
-    /// (`GlassMode::Never`) or this is the pre-26 fallback — `set_float_rect`
-    /// is then a clean no-op and the UI's painted pill stands in.
+    /// Where the float glass goes and what it must render below: the window's
+    /// frame superview (`NSThemeFrame`) and winit's `WinitView`. `None` when
+    /// the material was not applied (`GlassMode::Never`) or this is the pre-26
+    /// fallback.
     placement: Option<Placement>,
     /// The floating control's glass view, created lazily on the first
     /// `Some(rect)` (macOS 26+ only).
@@ -260,12 +263,17 @@ pub struct Handle {
     /// The window the appearance is set on (M9a); `None` when no material was
     /// applied at all.
     window: Option<Retained<NSWindow>>,
+    /// Winit's `WinitView`, kept to keep the backdrop sibling frame-locked.
+    surface: Option<Retained<NSView>>,
     /// The base material view the appearance is also set on (M9a): the glass
     /// view (macOS 26+) or the `NSVisualEffectView` fallback.
     base: Option<BaseView>,
+    /// Last applied theme mode so lazily created float glass matches it.
+    appearance: ThemeMode,
 }
 
-/// The base material view, either flavour — only used for appearance pinning.
+/// The base material view, either flavour — used for appearance pinning and
+/// frame syncing.
 enum BaseView {
     Glass(Retained<NSGlassEffectView>),
     Visual(Retained<NSVisualEffectView>),
@@ -273,11 +281,19 @@ enum BaseView {
 
 /// The ordered subview list the float glass is inserted into.
 struct Placement {
-    /// The container that holds the render surface (the base glass's
-    /// `contentView` on macOS 26+).
+    /// The window frame superview (`NSThemeFrame`) holding `WinitView` and
+    /// the material siblings behind it.
     host: Retained<NSView>,
     /// The render surface — the float glass is ordered directly below it.
     surface: Retained<NSView>,
+}
+
+fn resolve_appearance(mode: ThemeMode) -> Option<Retained<NSAppearance>> {
+    match mode {
+        ThemeMode::System => None,
+        ThemeMode::Light => NSAppearance::appearanceNamed(unsafe { NSAppearanceNameAqua }),
+        ThemeMode::Dark => NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }),
+    }
 }
 
 impl Handle {
@@ -288,19 +304,23 @@ impl Handle {
             float: None,
             mtm: None,
             window: None,
+            surface: None,
             base: None,
+            appearance: ThemeMode::System,
         }
     }
 
+    /// Whether a base AppKit material view was attached to the window.
+    pub fn is_applied(&self) -> bool {
+        self.base.is_some()
+    }
+
     /// Sets (`Light`/`Dark`) or clears (`System`) the window's `NSAppearance`
-    /// on the window, its material container and the base material view — so
-    /// the real blur re-resolves with the forced appearance (M9a).
+    /// on the window and the material view(s) — so the real blur re-resolves
+    /// with the forced appearance (M9a).
     pub fn set_appearance(&mut self, mode: ThemeMode) {
-        let appearance = match mode {
-            ThemeMode::System => None,
-            ThemeMode::Light => NSAppearance::appearanceNamed(unsafe { NSAppearanceNameAqua }),
-            ThemeMode::Dark => NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }),
-        };
+        self.appearance = mode;
+        let appearance = resolve_appearance(mode);
         let appearance = appearance.as_deref();
         if let Some(window) = &self.window {
             window.setAppearance(appearance);
@@ -311,8 +331,27 @@ impl Handle {
                 BaseView::Visual(view) => view.setAppearance(appearance),
             }
         }
-        if let Some(placement) = &self.placement {
-            placement.host.setAppearance(appearance);
+        if let Some(float) = &self.float {
+            float.setAppearance(appearance);
+        }
+    }
+
+    fn sync_backdrop_frame(&self) {
+        let (Some(surface), Some(base)) = (&self.surface, &self.base) else {
+            return;
+        };
+        let frame = surface.frame();
+        match base {
+            BaseView::Glass(view) => {
+                if view.frame() != frame {
+                    view.setFrame(frame);
+                }
+            }
+            BaseView::Visual(view) => {
+                if view.frame() != frame {
+                    view.setFrame(frame);
+                }
+            }
         }
     }
 
@@ -320,8 +359,8 @@ impl Handle {
     /// glass at `rect` (logical points, top-left origin — `float_rect`'s
     /// convention). Re-applied on every window resize by `suramak-ui`.
     pub fn set_float_rect(&mut self, rect: Option<FloatRect>) {
+        self.sync_backdrop_frame();
         let Some(rect) = rect else {
-            // Hidden: keep the (hidden) view around so a later `Some` is cheap.
             if let Some(float) = &self.float {
                 float.setHidden(true);
             }
@@ -329,25 +368,25 @@ impl Handle {
         };
         self.ensure_float();
         let Some(float) = &self.float else {
-            return; // no NSGlassEffectView on this machine — no-op
+            return;
         };
         let Some(placement) = &self.placement else {
             return;
         };
-        // The float rect is in top-left points; an NSView frame lives in the
-        // superview's coordinate space (bottom-left origin unless flipped).
-        let bounds = placement.host.bounds();
-        let (x, y) = if placement.host.isFlipped() {
-            (rect.x, rect.y)
+        let surface_frame = placement.surface.frame();
+        let x = surface_frame.origin.x + f64::from(rect.x);
+        let y = if placement.host.isFlipped() {
+            surface_frame.origin.y + f64::from(rect.y)
         } else {
-            (rect.x, bounds.size.height as f32 - rect.y - rect.height)
+            surface_frame.origin.y + surface_frame.size.height
+                - f64::from(rect.y)
+                - f64::from(rect.height)
         };
         float.setFrame(NSRect::new(
-            NSPoint::new(x as f64, y as f64),
-            NSSize::new(rect.width as f64, rect.height as f64),
+            NSPoint::new(x, y),
+            NSSize::new(f64::from(rect.width), f64::from(rect.height)),
         ));
-        // The pill's radius follows its height (a capsule).
-        float.setCornerRadius((rect.height / 2.0) as f64);
+        float.setCornerRadius(f64::from(rect.height / 2.0));
         float.setHidden(false);
     }
 
@@ -381,7 +420,10 @@ impl Handle {
             return;
         };
         let float = NSGlassEffectView::new(mtm);
+        float.setIdentifier(Some(&NSString::from_str(FLOAT_VIEW_ID)));
         float.setStyle(NSGlassEffectViewStyle::Regular);
+        let appearance = resolve_appearance(self.appearance);
+        float.setAppearance(appearance.as_deref());
         float.setHidden(true);
         if let Some(placement) = &self.placement {
             placement.host.addSubview_positioned_relativeTo(

@@ -251,6 +251,12 @@ pub struct GlassHandle {
 }
 
 impl GlassHandle {
+    /// Whether native window material/chrome was actually applied (false when
+    /// disabled via [`GlassMode::Never`] or on the Linux stub).
+    pub fn is_applied(&self) -> bool {
+        self.imp.is_applied()
+    }
+
     /// Shows and positions (`Some(rect)`) or hides (`None`) the floating
     /// record control's glass material at `rect` (logical points, top-left
     /// origin — see [`float_rect`]).
@@ -432,7 +438,36 @@ mod tests {
     #[test]
     fn glass_config_new_carries_the_mode() {
         assert_eq!(GlassConfig::new(GlassMode::Never).mode, GlassMode::Never);
+        assert_eq!(GlassConfig::new(GlassMode::Always).mode, GlassMode::Always);
         assert_eq!(GlassConfig::default().mode, GlassMode::Auto);
+    }
+
+    #[test]
+    fn macos_glass_never_replaces_nswindow_content_view() {
+        let source = include_str!("macos.rs");
+        let code_lines: Vec<&str> = source
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.starts_with("//"))
+            .collect();
+        assert!(
+            !code_lines
+                .iter()
+                .any(|line| line.contains("setContentView")),
+            "macos.rs must never call setContentView on NSWindow (breaks WinitView cast)"
+        );
+        assert!(
+            code_lines
+                .iter()
+                .any(|line| line.contains("addSubview_positioned_relativeTo")),
+            "macos.rs must insert material views below WinitView via addSubview_positioned_relativeTo"
+        );
+        assert!(
+            code_lines
+                .iter()
+                .any(|line| line.contains("NSWindowOrderingMode::Below")),
+            "macos.rs must order material views below WinitView"
+        );
     }
 
     #[test]

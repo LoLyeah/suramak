@@ -13,10 +13,10 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use egui_wgpu::wgpu;
-use suramak_core::settings::Appearance;
+use suramak_core::settings::{Appearance, GlassMode as SettingsGlassMode};
 use winit::dpi::{LogicalSize, PhysicalSize};
 use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
-use winit::window::{Window, WindowAttributes};
+use winit::window::{CursorIcon, Window, WindowAttributes};
 
 use crate::app::{self, AppState};
 use crate::framestats::FrameStats;
@@ -89,6 +89,8 @@ pub struct Shell {
     /// control's glass on macOS and the Win32 frame dark-mode attribute on
     /// Windows. `None` on Linux — the UI paints its fallback pill.
     glass: Option<suramak_glass::GlassHandle>,
+    /// Whether transparent AppKit window material is active on this shell.
+    glass_active: bool,
     /// Tracks whether the native glass/chrome appearance has been synced at
     /// least once for the current effective theme.
     glass_theme: Option<AppTheme>,
@@ -146,12 +148,15 @@ impl Shell {
         event_loop: &ActiveEventLoop,
         egui_ctx: &egui::Context,
         accesskit_proxy: Option<EventLoopProxy<UserEvent>>,
+        glass_setting: SettingsGlassMode,
     ) -> Result<Self, String> {
+        let glass_mode = glass_mode_from_settings(glass_setting);
+        let want_transparent_glass = cfg!(target_os = "macos") && glass_enabled(glass_mode);
         let attributes: WindowAttributes = Window::default_attributes()
             .with_title(WINDOW_TITLE)
             .with_inner_size(INITIAL_SIZE)
             .with_min_inner_size(MIN_SIZE)
-            .with_transparent(cfg!(target_os = "macos"))
+            .with_transparent(want_transparent_glass)
             .with_visible(false);
         let window = Arc::new(
             event_loop
@@ -267,13 +272,17 @@ impl Shell {
             }
         }
 
-        let glass = apply_glass(&window);
+        let mut glass = apply_glass(&window, glass_mode);
+        let glass_active = cfg!(target_os = "macos")
+            && glass_enabled(glass_mode)
+            && glass
+                .as_ref()
+                .is_some_and(suramak_glass::GlassHandle::is_applied);
 
         // M9e (P1-1): install the quit veto (macOS: the AppKit delegate
         // method; elsewhere a no-op). The callback reads the recording state
         // and wakes the loop so the confirm paints.
         let quit_veto = Arc::new(QuitVeto::default());
-        let mut glass = glass;
         if let Some(handle) = glass.as_mut() {
             handle.set_terminate_veto(Some(quit_veto.callback(egui_ctx.clone())));
         }
@@ -291,6 +300,7 @@ impl Shell {
             config,
             app: AppState::new(),
             glass,
+            glass_active,
             glass_theme: None,
             quit_veto,
             float_applied: None,
@@ -332,9 +342,20 @@ impl Shell {
         self.config.width = size.width;
         self.config.height = size.height;
         self.surface.configure(&self.device, &self.config);
+        self.float_applied = None;
         // Applied immediately; the next frame's sync re-applies it with settled
         // AppKit bounds in case the views had not caught up with the resize yet.
         self.sync_float_rect();
+    }
+
+    /// Exercises winit's cursor and IME view hooks on the live window during
+    /// smoke runs so any `NSWindow.contentView` / `WinitView` mismatch fails
+    /// immediately in CI.
+    pub fn exercise_smoke_window_view(&self) {
+        self.window.set_cursor_visible(true);
+        self.window.set_cursor(CursorIcon::Pointer);
+        self.window.set_cursor(CursorIcon::Default);
+        self.window.set_ime_allowed(false);
     }
 
     /// M14b (D2): bring the window to the front for a second launch — restore it
@@ -542,10 +563,10 @@ impl Shell {
         let view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
-        let clear_color = if cfg!(target_os = "macos") {
+        let clear_color = if self.glass_active {
             wgpu::Color::TRANSPARENT
         } else {
-            let base = theme::tokens(self.app.theme).window;
+            let base = theme::desktop_ladder(self.app.theme).window;
             wgpu::Color {
                 r: f64::from(base.r()) / 255.0,
                 g: f64::from(base.g()) / 255.0,
@@ -713,13 +734,34 @@ pub(crate) fn pick_alpha_mode(modes: &[wgpu::CompositeAlphaMode]) -> wgpu::Compo
     .unwrap_or(Mode::Opaque)
 }
 
+/// Maps persisted `settings.ui.glass` onto `suramak-glass`'s mode enum.
+pub(crate) const fn glass_mode_from_settings(mode: SettingsGlassMode) -> suramak_glass::GlassMode {
+    match mode {
+        SettingsGlassMode::Auto => suramak_glass::GlassMode::Auto,
+        SettingsGlassMode::Always => suramak_glass::GlassMode::Always,
+        SettingsGlassMode::Never => suramak_glass::GlassMode::Never,
+    }
+}
+
+/// Whether window glass material should be enabled for the resolved mode.
+pub(crate) const fn glass_enabled(mode: suramak_glass::GlassMode) -> bool {
+    !matches!(mode, suramak_glass::GlassMode::Never)
+}
+
 /// Applies the window material and hands back the handle that drives the
 /// floating record control's glass (M8.5).
 #[cfg(target_os = "macos")]
-fn apply_glass(window: &Window) -> Option<suramak_glass::GlassHandle> {
-    match suramak_glass::apply(window, suramak_glass::GlassConfig::default()) {
+fn apply_glass(
+    window: &Window,
+    mode: suramak_glass::GlassMode,
+) -> Option<suramak_glass::GlassHandle> {
+    match suramak_glass::apply(window, suramak_glass::GlassConfig::new(mode)) {
         Ok(handle) => {
-            tracing::info!("AppKit window material applied");
+            if handle.is_applied() {
+                tracing::info!(?mode, "AppKit window material applied");
+            } else {
+                tracing::info!(?mode, "AppKit window material disabled");
+            }
             Some(handle)
         }
         Err(err) => {
@@ -733,7 +775,10 @@ fn apply_glass(window: &Window) -> Option<suramak_glass::GlassHandle> {
 /// live Light/Dark titlebar via `DWMWA_USE_IMMERSIVE_DARK_MODE`) without
 /// enabling a transparent backdrop on an opaque DX12/Vulkan swapchain.
 #[cfg(target_os = "windows")]
-fn apply_glass(window: &Window) -> Option<suramak_glass::GlassHandle> {
+fn apply_glass(
+    window: &Window,
+    _mode: suramak_glass::GlassMode,
+) -> Option<suramak_glass::GlassHandle> {
     match suramak_glass::apply_chrome(window) {
         Ok(handle) => {
             tracing::info!("Windows DWM frame chrome applied");
@@ -748,13 +793,54 @@ fn apply_glass(window: &Window) -> Option<suramak_glass::GlassHandle> {
 
 /// Linux: no window material, so no handle — the UI paints its fallback pill.
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-fn apply_glass(_window: &Window) -> Option<suramak_glass::GlassHandle> {
+fn apply_glass(
+    _window: &Window,
+    _mode: suramak_glass::GlassMode,
+) -> Option<suramak_glass::GlassHandle> {
     None
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn glass_mode_mapping_preserves_variants_and_never_disables_glass() {
+        assert_eq!(
+            glass_mode_from_settings(SettingsGlassMode::Auto),
+            suramak_glass::GlassMode::Auto
+        );
+        assert_eq!(
+            glass_mode_from_settings(SettingsGlassMode::Always),
+            suramak_glass::GlassMode::Always
+        );
+        assert_eq!(
+            glass_mode_from_settings(SettingsGlassMode::Never),
+            suramak_glass::GlassMode::Never
+        );
+        assert!(glass_enabled(suramak_glass::GlassMode::Auto));
+        assert!(glass_enabled(suramak_glass::GlassMode::Always));
+        assert!(!glass_enabled(suramak_glass::GlassMode::Never));
+    }
+
+    #[test]
+    fn shell_passes_configured_glass_mode_instead_of_default() {
+        let source = include_str!("shell.rs");
+        let code_before_tests = source.split("#[cfg(test)]").next().unwrap_or(source);
+        assert!(
+            code_before_tests.contains("suramak_glass::GlassConfig::new(mode)"),
+            "apply_glass must forward the configured GlassMode via GlassConfig::new(mode)"
+        );
+        assert!(
+            !code_before_tests
+                .contains("suramak_glass::apply(window, suramak_glass::GlassConfig::default())"),
+            "apply_glass must not hardcode GlassConfig::default()"
+        );
+        assert!(
+            !code_before_tests.contains("suramak_glass::apply(window, 0"),
+            "apply_glass must not hardcode 0 for suramak_glass::apply"
+        );
+    }
 
     /// M9e (P1-1): the veto bridge — the callback vetoes only while a
     /// recording is live, records the request, and the frame loop takes it

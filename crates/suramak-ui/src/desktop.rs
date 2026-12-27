@@ -502,6 +502,7 @@ struct Smoke {
     deadline: Option<Instant>,
     started: Option<Instant>,
     finished: bool,
+    window_exercised: bool,
 }
 
 impl Smoke {
@@ -520,6 +521,7 @@ impl Smoke {
                     deadline: None,
                     started: None,
                     finished: false,
+                    window_exercised: false,
                 })
             }
             (Some(secs), job) => Some(Smoke {
@@ -528,6 +530,7 @@ impl Smoke {
                 deadline: None,
                 started: None,
                 finished: false,
+                window_exercised: false,
             }),
         }
     }
@@ -1768,6 +1771,13 @@ impl App {
             Some(shell) => shell.redraw_or_log(),
             None => return,
         };
+        if let (Some(shell), Some(smoke)) = (self.shell.as_ref(), self.smoke.as_mut()) {
+            if !smoke.window_exercised && shell.frames >= 1 {
+                shell.exercise_smoke_window_view();
+                smoke.window_exercised = true;
+                tracing::info!("smoke: exercised winit cursor and IME view hooks");
+            }
+        }
         self.apply(effects);
     }
 
@@ -1783,6 +1793,9 @@ impl App {
         let frames = self.shell.as_ref().map_or(0, |shell| shell.frames);
         if frames == 0 {
             eprintln!("suramak: smoke FAILED — no frames were presented");
+            self.failed = true;
+        } else if !smoke.window_exercised {
+            eprintln!("suramak: smoke FAILED — winit cursor/IME view exercise did not run");
             self.failed = true;
         } else if let Some(shell) = &self.shell {
             let report = shell.smoke_report(frames, smoke.secs);
@@ -1922,9 +1935,16 @@ impl ApplicationHandler<UserEvent> for App {
             false
         };
         self.hud_settings = hud_settings.clone();
-        match Shell::new(event_loop, &self.egui_ctx, self.accesskit_proxy.take()) {
+        let settings = Runtime::load_settings();
+        let glass_mode = settings.ui.glass;
+        match Shell::new(
+            event_loop,
+            &self.egui_ctx,
+            self.accesskit_proxy.take(),
+            glass_mode,
+        ) {
             Ok(mut shell) => {
-                let mut runtime = Runtime::new(self.egui_ctx.clone());
+                let mut runtime = Runtime::new_with_settings(self.egui_ctx.clone(), settings);
                 if let Some(err) = runtime.startup_error.clone() {
                     shell
                         .app

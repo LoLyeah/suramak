@@ -96,6 +96,11 @@ impl Handle {
         self.hwnd.map(|raw| HWND(raw as *mut c_void))
     }
 
+    /// Whether DWM chrome or backdrop was applied to a live `HWND`.
+    pub fn is_applied(&self) -> bool {
+        self.hwnd.is_some()
+    }
+
     /// No-op: the UI's painted pill is the fallback material (M8.5).
     pub fn set_float_rect(&mut self, _rect: Option<FloatRect>) {}
 

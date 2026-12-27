@@ -10,20 +10,21 @@ winit = { workspace = true }             # Window type for apply(); never create
 raw-window-handle = { workspace = true } # ns_view / HWND extraction
 
 [target.'cfg(target_os = "macos")'.dependencies]
-objc2 = "0.6.2"                          # runtime Class::get + msg_send! for NSGlassEffectView
-objc2-foundation = { version = "0.3.1", features = ["NSGeometry", "NSObject"] } # NSRect for setFrame:
+objc2 = "0.6.2"
+objc2-foundation = { version = "0.3.1", features = ["NSArray", "NSGeometry", "NSObject", "NSString"] }
 objc2-app-kit = { version = "0.3.1", features = [
     "NSApplication",
     "NSAppearance",
     "NSColor",
     "NSResponder",
+    "NSUserInterfaceItemIdentification",
     "NSView",
     "NSVisualEffectView",
     "NSWindow",
-    "NSWorkspace",       # M9a: accessibilityDisplayShouldReduceMotion
-    "NSGlassEffectView", # typed wrapper (objc2-app-kit 0.3.2+, PLAN-NOTES §2); gated behind a runtime AnyClass check
-    "NSGraphics",        # NSWindowOrderingMode — the float glass is ordered below the render surface (M8.5)
-    "objc2-core-foundation", # CGFloat — the float glass's corner radius (M8.5)
+    "NSWorkspace",
+    "NSGlassEffectView",
+    "NSGraphics",
+    "objc2-core-foundation",
 ] }
 
 [target.'cfg(target_os = "windows")'.dependencies]

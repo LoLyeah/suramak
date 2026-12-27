@@ -279,7 +279,7 @@ impl From<&AudioSource> for RecordSource {
 }
 
 /// Glass window mode.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum GlassMode {
     Auto,

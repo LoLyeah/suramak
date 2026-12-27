@@ -14,6 +14,11 @@ use crate::{FloatRect, GlassConfig, GlassError, ThemeMode};
 pub struct Handle;
 
 impl Handle {
+    /// Always `false` — no native window material is applied on this platform.
+    pub fn is_applied(&self) -> bool {
+        false
+    }
+
     /// No-op: the UI's painted pill is the fallback material (M8.5).
     pub fn set_float_rect(&mut self, _rect: Option<FloatRect>) {}
 

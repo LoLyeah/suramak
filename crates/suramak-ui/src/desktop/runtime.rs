@@ -347,11 +347,19 @@ pub enum PendingResume {
 }
 
 impl Runtime {
-    pub fn new(ctx: egui::Context) -> Self {
-        let settings = paths::settings_path()
+    pub fn load_settings() -> Settings {
+        paths::settings_path()
             .ok()
             .and_then(|path| Settings::load(&path).ok())
-            .unwrap_or_default();
+            .unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    pub fn new(ctx: egui::Context) -> Self {
+        Self::new_with_settings(ctx, Self::load_settings())
+    }
+
+    pub fn new_with_settings(ctx: egui::Context, settings: Settings) -> Self {
         let models_dir = paths::models_dir().unwrap_or_else(|_| PathBuf::from("models"));
         let (store, startup_error) = match open_store() {
             Ok(store) => {
